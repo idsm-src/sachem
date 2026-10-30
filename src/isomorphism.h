@@ -248,15 +248,22 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
     for(int idx = 0; idx < queryAtomCount; idx++)
     {
         AtomIdx selected = -1;
+        AtomIdx fallback = -1;
 
         for(AtomIdx i = 0; i < queryAtomCount; i++)
         {
-            if(selected == -1 && queryFlags[i] != 2)
+            if(selected == -1 && queryFlags[i] == 1)
+            {
                 selected = i;
-
-            if(queryFlags[i] == 1)
                 break;
+            }
+
+            if(fallback == -1 && queryFlags[i] == 0)
+                fallback = i;
         }
+
+        if(selected == -1)
+            selected = fallback;
 
 
         AtomIdx *restrict queryBondedAtomList = molecule_get_bonded_atom_list(query, selected);
