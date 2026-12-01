@@ -94,6 +94,9 @@ CREATE FUNCTION "cleanup"(varchar) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C 
 -- makes a new version of its audit row, also of a row that is pending already, so that a synchronization running
 -- meanwhile, which removes only the versions it has read, leaves the change for the next one. A changed identifier of a
 -- compound removes the document of the old one and adds that of the new one.
+-- The function and the triggers of an index are no members of the extension, as pg_dump has to dump them, but depend on
+-- it (DEPENDS ON EXTENSION), so that DROP EXTENSION drops them: they would fail every change of the table without the
+-- tables of the extension.
 CREATE FUNCTION "create_audit_function"(index_name varchar) RETURNS void AS $$
 DECLARE
     idx int;
@@ -157,6 +160,9 @@ BEGIN
     END IF;
 END
 $body$, idx, molfile_ident, id_ident, table_ident));
+
+    -- anew, as CREATE OR REPLACE FUNCTION drops it
+    EXECUTE format('ALTER FUNCTION sachem.%I() DEPENDS ON EXTENSION sachem', index_name || '_compound_audit');
 END
 $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
@@ -185,6 +191,9 @@ BEGIN
         index_name || '_sachem_truncate_compound_audit', table_ident, index_name || '_compound_audit');
 
     EXECUTE format('INSERT INTO sachem.compound_audit (index, id, delete) SELECT %s, %s, false FROM %s', idx, id_ident, table_ident);
+
+    EXECUTE format('ALTER TRIGGER %I ON %s DEPENDS ON EXTENSION sachem', index_name || '_sachem_compound_audit', table_ident);
+    EXECUTE format('ALTER TRIGGER %I ON %s DEPENDS ON EXTENSION sachem', index_name || '_sachem_truncate_compound_audit', table_ident);
 END
 $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 

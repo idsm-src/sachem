@@ -107,6 +107,9 @@ BEGIN
     END IF;
 END
 $body$, idx, molfile_ident, id_ident, table_ident));
+
+    -- anew, as CREATE OR REPLACE FUNCTION drops it
+    EXECUTE format('ALTER FUNCTION sachem.%I() DEPENDS ON EXTENSION sachem', index_name || '_compound_audit');
 END
 $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
@@ -135,6 +138,9 @@ BEGIN
         index_name || '_sachem_truncate_compound_audit', table_ident, index_name || '_compound_audit');
 
     EXECUTE format('INSERT INTO sachem.compound_audit (index, id, delete) SELECT %s, %s, false FROM %s', idx, id_ident, table_ident);
+
+    EXECUTE format('ALTER TRIGGER %I ON %s DEPENDS ON EXTENSION sachem', index_name || '_sachem_compound_audit', table_ident);
+    EXECUTE format('ALTER TRIGGER %I ON %s DEPENDS ON EXTENSION sachem', index_name || '_sachem_truncate_compound_audit', table_ident);
 END
 $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
@@ -195,12 +201,14 @@ END
 $$;
 
 
--- The audit functions of the existing indexes are generated anew. An extension script may replace only the functions of
--- its extension, so an audit function is a member of the extension while it is replaced.
+-- The audit functions of the existing indexes are generated anew, and their triggers depend on the extension like those
+-- of new indexes. An extension script may replace only the functions of its extension, so an audit function is a member
+-- of the extension while it is replaced.
 DO $$
 DECLARE
     name varchar;
     audit_function text;
+    audit_trigger record;
 BEGIN
     FOR name IN SELECT index_name FROM configuration
     LOOP
@@ -213,6 +221,11 @@ BEGIN
         PERFORM create_audit_function(name);
 
         EXECUTE format('ALTER EXTENSION sachem DROP FUNCTION %s', audit_function);
+
+        FOR audit_trigger IN SELECT tgname, tgrelid::regclass AS relation FROM pg_trigger WHERE tgfoid = audit_function::regprocedure
+        LOOP
+            EXECUTE format('ALTER TRIGGER %I ON %s DEPENDS ON EXTENSION sachem', audit_trigger.tgname, audit_trigger.relation);
+        END LOOP;
     END LOOP;
 END
 $$;
