@@ -9,9 +9,14 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.document.NumericDocValuesField;
-import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.SerialMergeScheduler;
@@ -55,9 +60,28 @@ public class Indexer
     }
 
 
+    /*
+     * The bits of a fingerprint are searched only for the molecules that have them, so their fields index neither the
+     * frequencies and the positions of the bits nor the norms, which a text field does.
+     */
+    private static final FieldType fingerprintType = new FieldType();
+
+    static
+    {
+        fingerprintType.setIndexOptions(IndexOptions.DOCS);
+        fingerprintType.setTokenized(true);
+        fingerprintType.setOmitNorms(true);
+        fingerprintType.freeze();
+    }
+
+
     private FSDirectory folder;
     private IndexWriter indexer;
     private int segments;
+
+    /* the types of the fields of the fingerprints, which are those of the index when it has the fields already */
+    private FieldType substructureType;
+    private FieldType similarityType;
 
     private Thread[] documentThreads;
     private Thread indexThread;
@@ -83,6 +107,8 @@ public class Indexer
 
         try
         {
+            selectFingerprintTypes();
+
             BalancedMergePolicy policy = new BalancedMergePolicy();
 
             IndexWriterConfig config = new IndexWriterConfig(null);
@@ -200,6 +226,47 @@ public class Indexer
     }
 
 
+    /*
+     * An index keeps how a field is indexed, and refuses documents indexing it another way. An index made by a version
+     * that indexed the fingerprints as text fields is therefore extended by such fields; it gets the fields without
+     * the frequencies, the positions and the norms once it is built anew.
+     */
+    private void selectFingerprintTypes() throws IOException
+    {
+        substructureType = fingerprintType;
+        similarityType = fingerprintType;
+
+        if(!DirectoryReader.indexExists(folder))
+            return;
+
+        try(DirectoryReader reader = DirectoryReader.open(folder))
+        {
+            FieldInfos infos = FieldInfos.getMergedFieldInfos(reader);
+
+            substructureType = getFingerprintType(infos.fieldInfo(Settings.substructureFieldName));
+            similarityType = getFingerprintType(infos.fieldInfo(Settings.similarityFieldName));
+        }
+    }
+
+
+    private static FieldType getFingerprintType(FieldInfo info)
+    {
+        if(info == null || info.getIndexOptions() == IndexOptions.NONE)
+            return fingerprintType;
+
+        if(info.getIndexOptions() == fingerprintType.indexOptions() && info.omitsNorms() == fingerprintType.omitNorms())
+            return fingerprintType;
+
+        FieldType type = new FieldType();
+        type.setIndexOptions(info.getIndexOptions());
+        type.setTokenized(true);
+        type.setOmitNorms(info.omitsNorms());
+        type.freeze();
+
+        return type;
+    }
+
+
     public String add(int id, byte[] molfile) throws IOException, InterruptedException
     {
         if(exception != null)
@@ -312,7 +379,7 @@ public class Indexer
     }
 
 
-    private static Document createDocument(int id, byte[] binary)
+    private Document createDocument(int id, byte[] binary)
     {
         Document document = new Document();
         document.add(new IntPoint(Settings.idFieldName, id));
@@ -326,7 +393,7 @@ public class Indexer
 
         document.add(new BinaryDocValuesField(Settings.substructureFieldName, new BytesRef(binary)));
         document.add(new IntPoint(Settings.substructureFieldName, subFp.size()));
-        document.add(new TextField(Settings.substructureFieldName, new FingerprintTokenStream(subFp)));
+        document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
 
 
         /* similarity index */
@@ -351,7 +418,7 @@ public class Indexer
             bits.addAll(seg);
 
 
-        document.add(new TextField(Settings.similarityFieldName, new FingerprintTokenStream(bits)));
+        document.add(new Field(Settings.similarityFieldName, new FingerprintTokenStream(bits), similarityType));
         document.add(new BinaryDocValuesField(Settings.similarityFieldName, new BytesRef(array)));
 
         for(int size = 0, i = 0; i < simFp.size(); i++)
