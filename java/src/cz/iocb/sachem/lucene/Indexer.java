@@ -120,6 +120,7 @@ public class Indexer
                     }
                 };
 
+                thread.setDaemon(true);
                 thread.start();
 
                 documentThreads[i] = thread;
@@ -154,6 +155,7 @@ public class Indexer
                 }
             };
 
+            thread.setDaemon(true);
             thread.start();
 
             indexThread = thread;
