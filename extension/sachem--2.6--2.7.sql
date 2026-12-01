@@ -33,14 +33,19 @@ SELECT pg_catalog.pg_extension_config_dump('configuration_id_seq', '');
 GRANT SELECT ON SEQUENCE configuration_id_seq TO PUBLIC;
 
 
--- The functions reading an index are STABLE and those changing it VOLATILE, and sync_data and cleanup fix their
--- search_path. cleanup runs with the privileges of its owner, which let it lock the configuration of the index.
+-- The functions reading an index are STABLE and those changing it VOLATILE, and cleanup fixes its search_path and runs
+-- with the privileges of its owner, which let it lock the configuration of the index.
 ALTER FUNCTION "index_size"(varchar) STABLE STRICT;
 ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) STABLE;
 ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) STABLE;
-ALTER FUNCTION "sync_data"(varchar, boolean, boolean) VOLATILE SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION "cleanup"(varchar) VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION "segments"(varchar) STABLE;
+
+
+-- sync_data gets the argument that rebuilds an index. The function of the earlier arguments is dropped, as a call that
+-- leaves the last arguments out would fit both.
+DROP FUNCTION "sync_data"(varchar, boolean, boolean);
+CREATE FUNCTION "sync_data"(varchar, boolean = false, boolean = true, boolean = false) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
 
 -- The functions managing the indexes as sachem--2.7.sql defines them.
@@ -183,7 +188,7 @@ $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_tem
 REVOKE EXECUTE ON FUNCTION "create_audit_function"(varchar) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "remove_index"(varchar) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "cleanup"(varchar) FROM PUBLIC;
 
 DO $$
@@ -195,7 +200,7 @@ BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION "create_audit_function"(varchar) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "remove_index"(varchar) TO %I, pg_database_owner', owner);
-    EXECUTE format('GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) TO %I, pg_database_owner', owner);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean, boolean) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "cleanup"(varchar) TO %I, pg_database_owner', owner);
 END
 $$;

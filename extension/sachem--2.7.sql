@@ -77,8 +77,15 @@ CREATE FUNCTION "index_size"(varchar) RETURNS int AS 'MODULE_PATHNAME' LANGUAGE 
 CREATE FUNCTION "substructure_search"(varchar, varchar, search_mode = 'SUBSTRUCTURE', charge_mode = 'DEFAULT_AS_ANY', isotope_mode = 'IGNORE', radical_mode = 'IGNORE', stereo_mode = 'IGNORE', aromaticity_mode = 'AUTO', tautomer_mode = 'IGNORE', int = -1, boolean = false, bigint = 0) RETURNS TABLE (compound int, score float4) AS 'MODULE_PATHNAME' LANGUAGE C STABLE STRICT;
 CREATE FUNCTION "similarity_search"(varchar, varchar, float4 = 0.85, int = 1, aromaticity_mode = 'AUTO', tautomer_mode = 'IGNORE', int = -1, boolean = false) RETURNS TABLE (compound int, score float4) AS 'MODULE_PATHNAME' LANGUAGE C STABLE STRICT;
 CREATE FUNCTION "similarity"(varchar, varchar, int = 1, aromaticity_mode = 'AUTO') RETURNS float4 AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
-CREATE FUNCTION "sync_data"(varchar, boolean = false, boolean = true) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 CREATE FUNCTION "segments"(varchar) RETURNS TABLE (name varchar, molecules int, deletes int, size bigint) AS 'MODULE_PATHNAME' LANGUAGE C STABLE STRICT;
+
+
+-- sync_data(index, verbose, optimize, rebuild) brings an index up to date with its table by the audited changes of the
+-- compounds. Asked to rebuild, it builds the index anew from all compounds of the table instead, in files of its own:
+-- the version the index has answers the searches until the transaction of the rebuild commits (cleanup removes it
+-- afterwards), and the index gets what only a new one does, like the fields as the current version of the extension
+-- indexes them and the compounds an earlier version refused.
+CREATE FUNCTION "sync_data"(varchar, boolean = false, boolean = true, boolean = false) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
 
 -- cleanup(index) removes the files of the versions of an index other than its current one, and all files of an index
@@ -240,11 +247,11 @@ $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_tem
 REVOKE EXECUTE ON FUNCTION "create_audit_function"(varchar) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "remove_index"(varchar) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "cleanup"(varchar) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION "create_audit_function"(varchar) TO @extowner@, pg_database_owner;
 GRANT EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) TO @extowner@, pg_database_owner;
 GRANT EXECUTE ON FUNCTION "remove_index"(varchar) TO @extowner@, pg_database_owner;
-GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) TO @extowner@, pg_database_owner;
+GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean, boolean) TO @extowner@, pg_database_owner;
 GRANT EXECUTE ON FUNCTION "cleanup"(varchar) TO @extowner@, pg_database_owner;

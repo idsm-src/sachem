@@ -392,6 +392,9 @@ Datum sync_data(PG_FUNCTION_ARGS)
     bool verbose = PG_GETARG_BOOL(1);
     bool optimize = PG_GETARG_BOOL(2);
 
+    /* the function declared by a script of an earlier version, which a database keeps until upgraded, has no such argument */
+    bool rebuild = PG_NARGS() > 3 && PG_GETARG_BOOL(3);
+
 
     if(unlikely(SPI_connect() != SPI_OK_CONNECT))
         elog(ERROR, "%s: SPI_connect() failed", __func__);
@@ -443,30 +446,34 @@ Datum sync_data(PG_FUNCTION_ARGS)
     char *indexPath = get_index_path(indexName, indexVersion);
 
     /*
-     * The files of an index are missing after the database was restored from a dump, which keeps the configuration
-     * but no files: the index is built anew from all compounds of its table.
+     * An index that has a version already is built anew, from all compounds of its table and without the files of
+     * that version, when the caller asks for a rebuild, or when the files are missing: a database restored from a dump
+     * keeps the configuration of its indexes but no files. A rebuilt index gets what only a new index does, like the
+     * fields as the current version indexes them and the compounds an earlier version refused. The files of the
+     * version it has are left as they are, so that version answers the searches until the transaction that builds the
+     * new one commits, and cleanup removes it afterwards.
      */
-    if(unlikely(oldIndexVersion != 0 && !directory_exists(get_index_path(indexName, oldIndexVersion))))
+    bool anew = false;
+
+    if(oldIndexVersion != 0)
     {
-        elog(NOTICE, "the files of index '%s' are missing, it is built anew", indexName);
-
-        char *query = psprintf("insert into sachem.compound_audit (index, id, delete) select $1, %s, false from %s.%s "
-                "on conflict (index, id) do nothing", idColumn, schemaName, tableName);
-
-        if(unlikely(SPI_execute_with_args(query, 1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, false, 0)
-                != SPI_OK_INSERT))
-            elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
-
-        pfree(query);
-        oldIndexVersion = 0;
+        if(unlikely(!directory_exists(get_index_path(indexName, oldIndexVersion))))
+        {
+            elog(NOTICE, "the files of index '%s' are missing, it is built anew", indexName);
+            anew = true;
+        }
+        else if(rebuild)
+        {
+            anew = true;
+        }
     }
 
-    if(unlikely(oldIndexVersion == 0))
+    if(unlikely(oldIndexVersion == 0 || anew))
         create_base_directory(indexName);
 
     remove_stale_directory(indexPath);
 
-    if(likely(oldIndexVersion != 0))
+    if(likely(oldIndexVersion != 0 && !anew))
         link_directory(get_index_path(indexName, oldIndexVersion), indexPath);
 
 
@@ -482,6 +489,11 @@ Datum sync_data(PG_FUNCTION_ARGS)
      * removed: a compound that a concurrent transaction adds or changes meanwhile leaves a new version of its audit row
      * (the audit triggers make one on every change), which stays for the next synchronization. Removing all rows of
      * the index at the end lost the changes committed while the compounds were converted.
+     *
+     * An index built anew reads its table under that snapshot instead, which holds every change the audit rows of the
+     * snapshot stand for, so these are removed as well. Nothing is added to the audit rows for it: rows of all
+     * compounds, not committed until the index is built, would keep every change of a compound by another transaction
+     * waiting.
      */
     Snapshot snapshot = RegisterSnapshot(GetTransactionSnapshot());
 
@@ -491,41 +503,47 @@ Datum sync_data(PG_FUNCTION_ARGS)
     {
         indexer_begin(indexer, indexPath, segments, bufferedDocs, bufferSize);
 
-        /* delete unnecessary data */
-        PushActiveSnapshot(snapshot);
-        Portal auditCursor = SPI_cursor_open_with_args(NULL,
-                "select id from sachem.compound_audit where delete and index = $1",
-                1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
-        PopActiveSnapshot();
-
-        while(true)
+        /* delete unnecessary data, of which an index built anew has none */
+        if(likely(!anew))
         {
-            SPI_cursor_fetch(auditCursor, true, SYNC_FETCH_SIZE);
+            PushActiveSnapshot(snapshot);
+            Portal auditCursor = SPI_cursor_open_with_args(NULL,
+                    "select id from sachem.compound_audit where delete and index = $1",
+                    1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+            PopActiveSnapshot();
 
-            if(unlikely(SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 1))
-                elog(ERROR, "%s: SPI_cursor_fetch() failed", __func__);
-
-            if(unlikely(SPI_processed == 0))
-                break;
-
-            for(size_t i = 0; i < SPI_processed; i++)
+            while(true)
             {
-                CHECK_FOR_INTERRUPTS();
+                SPI_cursor_fetch(auditCursor, true, SYNC_FETCH_SIZE);
 
-                indexer_delete(indexer, DatumGetInt32(SPI_get_value(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1)));
+                if(unlikely(SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 1))
+                    elog(ERROR, "%s: SPI_cursor_fetch() failed", __func__);
+
+                if(unlikely(SPI_processed == 0))
+                    break;
+
+                for(size_t i = 0; i < SPI_processed; i++)
+                {
+                    CHECK_FOR_INTERRUPTS();
+
+                    indexer_delete(indexer, DatumGetInt32(SPI_get_value(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1)));
+                }
             }
+
+            SPI_cursor_close(auditCursor);
         }
 
-        SPI_cursor_close(auditCursor);
 
-
-        /* convert new data */
-        char *query = psprintf("select cmp.%s, cmp.%s from %s.%s cmp, sachem.compound_audit aud where cmp.%s = aud.id and cmp.%s is not null and aud.index = $1",
-                idColumn, molfileColumn, schemaName, tableName, idColumn, molfileColumn);
+        /* convert new data: the audited compounds, or all compounds for an index built anew */
+        char *query = anew ?
+                psprintf("select cmp.%s, cmp.%s from %s.%s cmp where cmp.%s is not null",
+                        idColumn, molfileColumn, schemaName, tableName, molfileColumn) :
+                psprintf("select cmp.%s, cmp.%s from %s.%s cmp, sachem.compound_audit aud where cmp.%s = aud.id and cmp.%s is not null and aud.index = $1",
+                        idColumn, molfileColumn, schemaName, tableName, idColumn, molfileColumn);
 
         PushActiveSnapshot(snapshot);
-        Portal compoundCursor = SPI_cursor_open_with_args(NULL, query, 1, (Oid[]) { INT4OID }, (Datum[]) { indexId },
-                NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+        Portal compoundCursor = SPI_cursor_open_with_args(NULL, query, anew ? 0 : 1, (Oid[]) { INT4OID },
+                (Datum[]) { indexId }, NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
         PopActiveSnapshot();
 
         uint64 count = 0;
