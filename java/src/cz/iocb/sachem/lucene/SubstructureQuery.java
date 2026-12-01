@@ -12,11 +12,10 @@ import java.util.concurrent.TimeoutException;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.Term;
-import org.apache.lucene.search.BooleanClause;
-import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.BooleanQuery.Builder;
-import org.apache.lucene.search.ConstantScoreQuery;
+import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
@@ -27,7 +26,6 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
-import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
@@ -236,41 +234,107 @@ public class SubstructureQuery extends Query
 
         class SingleSubstructureWeight extends Weight
         {
-            private final Weight innerWeight;
+            /* gives all molecules for a query that has no fingerprint bit, which no bit screens */
+            private final Weight allWeight;
+
+            /* the terms of the fingerprint bits, from the rarest one, and the atoms of the query each of them covers */
+            private final BytesRef[] terms;
+            private final int[][] atoms;
 
 
             public SingleSubstructureWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException
             {
                 super(SubstructureQuery.this);
 
-                if(!fp.isEmpty())
+                if(fp.isEmpty())
                 {
-                    Builder builder = new BooleanQuery.Builder();
-                    FingerprintBitMapping mapping = new FingerprintBitMapping();
-
-                    for(int bit : selectFingerprintBits(searcher))
-                        builder.add(new TermQuery(new Term(field, mapping.bitAsString(bit))), BooleanClause.Occur.MUST);
-
-                    this.innerWeight = new ConstantScoreQuery(builder.build()).createWeight(searcher,
-                            ScoreMode.COMPLETE_NO_SCORES, boost);
-                }
-                else
-                {
-                    this.innerWeight = new FieldExistsQuery(field).createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES,
+                    this.allWeight = new FieldExistsQuery(field).createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES,
                             boost);
+                    this.terms = null;
+                    this.atoms = null;
+                    return;
                 }
+
+                this.allWeight = null;
+
+                int size = fp.size();
+                BytesRef[] bitTerms = new BytesRef[size];
+                int[][] bitAtoms = new int[size][];
+                int[] frequencies = new int[size];
+                Integer[] order = new Integer[size];
+
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                TermsEnum termsEnum = getSampleTerms(searcher);
+                int index = 0;
+
+                for(int bit : fp)
+                {
+                    Set<Integer> covered = info.get(bit);
+                    int position = 0;
+
+                    bitTerms[index] = new BytesRef(mapping.bitAsString(bit));
+                    bitAtoms[index] = new int[covered.size()];
+
+                    for(int atom : covered)
+                        bitAtoms[index][position++] = atom;
+
+                    frequencies[index] = termsEnum != null && termsEnum.seekExact(bitTerms[index]) ? termsEnum.docFreq()
+                            : 0;
+                    order[index] = index;
+                    index++;
+                }
+
+                Arrays.sort(order, Comparator.comparingInt(i -> frequencies[i]));
+
+                this.terms = new BytesRef[size];
+                this.atoms = new int[size][];
+
+                for(int i = 0; i < size; i++)
+                {
+                    this.terms[i] = bitTerms[order[i]];
+                    this.atoms[i] = bitAtoms[order[i]];
+                }
+            }
+
+
+            /*
+             * The bits are ordered by their frequencies in the largest segment, as a sample of the index: looking
+             * every bit up in every segment for its frequency in the whole index took most of the time of a query
+             * that has few candidates. The order decides only how well the selected bits screen, not what is found.
+             */
+            private TermsEnum getSampleTerms(IndexSearcher searcher) throws IOException
+            {
+                LeafReaderContext sample = null;
+
+                for(LeafReaderContext context : searcher.getIndexReader().leaves())
+                    if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
+                        sample = context;
+
+                Terms sampleTerms = sample != null ? sample.reader().terms(field) : null;
+
+                return sampleTerms != null ? sampleTerms.iterator() : null;
             }
 
 
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException
             {
-                Scorer scorer = innerWeight.scorer(context);
+                DocIdSetIterator candidates;
 
-                if(scorer == null)
+                if(allWeight != null)
+                {
+                    Scorer scorer = allWeight.scorer(context);
+                    candidates = scorer != null ? scorer.iterator() : null;
+                }
+                else
+                {
+                    candidates = selectCandidates(context);
+                }
+
+                if(candidates == null)
                     return null;
 
-                return new DefaultScorerSupplier(new SingleSubstructureScorer(context, scorer));
+                return new DefaultScorerSupplier(new SingleSubstructureScorer(context, candidates));
             }
 
 
@@ -293,38 +357,48 @@ public class SubstructureQuery extends Query
             }
 
 
-            private List<Integer> selectFingerprintBits(IndexSearcher searcher) throws IOException
+            /*
+             * Gives the molecules of a segment that have the selected bits of the fingerprint: the rarest bits that
+             * together cover every atom of the query enough times. A molecule matching the query has all bits of the
+             * fingerprint, so a segment in which a selected bit is missing has no such molecule. Only the selected
+             * bits are looked up in the segment.
+             */
+            private DocIdSetIterator selectCandidates(LeafReaderContext context) throws IOException
             {
                 final int maxSize = 32;
                 final int atomCoverage = 2;
 
-                List<int[]> ordered = new ArrayList<int[]>();
-                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                Terms segmentTerms = context.reader().terms(field);
 
-                for(int i : fp)
-                    ordered.add(new int[] { searcher.getIndexReader().docFreq(new Term(field, mapping.bitAsString(i))), i });
+                if(segmentTerms == null)
+                    return null;
 
-                /* the rarest bits first, all of them: a map by the frequency kept a single bit of every frequency */
-                ordered.sort(Comparator.comparingInt(e -> e[0]));
-
-                List<Integer> selected = new ArrayList<Integer>(maxSize);
+                TermsEnum termsEnum = segmentTerms.iterator();
+                List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>(maxSize);
                 int[] coverage = new int[molecule.getAtomCount()];
                 int uncovered = molecule.getAtomCount();
 
-                for(int[] entry : ordered)
+                for(int i = 0; i < terms.length; i++)
                 {
-                    int i = entry[1];
-
                     if(uncovered <= 0 || selected.size() >= maxSize)
                         break;
 
                     boolean found = false;
 
-                    for(int a : info.get(i))
+                    for(int a : atoms[i])
+                        if(coverage[a] < atomCoverage)
+                            found = true;
+
+                    if(!found)
+                        continue;
+
+                    if(!termsEnum.seekExact(terms[i]))
+                        return null;
+
+                    for(int a : atoms[i])
                     {
                         if(coverage[a] < atomCoverage)
                         {
-                            found = true;
                             coverage[a]++;
 
                             if(coverage[a] == atomCoverage)
@@ -332,11 +406,13 @@ public class SubstructureQuery extends Query
                         }
                     }
 
-                    if(found)
-                        selected.add(i);
+                    selected.add(termsEnum.postings(null, PostingsEnum.NONE));
                 }
 
-                return selected;
+                if(selected.isEmpty())
+                    return null;
+
+                return selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected);
             }
 
 
@@ -344,15 +420,16 @@ public class SubstructureQuery extends Query
             {
                 private int docID = -1;
                 private float score = 0;
-                private final Scorer innerScorer;
+                private final DocIdSetIterator candidates;
                 private final BinaryDocValues molDocValue;
                 private final NativeIsomorphism isomorphism;
                 private TwoPhaseIterator twoPhaseIterator = null;
 
 
-                protected SingleSubstructureScorer(LeafReaderContext context, Scorer scorer) throws IOException
+                protected SingleSubstructureScorer(LeafReaderContext context, DocIdSetIterator candidates)
+                        throws IOException
                 {
-                    this.innerScorer = scorer;
+                    this.candidates = candidates;
                     this.molDocValue = DocValues.getBinary(context.reader(), field);
 
                     this.isomorphism = new NativeIsomorphism(moleculeData, restH, searchMode, chargeMode, isotopeMode,
@@ -363,7 +440,7 @@ public class SubstructureQuery extends Query
                 @Override
                 public int docID()
                 {
-                    return innerScorer.iterator().docID();
+                    return candidates.docID();
                 }
 
 
@@ -415,7 +492,7 @@ public class SubstructureQuery extends Query
                 {
                     if(twoPhaseIterator == null)
                     {
-                        DocIdSetIterator approximation = innerScorer.iterator();
+                        DocIdSetIterator approximation = candidates;
 
                         twoPhaseIterator = new TwoPhaseIterator(approximation)
                         {
