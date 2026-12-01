@@ -896,7 +896,7 @@ static inline bool vf2state_match_sgroup(const VF2State *restrict vf2state, cons
         bool found = false;
 
         for(int j = 0; j < targetGroup->atomCount; j++)
-            if(sgroup_get_query_atom(vf2state, queryGroup->atoms[i]) == sgroup_get_query_atom(vf2state, targetGroup->atoms[j]))
+            if(sgroup_get_query_atom(vf2state, queryGroup->atoms[i]) == sgroup_get_target_atom(vf2state, targetGroup->atoms[j]))
                 found = true;
 
         if(!found)
@@ -912,8 +912,8 @@ static inline bool vf2state_match_sgroup(const VF2State *restrict vf2state, cons
             AtomIdx q0 = sgroup_get_query_atom(vf2state, queryGroup->bonds[i][0]);
             AtomIdx q1 = sgroup_get_query_atom(vf2state, queryGroup->bonds[i][1]);
 
-            AtomIdx t0 = sgroup_get_query_atom(vf2state, targetGroup->bonds[j][0]);
-            AtomIdx t1 = sgroup_get_query_atom(vf2state, targetGroup->bonds[j][1]);
+            AtomIdx t0 = sgroup_get_target_atom(vf2state, targetGroup->bonds[j][0]);
+            AtomIdx t1 = sgroup_get_target_atom(vf2state, targetGroup->bonds[j][1]);
 
             if((q0 == t0 && q1 == t1) || (q0 == t1 && q1 == t0))
                 found = true;
