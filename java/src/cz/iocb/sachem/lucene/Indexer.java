@@ -82,7 +82,7 @@ public class Indexer
             segments = maxSegments;
 
             moleculeQueue = new ArrayBlockingQueue<IndexItem>(128 * cores);
-            documentQueue = new ArrayBlockingQueue<Document>(2 * bufferedDocs);
+            documentQueue = new ArrayBlockingQueue<Document>(bufferedDocs > 0 ? 2 * bufferedDocs : 128 * cores);
 
             documentThreads = new Thread[cores];
 
