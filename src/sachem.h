@@ -7,6 +7,7 @@
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <utils/builtins.h>
+#include <utils/memutils.h>
 #include <miscadmin.h>
 #include <stdio.h>
 #include <string.h>
@@ -108,33 +109,63 @@ static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
 }
 
 
+static inline void make_directory(const char *path)
+{
+    if(unlikely(mkdir(path, S_IRUSR | S_IWUSR | S_IXUSR) == -1 && errno != EEXIST))
+        elog(ERROR, "%s: mkdir() failed", __func__);
+}
+
+
+/*
+ * The files of the indexes of a database lie in a directory named by the OID of the database: its name could lead out
+ * of the data directory ("..", "/") and changes with ALTER DATABASE RENAME. The directories named by the OIDs have a
+ * root of their own, as a database of a numeric name would meet another one in the root of the directories named by
+ * the names, which the earlier versions used: the directory of the database there is moved on its first use, unless
+ * its name could lead elsewhere.
+ */
+static inline char *get_database_path(void)
+{
+    static char *databasePath = NULL;
+
+    if(likely(databasePath != NULL))
+        return databasePath;
+
+    char *path = MemoryContextStrdup(TopMemoryContext, psprintf("%s/sachem_indexes/%u", DataDir, MyDatabaseId));
+
+    if(!directory_exists(path))
+    {
+        Name database = DatumGetName(DirectFunctionCall1(current_database, 0));
+        const char *name = NameStr(*database);
+
+        if(strchr(name, '/') == NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+        {
+            char *oldPath = psprintf("%s/sachem/%s", DataDir, name);
+
+            if(directory_exists(oldPath))
+            {
+                make_directory(psprintf("%s/sachem_indexes", DataDir));
+
+                if(rename(oldPath, path) != 0 && errno != ENOENT && errno != EEXIST && errno != ENOTEMPTY)
+                    elog(ERROR, "%s: rename() failed", __func__);
+
+                elog(NOTICE, "the indexes of the database were moved to '%s'", path);
+            }
+        }
+    }
+
+    databasePath = path;
+
+    return databasePath;
+}
+
+
 static inline void create_base_directory(char *indexName)
 {
-    Name database = DatumGetName(DirectFunctionCall1(current_database, 0));
+    char *databasePath = get_database_path();
 
-    size_t basePathLength = strlen(DataDir);
-    size_t databaseLength = strlen(database->data);
-    size_t indexNameLength = strlen(indexName);
-
-    char *fragment[] = { "sachem", database->data, indexName };
-    char *path = (char *) palloc(basePathLength + databaseLength + indexNameLength + 10);
-    char *data = path;
-
-    memcpy(data, DataDir, basePathLength);
-    data += basePathLength;
-
-    for(int i = 0; i < 3; i++)
-    {
-        *(data++) = '/';
-
-        size_t length = strlen(fragment[i]);
-
-        memcpy(data, fragment[i], length + 1);
-        data += length;
-
-        if(unlikely(mkdir(path, S_IRUSR | S_IWUSR | S_IXUSR) == -1 && errno != EEXIST))
-            elog(ERROR, "%s: mkdir() failed", __func__);
-    }
+    make_directory(psprintf("%s/sachem_indexes", DataDir));
+    make_directory(databasePath);
+    make_directory(psprintf("%s/%s", databasePath, indexName));
 }
 
 
@@ -146,38 +177,19 @@ static inline bool is_index_name(const char *name)
 
 static inline char *get_index_name(int indexNumber)
 {
-    char *indexPath = (char *) palloc(30);
-    sprintf(indexPath, "lucene-%i", indexNumber);
-
-    return indexPath;
+    return psprintf("lucene-%i", indexNumber);
 }
 
 
 static inline char *get_index_path(const char *indexName, int indexNumber)
 {
-    Name database = DatumGetName(DirectFunctionCall1(current_database, 0));
-    size_t basePathLength = strlen(DataDir);
-    size_t databaseLength = strlen(database->data);
-    size_t indexNameLength = strlen(indexName);
-
-    char *indexPath = (char *) palloc(basePathLength + databaseLength + indexNameLength + 38);
-    sprintf(indexPath, "%s/sachem/%s/%s/lucene-%i", DataDir, database->data, indexName, indexNumber);
-
-    return indexPath;
+    return psprintf("%s/%s/lucene-%i", get_database_path(), indexName, indexNumber);
 }
 
 
 static inline char *get_base_path(const char *indexName)
 {
-    Name database = DatumGetName(DirectFunctionCall1(current_database, 0));
-    size_t basePathLength = strlen(DataDir);
-    size_t databaseLength = strlen(database->data);
-    size_t indexNameLength = strlen(indexName);
-
-    char *path = (char *) palloc(basePathLength + databaseLength + indexNameLength + 10);
-    sprintf(path, "%s/sachem/%s/%s", DataDir, database->data, indexName);
-
-    return path;
+    return psprintf("%s/%s", get_database_path(), indexName);
 }
 
 #endif /* SACHEM_H_ */
