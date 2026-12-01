@@ -615,6 +615,7 @@ Datum cleanup(PG_FUNCTION_ARGS)
         elog(ERROR, "%s: SPI_connect() failed", __func__);
 
     int version = 0;
+    bool removed = true;
 
     /* locked, so that no synchronization of the index adds a version meanwhile */
     if(unlikely(SPI_execute_with_args("select version from sachem.configuration where index_name = $1 for update",
@@ -627,6 +628,7 @@ Datum cleanup(PG_FUNCTION_ARGS)
             elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
 
         version = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
+        removed = false;
     }
 
     SPI_finish();
@@ -684,6 +686,15 @@ Datum cleanup(PG_FUNCTION_ARGS)
         PG_RE_THROW();
     }
     PG_END_TRY();
+
+    /* the directory of a removed index goes as well, and so does that of the database once it is empty */
+    if(removed)
+    {
+        if(rmdir(get_base_path(indexName)) != 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+            elog(WARNING, "%s: rmdir() failed", __func__);
+        else if(rmdir(get_database_path()) != 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+            elog(WARNING, "%s: rmdir() failed", __func__);
+    }
 
     PG_RETURN_VOID();
 }
