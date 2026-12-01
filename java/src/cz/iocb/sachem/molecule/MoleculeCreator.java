@@ -44,7 +44,6 @@ import org.openscience.cdk.io.MDLV2000Reader;
 import org.openscience.cdk.io.MDLV3000Reader;
 import org.openscience.cdk.io.RGroupQueryReader;
 import org.openscience.cdk.io.formats.RGroupQueryFormat;
-import org.openscience.cdk.isomorphism.matchers.Expr;
 import org.openscience.cdk.isomorphism.matchers.IQueryBond;
 import org.openscience.cdk.isomorphism.matchers.QueryBond;
 import org.openscience.cdk.isomorphism.matchers.RGroupQuery;
@@ -229,16 +228,17 @@ public class MoleculeCreator
     {
         IAtomContainer molecule = mol.contains("\n") ? getMoleculeFromMolfile(mol) : getMoleculeFromSmiles(mol);
 
+        configureAromaticity(molecule, aromaticityMode);
+
+        /* the query bonds (of no order) are left out while InChI determines the stereo */
         List<IBond> otherBonds = new LinkedList<IBond>();
 
         for(IBond bond : molecule.bonds())
-            if(bond instanceof QueryBond && ((QueryBond) bond).getExpression().type() == Expr.Type.TRUE)
+            if(bond instanceof IQueryBond)
                 otherBonds.add(bond);
 
         for(IBond bond : otherBonds)
             molecule.removeBond(bond);
-
-        configureAromaticity(molecule, aromaticityMode);
 
         if(inchiStereo)
             setStereo(molecule, new InChITools(molecule, INCHI_DB_MODE, false));
@@ -321,6 +321,10 @@ public class MoleculeCreator
         {
             IAtom atom = molecule.getAtom(i);
 
+            /* a query atom of no element, like an atom list of a molfile, has no counterpart in a binary molecule */
+            if(atom.getAtomicNumber() == null && !(atom instanceof IPseudoAtom))
+                throw new CDKException("query atoms other than pseudo atoms (e.g. atom lists) are not supported");
+
             if(atom instanceof IPseudoAtom)
             {
                 atom.setAtomicNumber(0);
@@ -366,17 +370,46 @@ public class MoleculeCreator
             }
         }
 
-        kekulize(molecule);
+        kekulize(withPlainBonds(molecule));
 
         molecule.setAtoms(BinaryMoleculeSort.atomsByFrequency(molecule));
+    }
+
+
+    /*
+     * A molfile with query bonds is read into a QueryAtomContainer, whose atoms and bonds have no index, which the
+     * kekulization and the aromaticity perception of CDK need, and whose query bonds have no order. Both therefore work
+     * on a container of the atoms and the bonds of a molecule in which a single bond stands for each query bond, so that
+     * its atoms keep their valence. The container refers to the same atoms and other bonds, so what the kekulization and
+     * the perception set holds for the molecule, whose rings are aromatic then also when it has a query bond.
+     */
+    private static IAtomContainer withPlainBonds(IAtomContainer molecule)
+    {
+        IAtomContainer container = new AtomContainer();
+
+        for(IAtom atom : molecule.atoms())
+            container.addAtom(atom);
+
+        for(IBond bond : molecule.bonds())
+        {
+            if(bond instanceof IQueryBond || bond.getOrder() == null)
+                container.addBond(container.getBuilder().newInstance(IBond.class, bond.getBegin(), bond.getEnd(),
+                        Order.SINGLE));
+            else
+                container.addBond(bond);
+        }
+
+        return container;
     }
 
 
     private static void configureAromaticity(IAtomContainer molecule, AromaticityMode aromaticityMode)
             throws CDKException
     {
-        for(IBond bond : molecule.bonds())
-            if(bond instanceof IQueryBond || bond.getOrder() == Order.UNSET)
+        IAtomContainer container = withPlainBonds(molecule);
+
+        for(IBond bond : container.bonds())
+            if(bond.getOrder() == Order.UNSET)
                 return;
 
         switch(aromaticityMode)
@@ -393,7 +426,7 @@ public class MoleculeCreator
                         return;
 
             case DETECT:
-                aromaticity.get().apply(molecule);
+                aromaticity.get().apply(container);
         }
     }
 
