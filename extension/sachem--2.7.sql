@@ -74,7 +74,8 @@ CREATE FUNCTION "segments"(varchar) RETURNS TABLE (name varchar, molecules int, 
 -- use, and quote every name they put into a statement.
 -- Generates the function of the audit triggers of an index, anew for an index that has one. Every change of a compound
 -- makes a new version of its audit row, also of a row that is pending already, so that a synchronization running
--- meanwhile, which removes only the versions it has read, leaves the change for the next one.
+-- meanwhile, which removes only the versions it has read, leaves the change for the next one. A changed identifier of a
+-- compound removes the document of the old one and adds that of the new one.
 CREATE FUNCTION "create_audit_function"(index_name varchar) RETURNS void AS $$
 DECLARE
     idx int;
@@ -101,7 +102,17 @@ BEGIN
 
         RETURN NEW;
     ELSIF TG_OP = 'UPDATE' THEN
-        IF OLD.%2$s IS NULL AND NEW.%2$s IS NOT NULL THEN
+        IF OLD.%3$s IS DISTINCT FROM NEW.%3$s THEN
+            IF OLD.%2$s IS NOT NULL THEN
+                INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, OLD.%3$s, true)
+                    ON CONFLICT (index, id) DO UPDATE SET delete = true;
+            END IF;
+
+            IF NEW.%2$s IS NOT NULL THEN
+                INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, true)
+                    ON CONFLICT (index, id) DO UPDATE SET delete = true;
+            END IF;
+        ELSIF OLD.%2$s IS NULL AND NEW.%2$s IS NOT NULL THEN
             INSERT INTO sachem.compound_audit AS audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
                 ON CONFLICT (index, id) DO UPDATE SET delete = audit.delete;
         ELSIF OLD.%2$s IS NOT NULL AND NEW.%2$s IS NULL THEN
@@ -160,11 +171,13 @@ END
 $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
 
--- The audit function is dropped with the triggers that use it, wherever the indexed table is now, so an index whose
--- table was dropped or renamed is removed as well.
+-- The audit triggers are found by their function, so that an index is removed also when its table was renamed, or
+-- dropped together with the triggers.
 CREATE FUNCTION "remove_index"(index_name varchar) RETURNS void AS $$
 DECLARE
     idx int;
+    audit_function regprocedure;
+    audit_trigger record;
 BEGIN
     SELECT id INTO idx FROM sachem.configuration AS tbl WHERE tbl.index_name = "remove_index".index_name;
 
@@ -176,7 +189,16 @@ BEGIN
     DELETE FROM sachem.compound_errors WHERE index = idx;
     DELETE FROM sachem.configuration AS tbl WHERE tbl.id = idx;
 
-    EXECUTE format('DROP FUNCTION IF EXISTS sachem.%I() CASCADE', index_name || '_compound_audit');
+    audit_function := to_regprocedure(format('sachem.%I()', index_name || '_compound_audit'));
+
+    IF audit_function IS NOT NULL THEN
+        FOR audit_trigger IN SELECT tgname, tgrelid::regclass AS relation FROM pg_trigger WHERE tgfoid = audit_function::oid
+        LOOP
+            EXECUTE format('DROP TRIGGER %I ON %s', audit_trigger.tgname, audit_trigger.relation);
+        END LOOP;
+
+        EXECUTE format('DROP FUNCTION %s', audit_function);
+    END IF;
 
     PERFORM sachem.cleanup(index_name);
 END
