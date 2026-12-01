@@ -25,9 +25,14 @@ CREATE POLICY compound_errors_readable ON compound_errors FOR SELECT USING (EXIS
         AND has_table_privilege(to_regclass(format('%I.%I', tbl.schema_name, tbl.table_name)), 'SELECT')));
 
 
--- sync_data and cleanup fix their search_path.
-ALTER FUNCTION "sync_data"(varchar, boolean, boolean) SET search_path = pg_catalog, pg_temp;
-ALTER FUNCTION "cleanup"(varchar) SET search_path = pg_catalog, pg_temp;
+-- The functions reading an index are STABLE and those changing it VOLATILE, and sync_data and cleanup fix their
+-- search_path.
+ALTER FUNCTION "index_size"(varchar) STABLE STRICT;
+ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) STABLE;
+ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) STABLE;
+ALTER FUNCTION "sync_data"(varchar, boolean, boolean) VOLATILE SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION "cleanup"(varchar) VOLATILE SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION "segments"(varchar) STABLE;
 
 
 -- The functions managing the indexes as sachem--2.7.sql defines them.
