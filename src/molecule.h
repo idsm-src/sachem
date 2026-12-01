@@ -419,11 +419,11 @@ static inline Molecule *molecule_create(void *memory, const uint8_t *restrict da
             continue;
         }
 
-        bondLists[x * BOND_LIST_BASE_SIZE + bondListSizes[x]++] = y;
-        bondLists[y * BOND_LIST_BASE_SIZE + bondListSizes[y]++] = x;
-
         if(unlikely(bondListSizes[x] == BOND_LIST_BASE_SIZE || bondListSizes[y] == BOND_LIST_BASE_SIZE))
             return NULL;
+
+        bondLists[x * BOND_LIST_BASE_SIZE + bondListSizes[x]++] = y;
+        bondLists[y * BOND_LIST_BASE_SIZE + bondListSizes[y]++] = x;
 
         bondMatrix[x * atomCount + y] = boundIdx;
         bondMatrix[y * atomCount + x] = boundIdx;
@@ -503,11 +503,11 @@ static inline Molecule *molecule_create(void *memory, const uint8_t *restrict da
             bondTypes[boundIdx] = (uint8_t ) (data[offset] >> 4);
 
 
-            bondLists[idx * BOND_LIST_BASE_SIZE + bondListSizes[idx]++] = idy;
-            bondLists[idy * BOND_LIST_BASE_SIZE + bondListSizes[idy]++] = idx;
-
             if(unlikely(bondListSizes[idx] == BOND_LIST_BASE_SIZE || bondListSizes[idy] == BOND_LIST_BASE_SIZE))
                 return NULL;
+
+            bondLists[idx * BOND_LIST_BASE_SIZE + bondListSizes[idx]++] = idy;
+            bondLists[idy * BOND_LIST_BASE_SIZE + bondListSizes[idy]++] = idx;
 
             bondMatrix[idx * atomCount + idy] = boundIdx;
             bondMatrix[idy * atomCount + idx] = boundIdx;
@@ -764,11 +764,11 @@ static inline Molecule *molecule_extend(void *memory, const Molecule *restrict t
     {
         for(int h = 0; h < template->atomHydrogens[a]; h++)
         {
+            if(unlikely(molecule->bondListSizes[a] == BOND_LIST_BASE_SIZE || molecule->bondListSizes[hydrogen] == BOND_LIST_BASE_SIZE))
+                return NULL;
+
             molecule->bondLists[a * BOND_LIST_BASE_SIZE + molecule->bondListSizes[a]++] = hydrogen;
             molecule->bondLists[hydrogen * BOND_LIST_BASE_SIZE + molecule->bondListSizes[hydrogen]++] = a;
-
-            if(unlikely(molecule->bondListSizes[hydrogen] == BOND_LIST_BASE_SIZE || molecule->bondListSizes[hydrogen] == BOND_LIST_BASE_SIZE))
-                return NULL;
 
             molecule->bondMatrix[a * molecule->atomCount + hydrogen] = boundIdx;
             molecule->bondMatrix[hydrogen * molecule->atomCount + a] = boundIdx;

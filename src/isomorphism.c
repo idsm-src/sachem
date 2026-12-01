@@ -9,10 +9,31 @@ static jclass byteBufferClass;
 static jclass outOfMemoryErrorClass;
 static jclass iterationLimitExceededExceptionClass;
 static jclass queryCancelExceptionClass;
+static jclass illegalStateExceptionClass;
 static jmethodID allocateDirectMethod;
 static jmethodID outOfMemoryErrorConstructor;
 static jmethodID iterationLimitExceededExceptionConstructor;
 static jmethodID queryCancelExceptionConstructor;
+
+
+static void throw_out_of_memory_error(JNIEnv *env)
+{
+    jobject error = (*env)->NewObject(env, outOfMemoryErrorClass, outOfMemoryErrorConstructor);
+
+    if(!(*env)->ExceptionCheck(env))
+        (*env)->Throw(env, error);
+}
+
+
+/*
+ * A molecule that does not fit into the structures of the matcher (an atom with more neighbours than a bond list
+ * holds) is refused by an exception, which ends the search with an error instead of a crash of the backend.
+ */
+static void throw_illegal_molecule_exception(JNIEnv *env, const char *message)
+{
+    if(!(*env)->ExceptionCheck(env))
+        (*env)->ThrowNew(env, illegalStateExceptionClass, message);
+}
 
 
 static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyteArray queryArray, jbooleanArray restHArray, jint searchMode, jint chargeMode, jint isotopeMode, jint radicalMode, jint stereoMode)
@@ -20,7 +41,10 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
     uint8_t *query = (uint8_t *) (*env)->GetByteArrayElements(env, queryArray, NULL);
 
     if(unlikely(query == NULL))
+    {
+        throw_out_of_memory_error(env);
         return NULL;
+    }
 
     uint8_t *restH = NULL;
 
@@ -31,6 +55,7 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
         if(unlikely(restH == NULL))
         {
             (*env)->ReleaseByteArrayElements(env, queryArray, (jbyte *) query, JNI_ABORT);
+            throw_out_of_memory_error(env);
             return NULL;
         }
     }
@@ -46,7 +71,11 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
     {
         void *memory = (*env)->GetDirectBufferAddress(env, buffer);
         Molecule *molecule = molecule_create(memory + isosize, query, restH, extended, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE, stereoMode != STEREO_IGNORE, true, false, false, false);
-        vf2state_create(memory, molecule, searchMode, chargeMode, isotopeMode, radicalMode, stereoMode);
+
+        if(likely(molecule != NULL))
+            vf2state_create(memory, molecule, searchMode, chargeMode, isotopeMode, radicalMode, stereoMode);
+        else
+            throw_illegal_molecule_exception(env, "the query molecule has an atom with too many neighbours");
     }
 
     (*env)->ReleaseByteArrayElements(env, queryArray, (jbyte *) query, JNI_ABORT);
@@ -65,11 +94,7 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
 
     if(unlikely(target == NULL))
     {
-        jobject error = (*env)->NewObject(env, outOfMemoryErrorClass, outOfMemoryErrorConstructor);
-
-        if(!(*env)->ExceptionCheck(env))
-            (*env)->Throw(env, error);
-
+        throw_out_of_memory_error(env);
         return -INFINITY;
     }
 
@@ -98,18 +123,22 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
     if(unlikely(molmemory == NULL))
     {
         (*env)->ReleaseByteArrayElements(env, targetArray, (jbyte *) target, JNI_ABORT);
-
-        jobject error = (*env)->NewObject(env, outOfMemoryErrorClass, outOfMemoryErrorConstructor);
-
-        if(!(*env)->ExceptionCheck(env))
-            (*env)->Throw(env, error);
-
+        throw_out_of_memory_error(env);
         return -INFINITY;
     }
 
     if(extend)
     {
         Molecule *query = molecule_extend(molmemory + targetsize + isosize, isomorphism->query);
+
+        if(unlikely(query == NULL))
+        {
+            (*env)->ReleaseByteArrayElements(env, targetArray, (jbyte *) target, JNI_ABORT);
+            free(molmemory);
+            throw_illegal_molecule_exception(env, "the query molecule has an atom with too many neighbours");
+            return -INFINITY;
+        }
+
         isomorphism = vf2state_create(molmemory + targetsize, query, isomorphism->searchMode, isomorphism->chargeMode, isomorphism->isotopeMode, isomorphism->radicalMode, isomorphism->stereoMode);
     }
 
@@ -121,6 +150,13 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
             isomorphism->radicalMode == RADICAL_DEFAULT_AS_STANDARD);
 
     (*env)->ReleaseByteArrayElements(env, targetArray, (jbyte *) target, JNI_ABORT);
+
+    if(unlikely(molecule == NULL))
+    {
+        free(molmemory);
+        throw_illegal_molecule_exception(env, "a target molecule has an atom with too many neighbours");
+        return -INFINITY;
+    }
 
     float score = NAN;
 
@@ -177,6 +213,9 @@ void native_isomorphism_init(JNIEnv *env)
     if((queryCancelExceptionConstructor = (*env)->GetMethodID(env, queryCancelExceptionClass, "<init>", "()V")) == NULL)
         goto error;
 
+    if((illegalStateExceptionClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/lang/IllegalStateException"))) == NULL)
+        goto error;
+
     if((byteBufferClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/nio/ByteBuffer"))) == NULL)
         goto error;
 
@@ -213,6 +252,9 @@ error:
 
     (*env)->DeleteGlobalRef(env, queryCancelExceptionClass);
     queryCancelExceptionClass = NULL;
+
+    (*env)->DeleteGlobalRef(env, illegalStateExceptionClass);
+    illegalStateExceptionClass = NULL;
 
     if(!(*env)->ExceptionCheck(env))
     {
