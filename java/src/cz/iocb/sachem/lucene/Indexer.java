@@ -51,7 +51,7 @@ public class Indexer
     private ArrayBlockingQueue<Document> documentQueue;
 
 
-    private Throwable exception;
+    private volatile Throwable exception;
 
 
     public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
@@ -110,11 +110,7 @@ public class Indexer
                             }
                             catch(Throwable e)
                             {
-                                synchronized(Indexer.this)
-                                {
-                                    if(exception != null)
-                                        exception = e;
-                                }
+                                recordException(e);
                             }
                         }
                     }
@@ -132,24 +128,24 @@ public class Indexer
                 @Override
                 public void run()
                 {
-                    try
+                    /* after a failure, the documents are still taken so that the document threads do not block */
+                    while(true)
                     {
-                        while(true)
+                        try
                         {
                             Document document = documentQueue.take();
 
                             if(document.getFields().isEmpty())
-                                break;
+                                return;
+
+                            if(exception != null)
+                                continue;
 
                             indexer.addDocument(document);
                         }
-                    }
-                    catch(Throwable e)
-                    {
-                        synchronized(Indexer.this)
+                        catch(Throwable e)
                         {
-                            if(exception != null)
-                                exception = e;
+                            recordException(e);
                         }
                     }
                 }
@@ -256,6 +252,13 @@ public class Indexer
         catch(InterruptedException e)
         {
         }
+    }
+
+
+    private synchronized void recordException(Throwable e)
+    {
+        if(exception == null)
+            exception = e;
     }
 
 
