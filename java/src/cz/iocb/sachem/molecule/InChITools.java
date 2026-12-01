@@ -533,8 +533,9 @@ public class InChITools
             case WedgeEnd:
                 return multiplier * -1;
 
-            //case Wavy:
-            //    return multiplier * 4;
+            /* either bond: the stereo of its narrow end is undefined (CDK keeps that end as its first atom) */
+            case Wavy:
+                return multiplier * 4;
 
             case WedgedHashBegin:
                 return multiplier * 6;
@@ -542,8 +543,9 @@ public class InChITools
             case WedgedHashEnd:
                 return multiplier * -6;
 
-            //case Crossed:
-            //    return 3;
+            /* either double bond */
+            case Crossed:
+                return 3;
 
             default:
                 return 0;

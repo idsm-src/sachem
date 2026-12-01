@@ -186,13 +186,22 @@ public class MoleculeCreator
                             stereo.addAll(tautomerInchi.getStereoAtoms());
                             stereo.addAll(tautomerInchi.getStereoBonds());
 
+                            /* the tautomer is a clone of the molecule, its atoms and bonds keep their indices */
                             for(IAtom atom : inchi.getStereoAtoms())
-                                if(!stereo.contains(atom))
-                                    atom.removeProperty(STEREO_FLAG);
+                            {
+                                IAtom tautomerAtom = tautomer.getAtom(molecule.indexOf(atom));
+
+                                if(!stereo.contains(tautomerAtom))
+                                    tautomerAtom.removeProperty(STEREO_FLAG);
+                            }
 
                             for(IBond bond : inchi.getStereoBonds())
-                                if(!stereo.contains(bond))
-                                    bond.removeProperty(STEREO_FLAG);
+                            {
+                                IBond tautomerBond = tautomer.getBond(molecule.indexOf(bond));
+
+                                if(!stereo.contains(tautomerBond))
+                                    tautomerBond.removeProperty(STEREO_FLAG);
+                            }
                         }
 
                         queries.add(tautomer);
