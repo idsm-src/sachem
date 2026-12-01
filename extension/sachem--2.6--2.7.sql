@@ -26,12 +26,12 @@ CREATE POLICY compound_errors_readable ON compound_errors FOR SELECT USING (EXIS
 
 
 -- The functions reading an index are STABLE and those changing it VOLATILE, and sync_data and cleanup fix their
--- search_path.
+-- search_path. cleanup runs with the privileges of its owner, which let it lock the configuration of the index.
 ALTER FUNCTION "index_size"(varchar) STABLE STRICT;
 ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) STABLE;
 ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) STABLE;
 ALTER FUNCTION "sync_data"(varchar, boolean, boolean) VOLATILE SET search_path = pg_catalog, pg_temp;
-ALTER FUNCTION "cleanup"(varchar) VOLATILE SET search_path = pg_catalog, pg_temp;
+ALTER FUNCTION "cleanup"(varchar) VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 ALTER FUNCTION "segments"(varchar) STABLE;
 
 

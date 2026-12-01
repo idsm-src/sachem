@@ -363,6 +363,28 @@ static void delete_directory(int parent, const char *path)
 }
 
 
+/*
+ * Removes the directory of a version of an index that a synchronization left without committing it (it was cancelled,
+ * it failed or its transaction was rolled back), or that an earlier index of the same name left. No other
+ * synchronization works in it, as each one locks the row of its index in the configuration.
+ */
+static void remove_stale_directory(const char *path)
+{
+    struct stat info;
+
+    if(stat(path, &info) != 0)
+    {
+        if(likely(errno == ENOENT))
+            return;
+
+        elog(ERROR, "%s: stat() failed", __func__);
+    }
+
+    elog(NOTICE, "delete stale lucene index '%s'", strrchr(path, '/') + 1);
+    delete_directory(AT_FDCWD, path);
+}
+
+
 PG_FUNCTION_INFO_V1(sync_data);
 Datum sync_data(PG_FUNCTION_ARGS)
 {
@@ -375,14 +397,17 @@ Datum sync_data(PG_FUNCTION_ARGS)
         elog(ERROR, "%s: SPI_connect() failed", __func__);
 
 
-    /* load configuration */
+    /* load configuration, locked so that synchronizations and cleanups of the index run one after another */
     if(unlikely(SPI_execute_with_args("select id, version, quote_ident(schema_name), quote_ident(table_name), "
             "quote_ident(id_column), quote_ident(molfile_column), segments, buffered_docs, buffer_size, "
             "has_table_privilege($2, format('%I.%I', schema_name, table_name), 'SELECT') from "
-            "sachem.configuration where index_name = $1", 2,
+            "sachem.configuration where index_name = $1 for update", 2,
             (Oid[]) { VARCHAROID, OIDOID }, (Datum[]) { PointerGetDatum(index), ObjectIdGetDatum(GetOuterUserId()) },
-            NULL, true, 1) != SPI_OK_SELECT))
+            NULL, false, 1) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
+
+    if(unlikely(SPI_processed == 0))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("index \"%s\" does not exist", text_to_cstring(index))));
 
     if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 10))
         elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
@@ -415,7 +440,10 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
     if(unlikely(oldIndexVersion == 0))
         create_base_directory(indexName);
-    else
+
+    remove_stale_directory(indexPath);
+
+    if(likely(oldIndexVersion != 0))
         link_directory(get_index_path(indexName, oldIndexVersion), indexPath);
 
 
@@ -569,7 +597,8 @@ Datum cleanup(PG_FUNCTION_ARGS)
 
     int version = 0;
 
-    if(unlikely(SPI_execute_with_args("select version from sachem.configuration where index_name = $1",
+    /* locked, so that no synchronization of the index adds a version meanwhile */
+    if(unlikely(SPI_execute_with_args("select version from sachem.configuration where index_name = $1 for update",
             1, (Oid[]) { VARCHAROID }, (Datum[]) { PointerGetDatum(index) }, NULL, false, 1) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
 
