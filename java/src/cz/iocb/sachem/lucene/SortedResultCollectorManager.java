@@ -26,7 +26,7 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
         public int compare(ScoreDoc x, ScoreDoc y)
         {
             if(x.score == y.score)
-                return x.doc - y.doc;
+                return Integer.compare(x.doc, y.doc);
 
             return Float.compare(y.score, x.score);
         }

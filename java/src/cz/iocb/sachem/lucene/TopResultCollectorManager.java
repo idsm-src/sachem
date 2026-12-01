@@ -27,7 +27,7 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
         public int compare(ScoreDoc x, ScoreDoc y)
         {
             if(x.score == y.score)
-                return x.doc - y.doc;
+                return Integer.compare(x.doc, y.doc);
 
             return Float.compare(y.score, x.score);
         }
@@ -69,8 +69,6 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
 
                             limit = Math.min(limit, parent.reader().maxDoc());
                             heap = new ScoreDoc[limit];
-
-                            System.out.println("limit = " + limit);
                         }
                     }
                 }
@@ -97,11 +95,12 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
 
                         synchronized(TopResultCollectorManager.this)
                         {
+                            /* a target whose matching exceeded the iteration limit is reported apart, not ranked */
                             if(score == 0.0f)
                             {
                                 timeouted.add(id);
                             }
-                            if(hits < limit)
+                            else if(hits < limit)
                             {
                                 heap[hits] = new ScoreDoc(id, score);
 
@@ -169,7 +168,9 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
         int ids[] = new int[hits + timeouted.size()];
         float scores[] = new float[hits + timeouted.size()];
 
-        Arrays.sort(heap, 0, hits, comparator);
+        /* an index without segments (of no compound) gives no leaf to collect, so the heap was never created */
+        if(heap != null)
+            Arrays.sort(heap, 0, hits, comparator);
         Collections.sort(timeouted);
 
         for(int i = 0; i < hits; i++)

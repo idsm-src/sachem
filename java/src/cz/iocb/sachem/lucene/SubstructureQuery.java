@@ -285,7 +285,7 @@ public class SubstructureQuery extends Query
             {
                 Scorer scorer = scorer(context);
 
-                if(scorer != null && doc != scorer.iterator().advance(doc))
+                if(scorer != null && doc == scorer.iterator().advance(doc))
                     return Explanation.match(scorer.score(), "match");
 
                 return Explanation.noMatch("no match");
