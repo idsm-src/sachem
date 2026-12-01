@@ -927,7 +927,7 @@ static inline bool vf2state_match_sgroup(const VF2State *restrict vf2state, cons
 }
 
 
-static inline bool vf2state_are_sgroups_valid(const VF2State *restrict vf2state)
+static inline bool vf2state_are_sgroups_valid(VF2State *restrict vf2state)
 {
     SGroup *restrict queryGroups = vf2state->query->sgroups;
     SGroup *restrict targetGroups = vf2state->target->sgroups;
@@ -957,6 +957,10 @@ static inline bool vf2state_are_sgroups_valid(const VF2State *restrict vf2state)
 
         while(t < vf2state->target->sgroupCount)
         {
+            /* the search for an assignment of the sgroups counts to the iteration limit of the match too */
+            if(unlikely(vf2state->counter == 0 || --vf2state->counter == 0) || QUERY_CANCEL_PENDING())
+                return false;
+
             if(!used[t] && vf2state_match_sgroup(vf2state, queryGroups + q, targetGroups + t))
             {
                 used[t] = true;
@@ -977,7 +981,7 @@ static inline bool vf2state_are_sgroups_valid(const VF2State *restrict vf2state)
 }
 
 
-static inline bool vf2state_is_match_valid(const VF2State *restrict vf2state)
+static inline bool vf2state_is_match_valid(VF2State *restrict vf2state)
 {
     const Molecule *restrict query = vf2state->query;
     const Molecule *restrict target = vf2state->target;
@@ -1050,6 +1054,10 @@ static inline bool vf2state_match_core(VF2State *restrict vf2state)
         {
             if(vf2state_is_match_valid(vf2state))
                 return true;
+
+            /* the limit of iterations may have been spent, or the query cancelled, while the sgroups were assigned */
+            if(unlikely(vf2state->counter == 0) || QUERY_CANCEL_PENDING())
+                return false;
 
             goto recursion_return;
         }

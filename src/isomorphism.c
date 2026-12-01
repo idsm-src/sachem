@@ -99,7 +99,10 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
     }
 
     if(isomorphism->searchMode == SEARCH_EXACT && isomorphism->query->sgroups == NULL && molecule_has_sgroup(target))
+    {
+        (*env)->ReleaseByteArrayElements(env, targetArray, (jbyte *) target, JNI_ABORT);
         return NAN;
+    }
 
     bool extend = !isomorphism->query->extended && isomorphism->query->hydrogenAtomCount &&
             (molecule_has_multivalent_hydrogen(target) ||
