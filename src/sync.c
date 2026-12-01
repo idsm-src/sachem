@@ -310,7 +310,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
     char *molfileColumn = text_to_cstring(DatumGetVarCharP(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 6)));
     int32 segments = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 7));
     int32 bufferedDocs = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 8));
-    float8 bufferSize = DatumGetFloat8(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 9));
+    float8 bufferSize = DatumGetFloat4(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 9));
     char *indexName = text_to_cstring(index);
 
 
