@@ -18,12 +18,13 @@ CREATE TABLE configuration (
     table_name      VARCHAR NOT NULL CHECK (char_length(table_name) > 0),
     id_column       VARCHAR NOT NULL CHECK (char_length(id_column) > 0),
     molfile_column  VARCHAR NOT NULL CHECK (char_length(molfile_column) > 0),
-    threads         INT NOT NULL CHECK (char_length(molfile_column) > 0),
-    segments        INT NOT NULL CHECK (char_length(molfile_column) > 0),
-    buffered_docs   INT NOT NULL CHECK (char_length(molfile_column) >= 0),
-    buffer_size     FLOAT4 NOT NULL CHECK (char_length(molfile_column) >= 0),
+    threads         INT NOT NULL CHECK (threads > 0),
+    segments        INT NOT NULL CHECK (segments > 0),
+    buffered_docs   INT NOT NULL CHECK (buffered_docs >= 0),
+    buffer_size     FLOAT4 NOT NULL CHECK (buffer_size >= 0),
     version         INT NOT NULL,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    CHECK (buffered_docs > 0 OR buffer_size > 0)
 );
 
 
