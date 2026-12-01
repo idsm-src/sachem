@@ -24,6 +24,7 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
     BCN Bcn;
     ATOM_SIZES s;
     CANON_STAT CS;
+    CANON_STAT CS2;
     CANON_GLOBALS CG;
     T_GROUP_INFO group_info;
     T_GROUP_INFO *group_info_p = tautomer ? &group_info : NULL;
@@ -31,6 +32,7 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
     memset(&Bcn, 0, sizeof(BCN));
     memset(&s, 0, sizeof(ATOM_SIZES));
     memset(&CS, 0, sizeof(CANON_STAT));
+    memset(&CS2, 0, sizeof(CANON_STAT));
     memset(&CG, 0, sizeof(CANON_GLOBALS));
     memset(&group_info, 0, sizeof(T_GROUP_INFO));
 
@@ -141,7 +143,9 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
     CS.NeighList  = NULL;
     CS.pBCN       = &Bcn;
 
-    CANON_STAT CS2 = CS;
+    /* the arrays allocated by AllocateCS, as Canon_INChI may replace those of CS */
+    CS2 = CS;
+
     if((ret = Canon_INChI(&ic, num_atoms, num_at_tg, at, &CS, &CG, nMode, tautomer)) <= 0)
         goto exit_function;
 
@@ -341,9 +345,6 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
     }
 
 java_exception:
-    FreeNeighList(CS.NeighList);
-    DeAllocateCS(&CS2);
-
     if(stereo_carb_buffer)
         inchi_free(stereo_carb_buffer);
 
@@ -358,6 +359,10 @@ java_exception:
 
 exit_function:
 
+    /* the structures of the canonicalization are freed on every path, whether it got to them or not */
+    FreeNeighList(CS.NeighList);
+    DeAllocateCS(&CS2);
+    SetBitFree(&CG);
     DeAllocBCN(&Bcn);
 
     if(at)
@@ -380,16 +385,22 @@ static int process_molecule(JNIEnv *env, jobject object, inp_ATOM *inp_at, int n
     prep_inp_data.num_inp_atoms = num_atoms;
 
 
-    if((num_components = MarkDisconnectedComponents(&prep_inp_data, 0)) < 0)
-        return -1;
-
     inp_ATOM *component_at = NULL;
+    int ret = 0;
+    int i;
+
+    if((num_components = MarkDisconnectedComponents(&prep_inp_data, 0)) < 0)
+    {
+        ret = -1;
+        goto exit_function;
+    }
 
     if(!(component_at = (inp_ATOM *) inchi_malloc(num_atoms * sizeof(inp_ATOM))))
-        return -1;
+    {
+        ret = -1;
+        goto exit_function;
+    }
 
-    int i;
-    int ret = 0;
     for(i = 1; i <= num_components; i++)
     {
         int component_num_atoms = ExtractConnectedComponent(inp_at, num_atoms, i, component_at);
@@ -405,7 +416,15 @@ static int process_molecule(JNIEnv *env, jobject object, inp_ATOM *inp_at, int n
     }
 
     exit_function:
-        inchi_free(component_at);
+        if(component_at)
+            inchi_free(component_at);
+
+        /* the arrays MarkDisconnectedComponents leaves in the atom data (which itself is the caller's) */
+        if(prep_inp_data.nCurAtLen)
+            inchi_free(prep_inp_data.nCurAtLen);
+
+        if(prep_inp_data.nOldCompNumber)
+            inchi_free(prep_inp_data.nOldCompNumber);
 
     return ret;
 }
