@@ -25,6 +25,14 @@ CREATE POLICY compound_errors_readable ON compound_errors FOR SELECT USING (EXIS
         AND has_table_privilege(to_regclass(format('%I.%I', tbl.schema_name, tbl.table_name)), 'SELECT')));
 
 
+-- The configuration of the indexes is dumped with the database. Its sequence can be read by everyone, as pg_dump reads
+-- it as the role that runs it.
+SELECT pg_catalog.pg_extension_config_dump('configuration', '');
+SELECT pg_catalog.pg_extension_config_dump('configuration_id_seq', '');
+
+GRANT SELECT ON SEQUENCE configuration_id_seq TO PUBLIC;
+
+
 -- The functions reading an index are STABLE and those changing it VOLATILE, and sync_data and cleanup fix their
 -- search_path. cleanup runs with the privileges of its owner, which let it lock the configuration of the index.
 ALTER FUNCTION "index_size"(varchar) STABLE STRICT;

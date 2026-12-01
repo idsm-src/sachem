@@ -42,6 +42,17 @@ static inline Datum SPI_get_value(HeapTuple row, TupleDesc rowdesc, int colnumbe
 }
 
 
+static inline char *get_index_path(const char *indexName, int indexNumber);
+
+
+static inline bool directory_exists(const char *path)
+{
+    struct stat info;
+
+    return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
+}
+
+
 /*
  * The search functions run with the privileges and the search_path of their caller, so the query reading the
  * configuration of an index qualifies all its functions and operators: a caller substituting them in a schema of its
@@ -87,6 +98,10 @@ static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
 
     if(config.version == 0)
         elog(ERROR, "index has not been synced yet");
+
+    if(unlikely(!directory_exists(get_index_path(text_to_cstring(index), config.version))))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE), errmsg("the files of index \"%s\" are missing", text_to_cstring(index)),
+                errhint("A database restored from a dump has no files of its indexes; sachem.sync_data builds an index anew.")));
 
     return config;
 }

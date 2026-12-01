@@ -60,6 +60,17 @@ CREATE POLICY compound_errors_readable ON compound_errors FOR SELECT USING (EXIS
         AND has_table_privilege(to_regclass(format('%I.%I', tbl.schema_name, tbl.table_name)), 'SELECT')));
 
 
+-- The configuration of the indexes is dumped with the database, so that a restored audit trigger refers to an existing
+-- index. The files of an index are not dumped: sync_data builds the index anew when they are missing, from all
+-- compounds of its table, so neither the pending changes in compound_audit nor the log of errors are needed, as the
+-- compounds that the index refuses are logged again then. The sequence of the configuration can be read by everyone,
+-- as the table can: pg_dump reads it as the role that runs it, which need not be a superuser.
+SELECT pg_catalog.pg_extension_config_dump('configuration', '');
+SELECT pg_catalog.pg_extension_config_dump('configuration_id_seq', '');
+
+GRANT SELECT ON SEQUENCE configuration_id_seq TO PUBLIC;
+
+
 -- The functions reading an index are STABLE and those changing it VOLATILE: an IMMUTABLE function of constant arguments
 -- is evaluated by the planner, so that EXPLAIN synchronized an index and a plan cached by PL/pgSQL kept the result.
 CREATE FUNCTION "index_size"(varchar) RETURNS int AS 'MODULE_PATHNAME' LANGUAGE C STABLE STRICT;

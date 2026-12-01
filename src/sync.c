@@ -438,6 +438,25 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
     char *indexPath = get_index_path(indexName, indexVersion);
 
+    /*
+     * The files of an index are missing after the database was restored from a dump, which keeps the configuration
+     * but no files: the index is built anew from all compounds of its table.
+     */
+    if(unlikely(oldIndexVersion != 0 && !directory_exists(get_index_path(indexName, oldIndexVersion))))
+    {
+        elog(NOTICE, "the files of index '%s' are missing, it is built anew", indexName);
+
+        char *query = psprintf("insert into sachem.compound_audit (index, id, delete) select $1, %s, false from %s.%s "
+                "on conflict (index, id) do nothing", idColumn, schemaName, tableName);
+
+        if(unlikely(SPI_execute_with_args(query, 1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, false, 0)
+                != SPI_OK_INSERT))
+            elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
+
+        pfree(query);
+        oldIndexVersion = 0;
+    }
+
     if(unlikely(oldIndexVersion == 0))
         create_base_directory(indexName);
 
