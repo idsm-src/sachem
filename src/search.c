@@ -216,9 +216,9 @@ static jobject lucene_get(VarChar *index)
     int32 threads = config.threads;
 
 
-    jstring name = NULL;
-    jstring folder = NULL;
-    jobject instance = NULL;
+    jstring volatile name = NULL;
+    jstring volatile folder = NULL;
+    jobject volatile instance = NULL;
 
     PG_TRY();
     {
@@ -680,8 +680,8 @@ Datum similarity(PG_FUNCTION_ARGS)
     int32 radius = PG_GETARG_INT32(2);
     Oid aromaticity = PG_GETARG_OID(3);
 
-    jbyteArray mol1Array = NULL;
-    jbyteArray mol2Array = NULL;
+    jbyteArray volatile mol1Array = NULL;
+    jbyteArray volatile mol2Array = NULL;
     float4 similarity;
 
     lucene_search_init();

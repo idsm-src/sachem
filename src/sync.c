@@ -92,7 +92,7 @@ static void indexer_terminate(jobject indexer)
 
 static void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize)
 {
-    jstring folder = NULL;
+    jstring volatile folder = NULL;
 
     PG_TRY();
     {
@@ -116,9 +116,9 @@ static void indexer_begin(jobject indexer, const char *path, int segments, int b
 
 static VarChar *indexer_add(jobject indexer, int32_t id, VarChar *molfile)
 {
-    jbyteArray molfileArray = NULL;
-    jstring message = NULL;
-    VarChar *result = NULL;
+    jbyteArray volatile molfileArray = NULL;
+    jstring volatile message = NULL;
+    VarChar *volatile result = NULL;
 
     PG_TRY();
     {
@@ -254,9 +254,9 @@ static void indexer_rollback(jobject indexer)
 
 static void link_directory(const char *oldPath, const char *newPath)
 {
-    int newdirfd = -1;
-    int olddirfd = -1;
-    DIR *dp = NULL;
+    int volatile newdirfd = -1;
+    int volatile olddirfd = -1;
+    DIR *volatile dp = NULL;
 
 
     PG_TRY();
@@ -317,8 +317,8 @@ static void link_directory(const char *oldPath, const char *newPath)
 
 static void delete_directory(int parent, const char *path)
 {
-    int dirfd = -1;
-    DIR *dp = NULL;
+    int volatile dirfd = -1;
+    DIR *volatile dp = NULL;
 
     PG_TRY();
     {
@@ -635,8 +635,8 @@ Datum cleanup(PG_FUNCTION_ARGS)
 
 
     char *luceneIndexName = get_index_name(version);
-    int dirfd = -1;
-    DIR *dp = NULL;
+    int volatile dirfd = -1;
+    DIR *volatile dp = NULL;
 
     if(unlikely((dirfd = open(get_base_path(indexName), O_DIRECTORY)) == -1 && errno != ENOENT))
         elog(ERROR, "%s: open() failed", __func__);

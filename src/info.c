@@ -34,7 +34,7 @@ static void lucene_info_init(void)
         if(unlikely(SPI_connect() != SPI_OK_CONNECT))
             elog(ERROR, "%s: SPI_connect() failed", __func__);
 
-        TupleDesc desc = NULL;
+        TupleDesc volatile desc = NULL;
 
         PG_MEMCONTEXT_BEGIN(TopMemoryContext);
         PG_TRY();
@@ -121,10 +121,10 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
     int32 version = get_index_config(configQueryPlan, index).version;
 
 
-    jstring folder = NULL;
-    jarray infos = NULL;
-    jobject item = NULL;
-    jobject name = NULL;
+    jstring volatile folder = NULL;
+    jarray volatile infos = NULL;
+    jobject volatile item = NULL;
+    jobject volatile name = NULL;
 
     HeapTuple *result;
 
