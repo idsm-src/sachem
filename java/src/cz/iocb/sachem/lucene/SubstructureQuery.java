@@ -28,6 +28,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
 import org.openscience.cdk.CDKConstants;
@@ -346,6 +347,7 @@ public class SubstructureQuery extends Query
                 private final Scorer innerScorer;
                 private final BinaryDocValues molDocValue;
                 private final NativeIsomorphism isomorphism;
+                private TwoPhaseIterator twoPhaseIterator = null;
 
 
                 protected SingleSubstructureScorer(LeafReaderContext context, Scorer scorer) throws IOException
@@ -361,7 +363,7 @@ public class SubstructureQuery extends Query
                 @Override
                 public int docID()
                 {
-                    return docID;
+                    return innerScorer.iterator().docID();
                 }
 
 
@@ -404,51 +406,43 @@ public class SubstructureQuery extends Query
                 }
 
 
+                /*
+                 * The fingerprint screen gives the candidates, which the expensive verification checks as the second
+                 * phase, so that the searcher tests whether a candidate is deleted before it is verified.
+                 */
+                @Override
+                public TwoPhaseIterator twoPhaseIterator()
+                {
+                    if(twoPhaseIterator == null)
+                    {
+                        DocIdSetIterator approximation = innerScorer.iterator();
+
+                        twoPhaseIterator = new TwoPhaseIterator(approximation)
+                        {
+                            @Override
+                            public boolean matches() throws IOException
+                            {
+                                docID = approximation.docID();
+                                return isValid();
+                            }
+
+
+                            @Override
+                            public float matchCost()
+                            {
+                                return 1000;
+                            }
+                        };
+                    }
+
+                    return twoPhaseIterator;
+                }
+
+
                 @Override
                 public DocIdSetIterator iterator()
                 {
-                    DocIdSetIterator innerDocIdSetIterator = innerScorer.iterator();
-
-                    return new DocIdSetIterator()
-                    {
-                        @Override
-                        public int advance(int target) throws IOException
-                        {
-                            docID = innerDocIdSetIterator.advance(target);
-
-                            if(docID != NO_MORE_DOCS && !isValid())
-                                nextDoc();
-
-                            return docID;
-                        }
-
-
-                        @Override
-                        public int nextDoc() throws IOException
-                        {
-                            while(true)
-                            {
-                                docID = innerDocIdSetIterator.nextDoc();
-
-                                if(docID == NO_MORE_DOCS || isValid())
-                                    return docID;
-                            }
-                        }
-
-
-                        @Override
-                        public int docID()
-                        {
-                            return docID;
-                        }
-
-
-                        @Override
-                        public long cost()
-                        {
-                            return innerDocIdSetIterator.cost();
-                        }
-                    };
+                    return TwoPhaseIterator.asDocIdSetIterator(twoPhaseIterator());
                 }
             }
         }
