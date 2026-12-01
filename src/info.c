@@ -131,6 +131,9 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
 
     SPI_finish();
 
+    if(version == 0)
+        elog(ERROR, "index has not been synced yet");
+
 
     jstring folder = NULL;
     jarray infos = NULL;
