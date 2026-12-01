@@ -42,6 +42,56 @@ static inline Datum SPI_get_value(HeapTuple row, TupleDesc rowdesc, int colnumbe
 }
 
 
+/*
+ * The search functions run with the privileges and the search_path of their caller, so the query reading the
+ * configuration of an index qualifies all its functions and operators: a caller substituting them in a schema of its
+ * own could otherwise get around the check that it may read the indexed table, the only thing that keeps it from the
+ * structures of a table it cannot read.
+ */
+#define INDEX_CONFIG_QUERY "select version, threads, " \
+        "pg_catalog.has_table_privilege(pg_catalog.format('%I.%I', schema_name, table_name), 'SELECT') " \
+        "from sachem.configuration where index_name operator(pg_catalog.=) $1"
+
+
+typedef struct
+{
+    int32 version;
+    int32 threads;
+}
+IndexConfig;
+
+
+static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
+{
+    if(unlikely(SPI_connect() != SPI_OK_CONNECT))
+        elog(ERROR, "%s: SPI_connect() failed", __func__);
+
+    if(unlikely(SPI_execute_plan(plan, (Datum[]) { PointerGetDatum(index) }, NULL, true, 0) != SPI_OK_SELECT))
+        elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
+
+    if(unlikely(SPI_processed == 0))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("index \"%s\" does not exist", text_to_cstring(index))));
+
+    if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 3))
+        elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
+
+    IndexConfig config;
+    config.version = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
+    config.threads = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2));
+    bool readable = DatumGetBool(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 3));
+
+    SPI_finish();
+
+    if(unlikely(!readable))
+        ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE), errmsg("permission denied for the table of index \"%s\"", text_to_cstring(index))));
+
+    if(config.version == 0)
+        elog(ERROR, "index has not been synced yet");
+
+    return config;
+}
+
+
 static inline void create_base_directory(char *indexName)
 {
     Name database = DatumGetName(DirectFunctionCall1(current_database, 0));

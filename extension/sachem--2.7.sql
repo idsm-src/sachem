@@ -50,92 +50,128 @@ GRANT SELECT ON TABLE configuration TO PUBLIC;
 GRANT SELECT ON TABLE compound_errors TO PUBLIC;
 
 
+-- The log of errors quotes the compounds that an index refuses, so a role reads there only the errors of the indexes
+-- whose tables it may read. The functions of the extension write the log as their owner, a superuser, whom the policy
+-- does not concern.
+ALTER TABLE compound_errors ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY compound_errors_readable ON compound_errors FOR SELECT USING (EXISTS (
+    SELECT 1 FROM configuration AS tbl WHERE tbl.id = compound_errors.index
+        AND has_table_privilege(to_regclass(format('%I.%I', tbl.schema_name, tbl.table_name)), 'SELECT')));
+
+
 CREATE FUNCTION "index_size"(varchar) RETURNS int AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE;
 CREATE FUNCTION "substructure_search"(varchar, varchar, search_mode = 'SUBSTRUCTURE', charge_mode = 'DEFAULT_AS_ANY', isotope_mode = 'IGNORE', radical_mode = 'IGNORE', stereo_mode = 'IGNORE', aromaticity_mode = 'AUTO', tautomer_mode = 'IGNORE', int = -1, boolean = false, bigint = 0) RETURNS TABLE (compound int, score float4) AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION "similarity_search"(varchar, varchar, float4 = 0.85, int = 1, aromaticity_mode = 'AUTO', tautomer_mode = 'IGNORE', int = -1, boolean = false) RETURNS TABLE (compound int, score float4) AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION "similarity"(varchar, varchar, int = 1, aromaticity_mode = 'AUTO') RETURNS float4 AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
-CREATE FUNCTION "sync_data"(varchar, boolean = false, boolean = true) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT SECURITY DEFINER;
-CREATE FUNCTION "cleanup"(varchar) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
+CREATE FUNCTION "sync_data"(varchar, boolean = false, boolean = true) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
+CREATE FUNCTION "cleanup"(varchar) RETURNS void AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp;
 CREATE FUNCTION "segments"(varchar) RETURNS TABLE (name varchar, molecules int, deletes int, size bigint) AS 'MODULE_PATHNAME' LANGUAGE C IMMUTABLE STRICT;
 
 
+-- The functions running with the privileges of their owner (SECURITY DEFINER), the audit triggers that add_index
+-- generates included, fix their search_path, so that no caller substitutes its own functions and operators for those they
+-- use, and quote every name they put into a statement.
 CREATE FUNCTION "add_index"(index_name varchar, schema_name varchar, table_name varchar, id_column varchar = 'id', molfile_column varchar = 'molfile', threads int = 4, segments int = 4, buffered_docs int = 1000, buffer_size float8 = 64) RETURNS void AS $$
 DECLARE
     idx int;
+    table_ident text := format('%I.%I', schema_name, table_name);
+    id_ident text := format('%I', id_column);
+    molfile_ident text := format('%I', molfile_column);
 BEGIN
-	INSERT INTO sachem.configuration (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, version) VALUES (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, 0);
+    -- the role calling the function, which is the current one outside it, has to have the privilege to read the table
+    IF NOT has_table_privilege(coalesce(nullif(current_setting('role'), 'none'), session_user)::name, table_ident, 'SELECT') THEN
+        RAISE EXCEPTION 'permission denied for table %', table_name USING ERRCODE = 'insufficient_privilege';
+    END IF;
 
-	SELECT id INTO idx FROM sachem.configuration AS tbl WHERE tbl.index_name = "add_index".index_name;
-	
-	schema_name := quote_ident(schema_name);
-	table_name := quote_ident(table_name);
-    id_column := quote_ident(id_column);
-    molfile_column := quote_ident(molfile_column);	
-    
-	EXECUTE 'CREATE FUNCTION sachem."' || index_name || '_compound_audit"() RETURNS TRIGGER AS
-	$body$
-	BEGIN
-	  IF (TG_OP = ''INSERT'') THEN
-        IF (NEW.' || molfile_column || ' IS NOT NULL) THEN
-	        INSERT INTO sachem.compound_audit (index, id, delete) VALUES (' || idx || ', NEW.' || id_column || ', false)
-	            ON CONFLICT (index, id) DO NOTHING;
-        END IF;
-	    RETURN NEW;
-	  ELSIF (TG_OP = ''UPDATE'') THEN
-        IF (OLD.' || molfile_column || ' IS NULL AND NEW.' || molfile_column || ' IS NOT NULL) THEN
-	       INSERT INTO sachem.compound_audit (index, id, delete) VALUES (' || idx || ', NEW.' || id_column || ', false)
+    INSERT INTO sachem.configuration (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, version)
+        VALUES (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, 0)
+        RETURNING id INTO idx;
+
+    EXECUTE format('CREATE FUNCTION sachem.%I() RETURNS trigger AS %L LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp',
+        index_name || '_compound_audit', format($body$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.%2$s IS NOT NULL THEN
+            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
                 ON CONFLICT (index, id) DO NOTHING;
-        ELSIF (OLD.' || molfile_column || ' IS NOT NULL AND NEW.' || molfile_column || ' IS NULL) THEN
-            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (' || idx || ', NEW.' || id_column || ', true)
-                ON CONFLICT (index, id) DO UPDATE SET delete=true;
-	    ELSIF (OLD.' || molfile_column || ' != NEW.' || molfile_column || ') THEN
-	        INSERT INTO sachem.compound_audit (index, id, delete) VALUES (' || idx || ', NEW.' || id_column || ', true)
-	            ON CONFLICT (index, id) DO UPDATE SET delete=true;
-	    END IF;
-	    RETURN NEW;
-	  ELSIF (TG_OP = ''DELETE'') THEN
-        IF (OLD.' || molfile_column || ' IS NOT NULL) THEN
-	        INSERT INTO sachem.compound_audit (index, id, delete) VALUES (' || idx || ', OLD.' || id_column || ', true)
-	            ON CONFLICT (index, id) DO UPDATE SET delete=true;
         END IF;
-	    RETURN OLD;
-	  ELSIF (TG_OP = ''TRUNCATE'') THEN
-	    INSERT INTO sachem.compound_audit SELECT ' || idx || ', ' || id_column || ', true FROM ' || schema_name || '.' || table_name || ' WHERE ' || molfile_column || ' IS NOT NULL
-	        ON CONFLICT (index, id) DO UPDATE SET delete=true;
-	    RETURN NULL;
-	  END IF;
-	END;
-	$body$ LANGUAGE plpgsql SECURITY DEFINER';
-	
-    EXECUTE 'CREATE TRIGGER "' || index_name || '_sachem_compound_audit" AFTER INSERT OR UPDATE OR DELETE ON ' ||
-        schema_name || '.' || table_name || ' FOR EACH ROW EXECUTE PROCEDURE sachem."' || index_name || '_compound_audit"()';
-	
-	EXECUTE 'CREATE TRIGGER "' || index_name || '_sachem_truncate_compound_audit" BEFORE TRUNCATE ON ' ||
-	    schema_name || '.' || table_name ||  ' FOR EACH STATEMENT EXECUTE PROCEDURE sachem."' || index_name || '_compound_audit"()';
-    
-	EXECUTE 'INSERT INTO sachem.compound_audit (index, id, delete) SELECT ' || idx || ', ' || id_column || ', false FROM ' || schema_name || '.' || table_name;
+
+        RETURN NEW;
+    ELSIF TG_OP = 'UPDATE' THEN
+        IF OLD.%2$s IS NULL AND NEW.%2$s IS NOT NULL THEN
+            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
+                ON CONFLICT (index, id) DO NOTHING;
+        ELSIF OLD.%2$s IS NOT NULL AND NEW.%2$s IS NULL THEN
+            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, true)
+                ON CONFLICT (index, id) DO UPDATE SET delete = true;
+        ELSIF OLD.%2$s != NEW.%2$s THEN
+            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, true)
+                ON CONFLICT (index, id) DO UPDATE SET delete = true;
+        END IF;
+
+        RETURN NEW;
+    ELSIF TG_OP = 'DELETE' THEN
+        IF OLD.%2$s IS NOT NULL THEN
+            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, OLD.%3$s, true)
+                ON CONFLICT (index, id) DO UPDATE SET delete = true;
+        END IF;
+
+        RETURN OLD;
+    ELSIF TG_OP = 'TRUNCATE' THEN
+        INSERT INTO sachem.compound_audit SELECT %1$s, %3$s, true FROM %4$s WHERE %2$s IS NOT NULL
+            ON CONFLICT (index, id) DO UPDATE SET delete = true;
+
+        RETURN NULL;
+    END IF;
 END
-$$ LANGUAGE PLPGSQL STRICT SECURITY DEFINER;
+$body$, idx, molfile_ident, id_ident, table_ident));
+
+    EXECUTE format('CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE PROCEDURE sachem.%I()',
+        index_name || '_sachem_compound_audit', table_ident, index_name || '_compound_audit');
+
+    EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON %s FOR EACH STATEMENT EXECUTE PROCEDURE sachem.%I()',
+        index_name || '_sachem_truncate_compound_audit', table_ident, index_name || '_compound_audit');
+
+    EXECUTE format('INSERT INTO sachem.compound_audit (index, id, delete) SELECT %s, %s, false FROM %s', idx, id_ident, table_ident);
+END
+$$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
 
 
+-- The audit function is dropped with the triggers that use it, wherever the indexed table is now, so an index whose
+-- table was dropped or renamed is removed as well.
 CREATE FUNCTION "remove_index"(index_name varchar) RETURNS void AS $$
 DECLARE
     idx int;
-    schema_name varchar;
-    table_name varchar;
 BEGIN
-	SELECT id INTO idx FROM sachem.configuration AS tbl WHERE tbl.index_name = "remove_index".index_name;
-    SELECT quote_ident(tbl.schema_name) INTO schema_name FROM sachem.configuration AS tbl WHERE tbl.index_name = "remove_index".index_name;
-    SELECT quote_ident(tbl.table_name) INTO table_name FROM sachem.configuration AS tbl WHERE tbl.index_name = "remove_index".index_name;
-	
-	DELETE FROM sachem.compound_audit WHERE index = idx;
-	DELETE FROM sachem.compound_errors WHERE index = idx;
-	DELETE FROM sachem.configuration AS tbl WHERE tbl.id = idx;
-	
-	EXECUTE 'DROP TRIGGER "' || index_name || '_sachem_compound_audit" ON ' || schema_name || '.' || table_name;
-    EXECUTE 'DROP TRIGGER "' || index_name || '_sachem_truncate_compound_audit" ON ' || schema_name || '.' || table_name;
-    EXECUTE 'DROP FUNCTION sachem."' || index_name || '_compound_audit"()';
-    
+    SELECT id INTO idx FROM sachem.configuration AS tbl WHERE tbl.index_name = "remove_index".index_name;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'index "%" does not exist', index_name USING ERRCODE = 'undefined_object';
+    END IF;
+
+    DELETE FROM sachem.compound_audit WHERE index = idx;
+    DELETE FROM sachem.compound_errors WHERE index = idx;
+    DELETE FROM sachem.configuration AS tbl WHERE tbl.id = idx;
+
+    EXECUTE format('DROP FUNCTION IF EXISTS sachem.%I() CASCADE', index_name || '_compound_audit');
+
     PERFORM sachem.cleanup(index_name);
 END
-$$ LANGUAGE PLPGSQL STRICT SECURITY DEFINER;
+$$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
+
+
+-- Only the owner of the extension, the owner of the database and the roles granted these functions manage indexes, and
+-- only those of the tables they may read: like the searches, add_index and sync_data require the privilege to read the
+-- indexed table, because an index and the log of its errors tell what the table holds. The owner of the database
+-- manages indexes whoever owns the extension, because a database restored from a dump has the extension created anew,
+-- and so owned, by the role that restores it.
+REVOKE EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "remove_index"(varchar) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "cleanup"(varchar) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) TO @extowner@, pg_database_owner;
+GRANT EXECUTE ON FUNCTION "remove_index"(varchar) TO @extowner@, pg_database_owner;
+GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) TO @extowner@, pg_database_owner;
+GRANT EXECUTE ON FUNCTION "cleanup"(varchar) TO @extowner@, pg_database_owner;

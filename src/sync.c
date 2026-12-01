@@ -294,13 +294,23 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
     /* load configuration */
     if(unlikely(SPI_execute_with_args("select id, version, quote_ident(schema_name), quote_ident(table_name), "
-            "quote_ident(id_column), quote_ident(molfile_column), segments, buffered_docs, buffer_size from "
-            "sachem.configuration where index_name = $1", 1,
-            (Oid[]) { VARCHAROID }, (Datum[]) { PointerGetDatum(index) }, NULL, true, 1) != SPI_OK_SELECT))
+            "quote_ident(id_column), quote_ident(molfile_column), segments, buffered_docs, buffer_size, "
+            "has_table_privilege($2, format('%I.%I', schema_name, table_name), 'SELECT') from "
+            "sachem.configuration where index_name = $1", 2,
+            (Oid[]) { VARCHAROID, OIDOID }, (Datum[]) { PointerGetDatum(index), ObjectIdGetDatum(GetOuterUserId()) },
+            NULL, true, 1) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
 
-    if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 9))
+    if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 10))
         elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
+
+    /*
+     * The function reads the table with the privileges of its owner and tells what it finds: the compounds it cannot
+     * read are quoted in its notices and in the log of errors. So the role calling it, the current one outside the
+     * function, has to have the privilege to read the table.
+     */
+    if(unlikely(!DatumGetBool(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 10))))
+        ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE), errmsg("permission denied for the table of index \"%s\"", text_to_cstring(index))));
 
     Datum indexId = SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
     Datum version = SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);

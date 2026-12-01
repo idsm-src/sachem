@@ -229,7 +229,7 @@ static void lucene_search_init(void)
         if(unlikely(SPI_connect() != SPI_OK_CONNECT))
             elog(ERROR, "%s: SPI_connect() failed", __func__);
 
-        SPIPlanPtr plan = SPI_prepare("select version, threads from sachem.configuration where index_name = $1", 1, (Oid[]) { VARCHAROID });
+        SPIPlanPtr plan = SPI_prepare(INDEX_CONFIG_QUERY, 1, (Oid[]) { VARCHAROID });
 
         if(unlikely(SPI_keepplan(plan) == SPI_ERROR_ARGUMENT))
             elog(ERROR, "%s: SPI_keepplan() failed", __func__);
@@ -296,22 +296,9 @@ static jobject lucene_get(VarChar *index)
     lucene_search_init();
 
 
-    if(unlikely(SPI_connect() != SPI_OK_CONNECT))
-        elog(ERROR, "%s: SPI_connect() failed", __func__);
-
-    if(unlikely(SPI_execute_plan(configQueryPlan, (Datum[]) { PointerGetDatum(index) }, NULL, true, 0) != SPI_OK_SELECT))
-        elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
-
-    if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 2))
-        elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
-
-    int32 version = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
-    int32 threads = DatumGetInt32(SPI_get_value(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2));
-
-    SPI_finish();
-
-    if(version == 0)
-        elog(ERROR, "index has not been synced yet");
+    IndexConfig config = get_index_config(configQueryPlan, index);
+    int32 version = config.version;
+    int32 threads = config.threads;
 
 
     jstring name = NULL;
