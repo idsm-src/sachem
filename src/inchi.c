@@ -153,8 +153,12 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
     int nLenLinearCTStereoCarb = bHasIsotopicAtoms ? CS.nLenLinearCTIsotopicStereoCarb : CS.nLenLinearCTStereoCarb;
     int nLenLinearCTStereoDble = bHasIsotopicAtoms ? CS.nLenLinearCTIsotopicStereoDble : CS.nLenLinearCTStereoDble;
 
-    if(nLenCanonOrdStereo <= 0 || (nLenLinearCTStereoCarb <= 0 && nLenLinearCTStereoDble <= 0))
-        goto exit_function;
+    /* a component without stereo exports no stereo, but its tautomerism still has to be exported */
+    if(nLenCanonOrdStereo <= 0 || nLenLinearCTStereoCarb < 0)
+        nLenLinearCTStereoCarb = 0;
+
+    if(nLenCanonOrdStereo <= 0 || nLenLinearCTStereoDble < 0)
+        nLenLinearCTStereoDble = 0;
 
     int stereo_carb_len = 0;
     int stereo_dble_len = 0;
@@ -172,8 +176,9 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
         if(max_num_endpoints < group_info.t_group[i].nNumEndpoints)
             max_num_endpoints = group_info.t_group[i].nNumEndpoints;
 
-    jshort *stereo_carb_buffer = (jshort *) inchi_malloc((nLenLinearCTStereoCarb + nLenLinearCTStereoDble) * 2 * sizeof(jshort));
-    jshort *stereo_dble_buffer = (jshort *) inchi_malloc(3 * nLenLinearCTStereoDble * sizeof(jshort));
+    /* one more item each, so that no buffer is allocated empty */
+    jshort *stereo_carb_buffer = (jshort *) inchi_malloc(((nLenLinearCTStereoCarb + nLenLinearCTStereoDble) * 2 + 1) * sizeof(jshort));
+    jshort *stereo_dble_buffer = (jshort *) inchi_malloc((3 * nLenLinearCTStereoDble + 1) * sizeof(jshort));
     jshort *altern_bond_buffer = bond_count ? (jshort *) inchi_malloc(2 * bond_count * sizeof(jshort)) : NULL;
     jshort *t_group_buffer = group_info.num_t_groups ? (jshort *) inchi_malloc((2 + max_num_endpoints) * sizeof(jshort)) : NULL;
 
