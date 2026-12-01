@@ -282,8 +282,16 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
         goto java_exception;
     }
 
+    /* a callback that throws ends the export, the exception staying pending for the caller of the native method */
     (*env)->SetShortArrayRegion(env, array, 0, stereo_carb_len, stereo_carb_buffer);
     (*env)->CallVoidMethod(env, object, setStereoAtomsMethod, array);
+    (*env)->DeleteLocalRef(env, array);
+
+    if((*env)->ExceptionCheck(env))
+    {
+        ret = -1;
+        goto java_exception;
+    }
 
     if((array = (*env)->NewShortArray(env, stereo_dble_len)) == NULL)
     {
@@ -293,6 +301,13 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
 
     (*env)->SetShortArrayRegion(env, array, 0, stereo_dble_len, stereo_dble_buffer);
     (*env)->CallVoidMethod(env, object, setStereoBondsMethod, array);
+    (*env)->DeleteLocalRef(env, array);
+
+    if((*env)->ExceptionCheck(env))
+    {
+        ret = -1;
+        goto java_exception;
+    }
 
     if(tautomer)
     {
@@ -319,6 +334,13 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
 
         (*env)->SetShortArrayRegion(env, array, 0, altern_bond_len, altern_bond_buffer);
         (*env)->CallVoidMethod(env, object, setAlternatingBondsMethod, array);
+        (*env)->DeleteLocalRef(env, array);
+
+        if((*env)->ExceptionCheck(env))
+        {
+            ret = -1;
+            goto java_exception;
+        }
 
         for(i = 0; i < group_info.num_t_groups; i++)
         {
@@ -341,6 +363,13 @@ static int process_component(JNIEnv *env, jobject object, inp_ATOM *inp_at, int 
 
             (*env)->SetShortArrayRegion(env, array, 0, group_size, t_group_buffer);
             (*env)->CallVoidMethod(env, object, setTautomericGroupMethod, array);
+            (*env)->DeleteLocalRef(env, array);
+
+            if((*env)->ExceptionCheck(env))
+            {
+                ret = -1;
+                goto java_exception;
+            }
         }
     }
 
