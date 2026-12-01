@@ -3,6 +3,7 @@
 #include <catalog/namespace.h>
 #include <executor/spi.h>
 #include <utils/memutils.h>
+#include <utils/tuplestore.h>
 #include <funcapi.h>
 #include <math.h>
 #include "enum.h"
@@ -10,25 +11,7 @@
 #include "sachem.h"
 
 
-typedef struct
-{
-    VarChar *index;
-    jstring name;
-
-    int32 length;
-    int32 possition;
-
-    jarray idsArray;
-    jint *ids;
-
-    jarray scoresArray;
-    jfloat *scores;
-}
-LuceneResult;
-
-
 static bool initialized = false;
-static TupleDesc tupdesc = NULL;
 static SPIPlanPtr configQueryPlan = NULL;
 
 static EnumValue searchModeTable[2];
@@ -184,45 +167,6 @@ static void lucene_search_init(void)
     }
 
 
-    /* create tuple description */
-    if(unlikely(tupdesc == NULL))
-    {
-        if(unlikely(SPI_connect() != SPI_OK_CONNECT))
-            elog(ERROR, "%s: SPI_connect() failed", __func__);
-
-        TupleDesc desc = NULL;
-
-        PG_MEMCONTEXT_BEGIN(TopMemoryContext);
-        PG_TRY();
-        {
-            #if PG_VERSION_NUM >= 120000
-            desc = CreateTemplateTupleDesc(2);
-            #else
-            desc = CreateTemplateTupleDesc(2, false);
-            #endif
-
-            TupleDescInitEntry(desc, (AttrNumber) 1, "compound", INT4OID, -1, 0);
-            TupleDescInitEntry(desc, (AttrNumber) 2, "score", FLOAT4OID, -1, 0);
-            #if PG_VERSION_NUM >= 190000
-            TupleDescFinalize(desc);
-            #endif
-            desc = BlessTupleDesc(desc);
-            tupdesc = desc;
-        }
-        PG_CATCH();
-        {
-            if(desc != NULL)
-                FreeTupleDesc(desc);
-
-            PG_RE_THROW();
-        }
-        PG_END_TRY();
-        PG_MEMCONTEXT_END();
-
-        SPI_finish();
-    }
-
-
     /* prepare snapshot query plan */
     if(unlikely(configQueryPlan == NULL))
     {
@@ -317,6 +261,7 @@ static jobject lucene_get(VarChar *index)
         java_check_exception(__func__);
 
         JavaDeleteRef(name);
+        JavaDeleteRef(folder);
     }
     PG_CATCH();
     {
@@ -345,173 +290,186 @@ static int32 lucene_index_size(jobject lucene)
 }
 
 
-static HeapTuple lucene_result_get_item(LuceneResult *result)
+/*
+ * Takes the pending Java exception if it is an instance of the given class and returns its message; any other exception
+ * stays pending. The exception is cleared before its message is asked for, as JNI allows no call while one is pending.
+ */
+static char *take_exception_message(jclass exceptionClass)
 {
-    while(result->possition < result->length && result->scores[result->possition] == 0)
-    {
-        char *idx = text_to_cstring(result->index);
-        const char *name = (*env)->GetStringUTFChars(env, result->name, NULL);
+    jthrowable exception = (*env)->ExceptionOccurred(env);
 
-        if(name == NULL)
-            elog(NOTICE, "<unknown>: isomorphism: iteration limit exceeded for target %i in index '%s'", result->ids[result->possition++], idx);
-        else if(name[0] == '\0')
-            elog(NOTICE, "<unnamed>: isomorphism: iteration limit exceeded for target %i in index '%s'", result->ids[result->possition++], idx);
-        else
-            elog(NOTICE, "'%s': isomorphism: iteration limit exceeded for target %i in index '%s'", name, result->ids[result->possition++], idx);
-
-        pfree(idx);
-
-        if(name != NULL)
-            (*env)->ReleaseStringUTFChars(env, result->name, name);
-    }
-
-    if(unlikely(result->possition == result->length))
+    if(exception == NULL)
         return NULL;
 
-    bool isnull[2] = {0, 0};
-    Datum values[2] = {Int32GetDatum(result->ids[result->possition]), Float4GetDatum(result->scores[result->possition])};
-    HeapTuple tuple = heap_form_tuple(tupdesc, values, isnull);
+    (*env)->ExceptionClear(env);
 
-    result->possition++;
-
-    return tuple;
-}
-
-
-static void lucene_result_free(LuceneResult *result)
-{
-    if(likely(result != NULL))
+    if(!(*env)->IsInstanceOf(env, exception, exceptionClass))
     {
-        JavaDeleteRef(result->name);
-        JavaDeleteIntegerArray(result->idsArray, result->ids, JNI_ABORT);
-        JavaDeleteFloatArray(result->scoresArray, result->scores, JNI_ABORT);
+        (*env)->Throw(env, exception);
+        JavaDeleteRef(exception);
+        return NULL;
     }
-}
 
+    char *result = "unknown jvm error";
+    jstring message = (jstring) (*env)->CallObjectMethod(env, exception, getMessageMethod);
 
-static LuceneResult *lucene_subsearch(jobject lucene, VarChar *index, VarChar *query, int32 topn, bool sort, Oid search,
-        Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
-{
-    LuceneResult *result = NULL;
-    jbyteArray queryArray = NULL;
-    jobject handler = NULL;
-
-
-    PG_TRY();
+    if((*env)->ExceptionCheck(env))
     {
-        size_t length = VARSIZE(query) - VARHDRSZ;
+        (*env)->ExceptionClear(env);
+    }
+    else if(message != NULL)
+    {
+        const char *mstr = (*env)->GetStringUTFChars(env, message, NULL);
 
-        queryArray = (jbyteArray) (*env)->NewByteArray(env, length);
-        java_check_exception(__func__);
-
-        (*env)->SetByteArrayRegion(env, queryArray, 0, length, (jbyte *) VARDATA(query));
-        java_check_exception(__func__);
-
-        handler = (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
-                ConvertEnumValue(searchModeTable, search),
-                ConvertEnumValue(chargeModeTable, charge),
-                ConvertEnumValue(isotopeModeTable, isotope),
-                ConvertEnumValue(radicalModeTable, radical),
-                ConvertEnumValue(stereoModeTable, stereo),
-                ConvertEnumValue(aromaticityModeTable,  aromaticity),
-                ConvertEnumValue(tautomerModeTable,  tautomers),
-                matchingLimit);
-
-        jthrowable exception = (*env)->ExceptionOccurred(env);
-
-        if(exception != NULL && (*env)->IsInstanceOf(env, exception, tautomerExceptionClass) && tautomers == tautomerModeTable[1].oid)
+        if(mstr != NULL)
         {
-            jstring message = (jstring)(*env)->CallObjectMethod(env, exception, getMessageMethod);
-            const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
-
-            elog(WARNING, "tautomers cannot be generated: %s", mstr != NULL ? mstr : "unknown jvm error");
-
-            if(mstr != NULL)
-                (*env)->ReleaseStringUTFChars(env, message, mstr);
-
-            (*env)->ExceptionClear(env);
-            JavaDeleteRef(message);
-            JavaDeleteRef(exception);
-
-            handler = (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
-                    ConvertEnumValue(searchModeTable, search),
-                    ConvertEnumValue(chargeModeTable, charge),
-                    ConvertEnumValue(isotopeModeTable, isotope),
-                    ConvertEnumValue(radicalModeTable, radical),
-                    ConvertEnumValue(stereoModeTable, stereo),
-                    ConvertEnumValue(aromaticityModeTable,  aromaticity),
-                    tautomerModeTable[0].object,
-                    matchingLimit);
-
-            exception = (*env)->ExceptionOccurred(env);
+            result = pstrdup(mstr);
+            (*env)->ReleaseStringUTFChars(env, message, mstr);
         }
-
-        if(exception != NULL && (*env)->IsInstanceOf(env, exception, inchiExceptionClass) && stereo == stereoModeTable[1].oid)
+        else
         {
-            jstring message = (jstring)(*env)->CallObjectMethod(env, exception, getMessageMethod);
-            const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
-
-            elog(WARNING, "stereo cannot be determined: %s", mstr != NULL ? mstr : "unknown jvm error");
-
-            if(mstr != NULL)
-                (*env)->ReleaseStringUTFChars(env, message, mstr);
-
             (*env)->ExceptionClear(env);
-            JavaDeleteRef(message);
-            JavaDeleteRef(exception);
-
-            handler = (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
-                    ConvertEnumValue(searchModeTable, search),
-                    ConvertEnumValue(chargeModeTable, charge),
-                    ConvertEnumValue(isotopeModeTable, isotope),
-                    ConvertEnumValue(radicalModeTable, radical),
-                    stereoModeTable[0].object,
-                    ConvertEnumValue(aromaticityModeTable,  aromaticity),
-                    tautomerModeTable[0].object,
-                    matchingLimit);
         }
-
-        java_check_exception(__func__);
-
-        JavaDeleteRef(queryArray);
-
-        result = palloc0(sizeof(LuceneResult));
-
-        result->index = index;
-        result->name = (jstring) (*env)->GetObjectField(env, handler, nameField);
-
-        result->idsArray = (*env)->GetObjectField(env, handler, idsField);
-        result->ids = (*env)->GetIntArrayElements(env, result->idsArray, NULL);
-
-        result->scoresArray = (*env)->GetObjectField(env, handler, scoresField);
-        result->scores = (*env)->GetFloatArrayElements(env, result->scoresArray, NULL);
-
-        result->length = (*env)->GetIntField(env, handler, lengthField);
-
-        if(result->ids == NULL || result->scores == NULL)
-            elog(ERROR, "out of memmory");;
     }
-    PG_CATCH();
-    {
-        JavaDeleteRef(queryArray);
-        JavaDeleteRef(handler);
-        lucene_result_free(result);
 
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
+    JavaDeleteRef(message);
+    JavaDeleteRef(exception);
 
     return result;
 }
 
 
-static LuceneResult *lucene_simsearch(jobject lucene, VarChar *index, VarChar *query, int32 topn, bool sort,
-        float4 threshold, int32 radius, Oid aromaticity, Oid tautomers)
+/*
+ * The search functions return their results in a tuplestore filled by the call that searches, so that nothing the JVM
+ * holds outlives the call: a function returning a row per call would hold the arrays of the results until its last
+ * row, which an executor stopping early (LIMIT, an error) never asks for.
+ */
+static Tuplestorestate *init_result_store(FunctionCallInfo fcinfo, TupleDesc *desc)
 {
-    LuceneResult *result = NULL;
-    jbyteArray queryArray = NULL;
-    jobject handler = NULL;
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
+    if(rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) || !(rsinfo->allowedModes & SFRM_Materialize))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("set-valued function called in context that cannot accept a set")));
+
+    MemoryContext oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+
+    if(get_call_result_type(fcinfo, NULL, desc) != TYPEFUNC_COMPOSITE)
+        elog(ERROR, "%s: return type must be a row type", __func__);
+
+    Tuplestorestate *store = tuplestore_begin_heap(rsinfo->allowedModes & SFRM_Materialize_Random, false, work_mem);
+
+    rsinfo->returnMode = SFRM_Materialize;
+    rsinfo->setResult = store;
+    rsinfo->setDesc = *desc;
+
+    MemoryContextSwitchTo(oldcontext);
+
+    return store;
+}
+
+
+static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar *index, jobject handler)
+{
+    jstring volatile name = NULL;
+    jintArray volatile idsArray = NULL;
+    jfloatArray volatile scoresArray = NULL;
+    jint *volatile ids = NULL;
+    jfloat *volatile scores = NULL;
+
+    PG_TRY();
+    {
+        name = (jstring) (*env)->GetObjectField(env, handler, nameField);
+        idsArray = (jintArray) (*env)->GetObjectField(env, handler, idsField);
+        scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
+        jint length = (*env)->GetIntField(env, handler, lengthField);
+        java_check_exception(__func__);
+
+        if(unlikely(length > (*env)->GetArrayLength(env, idsArray) || length > (*env)->GetArrayLength(env, scoresArray)))
+            elog(ERROR, "%s: inconsistent search result", __func__);
+
+        ids = (*env)->GetIntArrayElements(env, idsArray, NULL);
+        scores = (*env)->GetFloatArrayElements(env, scoresArray, NULL);
+
+        if(unlikely(ids == NULL || scores == NULL))
+        {
+            java_check_exception(__func__);
+            elog(ERROR, "out of memory");
+        }
+
+        char *indexName = NULL;
+        char *queryName = NULL;
+
+        for(int i = 0; i < length; i++)
+        {
+            CHECK_FOR_INTERRUPTS();
+
+            /* a zero score marks a target whose matching exceeded the iteration limit */
+            if(scores[i] == 0)
+            {
+                if(queryName == NULL)
+                {
+                    indexName = text_to_cstring(index);
+                    const char *mstr = name != NULL ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
+
+                    if(mstr == NULL)
+                    {
+                        (*env)->ExceptionClear(env);
+                        queryName = "<unknown>";
+                    }
+                    else
+                    {
+                        queryName = mstr[0] == '\0' ? "<unnamed>" : psprintf("'%s'", mstr);
+                        (*env)->ReleaseStringUTFChars(env, name, mstr);
+                    }
+                }
+
+                elog(NOTICE, "%s: isomorphism: iteration limit exceeded for target %i in index '%s'", queryName, ids[i], indexName);
+                continue;
+            }
+
+            Datum values[2] = { Int32GetDatum(ids[i]), Float4GetDatum(scores[i]) };
+            bool nulls[2] = { false, false };
+
+            tuplestore_putvalues(store, desc, values, nulls);
+        }
+
+        JavaDeleteIntegerArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
+        JavaDeleteRef(name);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteIntegerArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
+        JavaDeleteRef(name);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+
+static jobject call_subsearch(jobject lucene, jbyteArray queryArray, int32 topn, bool sort, Oid search, Oid charge,
+        Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit)
+{
+    return (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
+            ConvertEnumValue(searchModeTable, search),
+            ConvertEnumValue(chargeModeTable, charge),
+            ConvertEnumValue(isotopeModeTable, isotope),
+            ConvertEnumValue(radicalModeTable, radical),
+            stereoMode,
+            ConvertEnumValue(aromaticityModeTable, aromaticity),
+            tautomerMode,
+            matchingLimit);
+}
+
+
+static jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
+        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    jbyteArray volatile queryArray = NULL;
+    jobject volatile handler = NULL;
 
     PG_TRY();
     {
@@ -523,25 +481,74 @@ static LuceneResult *lucene_simsearch(jobject lucene, VarChar *index, VarChar *q
         (*env)->SetByteArrayRegion(env, queryArray, 0, length, (jbyte *) VARDATA(query));
         java_check_exception(__func__);
 
+        jobject stereoMode = ConvertEnumValue(stereoModeTable, stereo);
+        jobject tautomerMode = ConvertEnumValue(tautomerModeTable, tautomers);
+        char *message;
+
+        handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+                aromaticity, tautomerMode, matchingLimit);
+
+        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
+        {
+            elog(WARNING, "tautomers cannot be generated: %s", message);
+
+            tautomerMode = tautomerModeTable[0].object;
+            handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+                    aromaticity, tautomerMode, matchingLimit);
+        }
+
+        if(stereo == stereoModeTable[1].oid && (message = take_exception_message(inchiExceptionClass)) != NULL)
+        {
+            elog(WARNING, "stereo cannot be determined: %s", message);
+
+            stereoMode = stereoModeTable[0].object;
+            tautomerMode = tautomerModeTable[0].object;
+            handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+                    aromaticity, tautomerMode, matchingLimit);
+        }
+
+        java_check_exception(__func__);
+
+        JavaDeleteRef(queryArray);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(queryArray);
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return handler;
+}
+
+
+static jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
+        Oid aromaticity, Oid tautomers)
+{
+    jbyteArray volatile queryArray = NULL;
+    jobject volatile handler = NULL;
+
+    PG_TRY();
+    {
+        size_t length = VARSIZE(query) - VARHDRSZ;
+
+        queryArray = (jbyteArray) (*env)->NewByteArray(env, length);
+        java_check_exception(__func__);
+
+        (*env)->SetByteArrayRegion(env, queryArray, 0, length, (jbyte *) VARDATA(query));
+        java_check_exception(__func__);
+
+        char *message;
+
         handler = (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
                 ConvertEnumValue(aromaticityModeTable, aromaticity),
                 ConvertEnumValue(tautomerModeTable, tautomers));
 
-        jthrowable exception = (*env)->ExceptionOccurred(env);
-
-        if(exception != NULL && (*env)->IsInstanceOf(env, exception, tautomerExceptionClass) && tautomers == tautomerModeTable[1].oid)
+        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
-            jstring message = (jstring)(*env)->CallObjectMethod(env, exception, getMessageMethod);
-            const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
-
-            elog(WARNING, "tautomers cannot be generated: %s", mstr != NULL ? mstr : "unknown jvm error");
-
-            if(mstr != NULL)
-                (*env)->ReleaseStringUTFChars(env, message, mstr);
-
-            (*env)->ExceptionClear(env);
-            JavaDeleteRef(message);
-            JavaDeleteRef(exception);
+            elog(WARNING, "tautomers cannot be generated: %s", message);
 
             handler = (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
                     ConvertEnumValue(aromaticityModeTable, aromaticity),
@@ -551,34 +558,17 @@ static LuceneResult *lucene_simsearch(jobject lucene, VarChar *index, VarChar *q
         java_check_exception(__func__);
 
         JavaDeleteRef(queryArray);
-
-        result = palloc0(sizeof(LuceneResult));
-
-        result->index = index;
-        result->name = (jstring) (*env)->GetObjectField(env, handler, nameField);
-
-        result->idsArray = (*env)->GetObjectField(env, handler, idsField);
-        result->ids = (*env)->GetIntArrayElements(env, result->idsArray, NULL);
-
-        result->scoresArray = (*env)->GetObjectField(env, handler, scoresField);
-        result->scores = (*env)->GetFloatArrayElements(env, result->scoresArray, NULL);
-
-        result->length = (*env)->GetArrayLength(env, result->idsArray);
-
-        if(result->ids == NULL || result->scores == NULL)
-            elog(ERROR, "out of memmory");;
     }
     PG_CATCH();
     {
         JavaDeleteRef(queryArray);
         JavaDeleteRef(handler);
-        lucene_result_free(result);
 
         PG_RE_THROW();
     }
     PG_END_TRY();
 
-    return result;
+    return handler;
 }
 
 
@@ -603,129 +593,92 @@ Datum index_size(PG_FUNCTION_ARGS)
     }
     PG_END_TRY();
 
-    return size;
+    PG_RETURN_INT32(size);
 }
 
 
 PG_FUNCTION_INFO_V1(substructure_search);
 Datum substructure_search(PG_FUNCTION_ARGS)
 {
-    if(unlikely(SRF_IS_FIRSTCALL()))
-    {
-        FuncCallContext *funcctx = SRF_FIRSTCALL_INIT();
+    VarChar *index = PG_GETARG_VARCHAR_P(0);
+    VarChar *query = PG_GETARG_VARCHAR_P(1);
+    Oid search = PG_GETARG_OID(2);
+    Oid charge = PG_GETARG_OID(3);
+    Oid isotope = PG_GETARG_OID(4);
+    Oid radical = PG_GETARG_OID(5);
+    Oid stereo = PG_GETARG_OID(6);
+    Oid aromaticity = PG_GETARG_OID(7);
+    Oid tautomers = PG_GETARG_OID(8);
+    int32 topn = PG_GETARG_INT32(9);
+    bool sort = PG_GETARG_BOOL(10);
+    int64 matchingLimit = PG_GETARG_INT64(11);
 
-        VarChar *index = PG_GETARG_VARCHAR_P(0);
-        VarChar *query = PG_GETARG_VARCHAR_P(1);
-        Oid search = PG_GETARG_OID(2);
-        Oid charge = PG_GETARG_OID(3);
-        Oid isotope = PG_GETARG_OID(4);
-        Oid radical = PG_GETARG_OID(5);
-        Oid stereo = PG_GETARG_OID(6);
-        Oid aromaticity = PG_GETARG_OID(7);
-        Oid tautomers = PG_GETARG_OID(8);
-        int32 topn = PG_GETARG_INT32(9);
-        bool sort = PG_GETARG_BOOL(10);
-        int64 matchingLimit = PG_GETARG_INT64(11);
+    TupleDesc desc;
+    Tuplestorestate *store = init_result_store(fcinfo, &desc);
 
-        jobject lucene = lucene_get(index);
-
-        PG_TRY();
-        {
-            PG_MEMCONTEXT_BEGIN(funcctx->multi_call_memory_ctx);
-            VarChar *index = PG_GETARG_VARCHAR_P(0);
-            funcctx->user_fctx = lucene_subsearch(lucene, index, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity, tautomers, matchingLimit);
-            PG_MEMCONTEXT_END();
-
-            lucene_free(lucene);
-        }
-        PG_CATCH();
-        {
-            lucene_free(lucene);
-            PG_RE_THROW();
-        }
-        PG_END_TRY();
-    }
-
-
-    FuncCallContext *funcctx = SRF_PERCALL_SETUP();
-    LuceneResult *result = funcctx->user_fctx;
-    HeapTuple item;
+    jobject lucene = lucene_get(index);
+    jobject volatile handler = NULL;
 
     PG_TRY();
     {
-        item = lucene_result_get_item(result);
+        handler = lucene_subsearch(lucene, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity,
+                tautomers, matchingLimit);
+
+        store_search_result(store, desc, index, handler);
+
+        JavaDeleteRef(handler);
+        lucene_free(lucene);
     }
     PG_CATCH();
     {
-        lucene_result_free(result);
+        JavaDeleteRef(handler);
+        lucene_free(lucene);
+
         PG_RE_THROW();
     }
     PG_END_TRY();
 
-    if(likely(HeapTupleIsValid(item)))
-        SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(item));
-
-    lucene_result_free(result);
-    SRF_RETURN_DONE(funcctx);
+    return (Datum) 0;
 }
 
 
 PG_FUNCTION_INFO_V1(similarity_search);
 Datum similarity_search(PG_FUNCTION_ARGS)
 {
-    if(unlikely(SRF_IS_FIRSTCALL()))
-    {
-        FuncCallContext *funcctx = SRF_FIRSTCALL_INIT();
+    VarChar *index = PG_GETARG_VARCHAR_P(0);
+    VarChar *query = PG_GETARG_VARCHAR_P(1);
+    float4 threshold = PG_GETARG_FLOAT4(2);
+    int32 radius = PG_GETARG_INT32(3);
+    Oid aromaticity = PG_GETARG_OID(4);
+    Oid tautomers = PG_GETARG_OID(5);
+    int32 topn = PG_GETARG_INT32(6);
+    bool sort = PG_GETARG_BOOL(7);
 
-        VarChar *index = PG_GETARG_VARCHAR_P(0);
-        VarChar *query = PG_GETARG_VARCHAR_P(1);
-        float4 threshold = PG_GETARG_FLOAT4(2);
-        int32 radius = PG_GETARG_INT32(3);
-        Oid aromaticity = PG_GETARG_OID(4);
-        Oid tautomers = PG_GETARG_OID(5);
-        int32 topn = PG_GETARG_INT32(6);
-        bool sort = PG_GETARG_BOOL(7);
+    TupleDesc desc;
+    Tuplestorestate *store = init_result_store(fcinfo, &desc);
 
-        jobject lucene = lucene_get(index);
-
-        PG_TRY();
-        {
-            PG_MEMCONTEXT_BEGIN(funcctx->multi_call_memory_ctx);
-            VarChar *index = PG_GETARG_VARCHAR_P(0);
-            funcctx->user_fctx = lucene_simsearch(lucene, index, query, topn, sort, threshold, radius, aromaticity, tautomers);
-            PG_MEMCONTEXT_END();
-
-            lucene_free(lucene);
-        }
-        PG_CATCH();
-        {
-            lucene_free(lucene);
-            PG_RE_THROW();
-        }
-        PG_END_TRY();
-    }
-
-
-    FuncCallContext *funcctx = SRF_PERCALL_SETUP();
-    LuceneResult *result = funcctx->user_fctx;
-    HeapTuple item;
+    jobject lucene = lucene_get(index);
+    jobject volatile handler = NULL;
 
     PG_TRY();
     {
-        item = lucene_result_get_item(result);
+        handler = lucene_simsearch(lucene, query, topn, sort, threshold, radius, aromaticity, tautomers);
+
+        store_search_result(store, desc, index, handler);
+
+        JavaDeleteRef(handler);
+        lucene_free(lucene);
     }
     PG_CATCH();
     {
-        lucene_result_free(result);
+        JavaDeleteRef(handler);
+        lucene_free(lucene);
+
         PG_RE_THROW();
     }
     PG_END_TRY();
 
-    if(likely(HeapTupleIsValid(item)))
-        SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(item));
-
-    lucene_result_free(result);
-    SRF_RETURN_DONE(funcctx);
+    return (Datum) 0;
 }
 
 

@@ -138,24 +138,22 @@ void java_check_exception(const char *str)
         (*env)->ExceptionDescribe(env);
 
     (*env)->ExceptionClear(env);
-    char *error = NULL;
+    char *error = "unknown jvm error";
 
     if(toStringMethod != NULL)
     {
         jstring message = (jstring)(*env)->CallObjectMethod(env, exception, toStringMethod);
 
-        const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
+        const char *mstr = message != NULL && !(*env)->ExceptionCheck(env) ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
 
         if(mstr != NULL)
         {
-            error = (char *) palloc(strlen(mstr) + 1);
-            strcpy(error, mstr);
+            error = pstrdup(mstr);
             (*env)->ReleaseStringUTFChars(env, message, mstr);
         }
-        else
-        {
-            error = "unknown jvm error";
-        }
+
+        /* an exception thrown while the message is retrieved must not stay pending for a later call */
+        (*env)->ExceptionClear(env);
 
         JavaDeleteRef(message);
     }

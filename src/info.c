@@ -148,8 +148,15 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
 
             name = (*env)->GetObjectField(env, item, nameField);
             const char *cname = (*env)->GetStringUTFChars(env, name, NULL);
-            java_check_exception(__func__);
 
+            if(unlikely(cname == NULL))
+            {
+                java_check_exception(__func__);
+                elog(ERROR, "out of memory");
+            }
+
+            text *segmentName = cstring_to_text(cname);
+            (*env)->ReleaseStringUTFChars(env, name, cname);
             JavaDeleteRef(name);
 
             jint molecules = (*env)->GetIntField(env, item, moleculesField);
@@ -159,7 +166,7 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
             JavaDeleteRef(item);
 
             bool isnull[4] = {0, 0, 0, 0};
-            Datum values[4] = {PointerGetDatum(cstring_to_text(cname)), Int32GetDatum(molecules), Int32GetDatum(deletes), Int64GetDatum(size)};
+            Datum values[4] = {PointerGetDatum(segmentName), Int32GetDatum(molecules), Int32GetDatum(deletes), Int64GetDatum(size)};
             result[i] = heap_form_tuple(tupdesc, values, isnull);
         }
 
