@@ -3,11 +3,11 @@ package cz.iocb.sachem.lucene;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.TimeoutException;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
@@ -297,18 +297,23 @@ public class SubstructureQuery extends Query
                 final int maxSize = 32;
                 final int atomCoverage = 2;
 
-                Map<Integer, Integer> ordered = new TreeMap<Integer, Integer>();
+                List<int[]> ordered = new ArrayList<int[]>();
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
 
                 for(int i : fp)
-                    ordered.put(searcher.getIndexReader().docFreq(new Term(field, mapping.bitAsString(i))), i);
+                    ordered.add(new int[] { searcher.getIndexReader().docFreq(new Term(field, mapping.bitAsString(i))), i });
+
+                /* the rarest bits first, all of them: a map by the frequency kept a single bit of every frequency */
+                ordered.sort(Comparator.comparingInt(e -> e[0]));
 
                 List<Integer> selected = new ArrayList<Integer>(maxSize);
                 int[] coverage = new int[molecule.getAtomCount()];
                 int uncovered = molecule.getAtomCount();
 
-                for(Integer i : ordered.values())
+                for(int[] entry : ordered)
                 {
+                    int i = entry[1];
+
                     if(uncovered <= 0 || selected.size() >= maxSize)
                         break;
 

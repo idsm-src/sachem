@@ -40,4 +40,8 @@ public class NativeIsomorphism
 
     private static native ByteBuffer create(byte[] query, boolean[] restH, int searchMode, int chargeMode,
             int isotopeMode, int radicalMode, int stereoMode);
+
+
+    /* whether PostgreSQL is going to end the current query, which a long search in Java checks to end early */
+    public static native boolean isQueryCancelled();
 }

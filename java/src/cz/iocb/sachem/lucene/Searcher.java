@@ -296,7 +296,8 @@ public class Searcher
         int shared = 0;
         int size = 0;
 
-        for(int d = 0; d < depth; d++)
+        /* the radii 0 to depth, as the similarity search compares them */
+        for(int d = 0; d <= depth && d < fp1.size() && d < fp2.size(); d++)
         {
             List<Integer> it1 = fp1.get(d);
             List<Integer> it2 = fp2.get(d);
@@ -311,7 +312,7 @@ public class Searcher
             shared += size1 - it1.size();
         }
 
-        return shared / (float) (size - shared);
+        return size > shared ? shared / (float) (size - shared) : 0.0f;
     }
 
 

@@ -22,6 +22,9 @@ static EnumValue stereoModeTable[2];
 static EnumValue aromaticityModeTable[3];
 static EnumValue tautomerModeTable[2];
 
+/* the greatest radius of the similarity fingerprints that an index keeps (Settings.maximumSimilarityDepth) */
+static int32 maxSimilarityRadius;
+
 static jclass searcherClass;
 static jclass cdkExceptionClass;
 static jclass inchiExceptionClass;
@@ -214,6 +217,15 @@ static void lucene_search_init(void)
 
     similarityMethod = (*env)->GetStaticMethodID(env, searcherClass, "similarity", "([B[BILcz/iocb/sachem/molecule/AromaticityMode;)F");
     java_check_exception(__func__);
+
+    jclass settingsClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Settings");
+    java_check_exception(__func__);
+
+    jfieldID maxSimilarityDepthField = (*env)->GetStaticFieldID(env, settingsClass, "maximumSimilarityDepth", "I");
+    java_check_exception(__func__);
+
+    maxSimilarityRadius = (*env)->GetStaticIntField(env, settingsClass, maxSimilarityDepthField);
+    JavaDeleteRef(settingsClass);
 
     jclass resultClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/SearchResult");
     java_check_exception(__func__);
@@ -450,6 +462,22 @@ static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar 
 }
 
 
+/*
+ * The index keeps the similarity fingerprints of the radii up to maxSimilarityRadius only, and no threshold up to 0 or
+ * over 1 selects anything meaningful (a zero score marks a target whose matching exceeded the iteration limit).
+ */
+static void check_similarity_arguments(float4 threshold, int32 radius)
+{
+    if(!(threshold > 0 && threshold <= 1))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                errmsg("similarity threshold must be greater than 0 and at most 1")));
+
+    if(radius < 0 || radius > maxSimilarityRadius)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                errmsg("similarity radius must be between 0 and %d", maxSimilarityRadius)));
+}
+
+
 static jobject call_subsearch(jobject lucene, jbyteArray queryArray, int32 topn, bool sort, Oid search, Oid charge,
         Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit)
 {
@@ -654,6 +682,9 @@ Datum similarity_search(PG_FUNCTION_ARGS)
     int32 topn = PG_GETARG_INT32(6);
     bool sort = PG_GETARG_BOOL(7);
 
+    lucene_search_init();
+    check_similarity_arguments(threshold, radius);
+
     TupleDesc desc;
     Tuplestorestate *store = init_result_store(fcinfo, &desc);
 
@@ -695,6 +726,7 @@ Datum similarity(PG_FUNCTION_ARGS)
     float4 similarity;
 
     lucene_search_init();
+    check_similarity_arguments(1, radius);
 
     PG_TRY();
     {

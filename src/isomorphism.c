@@ -193,6 +193,12 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
 }
 
 
+static jboolean JNICALL native_is_query_cancelled(JNIEnv *env, jclass clazz)
+{
+    return QUERY_CANCEL_PENDING() ? JNI_TRUE : JNI_FALSE;
+}
+
+
 void native_isomorphism_init(JNIEnv *env)
 {
     if((outOfMemoryErrorClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/lang/OutOfMemoryError"))) == NULL)
@@ -231,10 +237,11 @@ void native_isomorphism_init(JNIEnv *env)
     JNINativeMethod methods[] =
     {
         { "create", "([B[ZIIIII)Ljava/nio/ByteBuffer;", native_isomorphism_create },
-        { "match", "(Ljava/nio/ByteBuffer;[BJ)F", native_isomorphism_match }
+        { "match", "(Ljava/nio/ByteBuffer;[BJ)F", native_isomorphism_match },
+        { "isQueryCancelled", "()Z", native_is_query_cancelled }
     };
 
-    if((*env)->RegisterNatives(env, nativeIsomorphismClass, methods, 2) != 0)
+    if((*env)->RegisterNatives(env, nativeIsomorphismClass, methods, 3) != 0)
         goto error;
 
     return;

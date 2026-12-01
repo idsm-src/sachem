@@ -2,12 +2,12 @@ package cz.iocb.sachem.lucene;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.TimeoutException;
 import org.apache.lucene.document.IntPoint;
 import org.apache.lucene.index.BinaryDocValues;
@@ -40,6 +40,8 @@ import cz.iocb.sachem.molecule.ChargeMode;
 import cz.iocb.sachem.molecule.IsotopeMode;
 import cz.iocb.sachem.molecule.MoleculeCreator;
 import cz.iocb.sachem.molecule.MoleculeCreator.QueryMolecule;
+import cz.iocb.sachem.molecule.NativeIsomorphism;
+import cz.iocb.sachem.molecule.NativeIsomorphism.QueryCancelException;
 import cz.iocb.sachem.molecule.RadicalMode;
 import cz.iocb.sachem.molecule.StereoMode;
 import cz.iocb.sachem.molecule.TautomerMode;
@@ -199,8 +201,14 @@ public class SimilarStructureQuery extends Query
                 Builder builder = new BooleanQuery.Builder();
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
 
-                int min = similarityRadius * iterationSizeOffset + (int) Math.floor(fpSize * threshold);
-                int max = similarityRadius * iterationSizeOffset + (int) Math.ceil(fpSize / threshold);
+                /*
+                 * The sizes of the fingerprints that can reach the threshold, among the values of the radius; computed
+                 * in double and long, as the upper bound overflowed an int for a low threshold and nothing was found.
+                 */
+                long low = (long) Math.floor(fpSize * (double) threshold);
+                long high = (long) Math.min(Math.ceil(fpSize / (double) threshold), iterationSizeOffset - 1);
+                int min = (int) (similarityRadius * (long) iterationSizeOffset + low);
+                int max = (int) (similarityRadius * (long) iterationSizeOffset + high);
 
                 builder.add(IntPoint.newRangeQuery(field, min, max), BooleanClause.Occur.MUST);
 
@@ -250,7 +258,7 @@ public class SimilarStructureQuery extends Query
 
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
                 Map<Integer, Integer> bits = new HashMap<Integer, Integer>();
-                Map<Integer, Integer> ordered = new TreeMap<Integer, Integer>();
+                List<int[]> ordered = new ArrayList<int[]>();
 
                 for(List<Integer> segment : fp)
                 {
@@ -261,7 +269,8 @@ public class SimilarStructureQuery extends Query
                         if(count == null)
                         {
                             bits.put(i, 1);
-                            ordered.put(searcher.getIndexReader().docFreq(new Term(field, mapping.bitAsString(i))), i);
+                            ordered.add(new int[] {
+                                    searcher.getIndexReader().docFreq(new Term(field, mapping.bitAsString(i))), i });
                         }
                         else
                         {
@@ -270,15 +279,18 @@ public class SimilarStructureQuery extends Query
                     }
                 }
 
+                /* the rarest bits first; all bits are kept, as the screen is complete only once their count exceeds the limit */
+                ordered.sort(Comparator.comparingInt(e -> e[0]));
+
 
                 Set<Integer> selected = new HashSet<Integer>();
 
                 int count = 0;
 
-                for(Integer bit : ordered.values())
+                for(int[] entry : ordered)
                 {
-                    selected.add(bit);
-                    count += bits.get(bit);
+                    selected.add(entry[1]);
+                    count += bits.get(entry[1]);
 
                     if(count > limit)
                         break;
@@ -326,6 +338,9 @@ public class SimilarStructureQuery extends Query
 
                 boolean isValid() throws IOException
                 {
+                    if(NativeIsomorphism.isQueryCancelled())
+                        throw new QueryCancelException();
+
                     molDocValue.advanceExact(docID);
                     BytesRef data = molDocValue.binaryValue();
 
