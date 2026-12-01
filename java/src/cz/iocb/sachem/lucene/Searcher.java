@@ -3,6 +3,7 @@ package cz.iocb.sachem.lucene;
 import static java.nio.file.StandardWatchEventKinds.ENTRY_DELETE;
 import static java.nio.file.StandardWatchEventKinds.OVERFLOW;
 import java.io.IOException;
+import java.nio.file.ClosedWatchServiceException;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -11,10 +12,11 @@ import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.util.HashMap;
 import java.util.List;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
@@ -51,9 +53,16 @@ public class Searcher
 
     private static HashMap<String, Searcher> instances = new HashMap<String, Searcher>();
 
+    /*
+     * The searches hold the read lock, whereas opening another version and closing the reader of a version whose
+     * directory was deleted (by the watcher thread) hold the write lock, so that no reader is closed under a search.
+     */
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
     private Path path;
     private Directory folder;
     private IndexSearcher searcher;
+    private ExecutorService executor;
     private Thread watcher;
     private int threadCount;
 
@@ -81,32 +90,62 @@ public class Searcher
         if(newThreadCount <= 1)
             newThreadCount = 0;
 
-        if(newPath.equals(path) && threadCount == newThreadCount)
-            return;
+        lock.writeLock().lock();
 
-        close();
+        try
+        {
+            if(searcher != null && newPath.equals(path) && threadCount == newThreadCount)
+                return;
+
+            close();
+
+            /* the state is set only once everything is open, so that the next search tries a failed open again */
+            Directory newFolder = FSDirectory.open(newPath);
+            ExecutorService newExecutor = null;
+
+            try
+            {
+                if(newThreadCount > 1)
+                    newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
+
+                IndexSearcher newSearcher = new IndexSearcher(DirectoryReader.open(newFolder), newExecutor);
+                newSearcher.setSimilarity(new BooleanSimilarity());
+
+                folder = newFolder;
+                executor = newExecutor;
+                searcher = newSearcher;
+                path = newPath;
+                threadCount = newThreadCount;
+            }
+            catch(Throwable e)
+            {
+                if(newExecutor != null)
+                    newExecutor.shutdown();
+
+                newFolder.close();
+                throw e;
+            }
+
+            watcher = createWatcher(newPath, searcher);
+            watcher.start();
+        }
+        finally
+        {
+            lock.writeLock().unlock();
+        }
+    }
 
 
-        Executor executor = newThreadCount > 1 ? Executors.newFixedThreadPool(newThreadCount, threadFactory) : null;
-
-        threadCount = newThreadCount;
-        path = newPath;
-        folder = FSDirectory.open(newPath);
-        searcher = new IndexSearcher(DirectoryReader.open(folder), executor);
-        searcher.setSimilarity(new BooleanSimilarity());
-
-
-        watcher = new Thread()
+    private Thread createWatcher(Path watchedPath, IndexSearcher watchedSearcher)
+    {
+        Thread thread = new Thread()
         {
             @Override
             public void run()
             {
-                try
+                try(WatchService service = FileSystems.getDefault().newWatchService())
                 {
-                    IndexSearcher searcher = Searcher.this.searcher;
-
-                    WatchService service = FileSystems.getDefault().newWatchService();
-                    path.getParent().register(service, ENTRY_DELETE);
+                    watchedPath.getParent().register(service, ENTRY_DELETE);
 
                     while(true)
                     {
@@ -114,40 +153,74 @@ public class Searcher
 
                         for(WatchEvent<?> event : key.pollEvents())
                         {
-                            if(event.kind() != OVERFLOW && event.context().equals(path.getFileName()))
+                            if(event.kind() != OVERFLOW && event.context().equals(watchedPath.getFileName()))
                             {
-                                //TODO: add check whether it is used
-
-                                if(searcher == Searcher.this.searcher)
-                                    close();
-
+                                closeDeleted(watchedSearcher);
                                 return;
                             }
                         }
 
                         if(!key.reset())
-                            break;
+                            return;
                     }
                 }
                 catch(IOException e)
                 {
                     e.printStackTrace();
                 }
-                catch(InterruptedException e)
+                catch(InterruptedException | ClosedWatchServiceException e)
                 {
-                    return;
                 }
             }
         };
 
-        watcher.setDaemon(true);
-        watcher.start();
+        thread.setDaemon(true);
+
+        return thread;
     }
 
 
-    public int indexSize()
+    private void closeDeleted(IndexSearcher deletedSearcher)
     {
-        return searcher.getIndexReader().numDocs();
+        lock.writeLock().lock();
+
+        try
+        {
+            if(searcher == deletedSearcher)
+                close();
+        }
+        catch(IOException e)
+        {
+            e.printStackTrace();
+        }
+        finally
+        {
+            lock.writeLock().unlock();
+        }
+    }
+
+
+    private IndexSearcher getSearcher() throws IOException
+    {
+        if(searcher == null)
+            throw new IOException("the files of the index were deleted");
+
+        return searcher;
+    }
+
+
+    public int indexSize() throws IOException
+    {
+        lock.readLock().lock();
+
+        try
+        {
+            return getSearcher().getIndexReader().numDocs();
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
     }
 
 
@@ -161,12 +234,22 @@ public class Searcher
 
         if(n == 0)
             return new SearchResult(query.name);
-        else if(n >= 0)
-            return searcher.search(query, new TopResultCollectorManager(query.name, n));
-        else if(sort)
-            return searcher.search(query, new SortedResultCollectorManager(query.name));
-        else
-            return searcher.search(query, new ResultCollectorManager(query.name));
+
+        lock.readLock().lock();
+
+        try
+        {
+            if(n >= 0)
+                return getSearcher().search(query, new TopResultCollectorManager(query.name, n));
+            else if(sort)
+                return getSearcher().search(query, new SortedResultCollectorManager(query.name));
+            else
+                return getSearcher().search(query, new ResultCollectorManager(query.name));
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
     }
 
 
@@ -177,15 +260,24 @@ public class Searcher
         SimilarStructureQuery query = new SimilarStructureQuery(Settings.similarityFieldName, new String(molecule),
                 threshold, depth, aromaticityMode, tautomerMode);
 
-
         if(n == 0)
             return new SearchResult(query.name);
-        else if(n >= 0)
-            return searcher.search(query, new TopResultCollectorManager(query.name, n));
-        else if(sort)
-            return searcher.search(query, new SortedResultCollectorManager(query.name));
-        else
-            return searcher.search(query, new ResultCollectorManager(query.name));
+
+        lock.readLock().lock();
+
+        try
+        {
+            if(n >= 0)
+                return getSearcher().search(query, new TopResultCollectorManager(query.name, n));
+            else if(sort)
+                return getSearcher().search(query, new SortedResultCollectorManager(query.name));
+            else
+                return getSearcher().search(query, new ResultCollectorManager(query.name));
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
     }
 
 
@@ -223,9 +315,11 @@ public class Searcher
     }
 
 
-    protected void close() throws IOException
+    /* called with the write lock held */
+    private void close() throws IOException
     {
         path = null;
+        threadCount = 0;
 
         try
         {
@@ -235,28 +329,26 @@ public class Searcher
         finally
         {
             searcher = null;
-        }
 
+            if(executor != null)
+                executor.shutdown();
 
-        try
-        {
+            executor = null;
+
             if(watcher != null)
                 watcher.interrupt();
-        }
-        finally
-        {
+
             watcher = null;
-        }
 
-
-        try
-        {
-            if(folder != null)
-                folder.close();
-        }
-        finally
-        {
-            folder = null;
+            try
+            {
+                if(folder != null)
+                    folder.close();
+            }
+            finally
+            {
+                folder = null;
+            }
         }
     }
 }

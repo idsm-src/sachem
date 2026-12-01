@@ -101,7 +101,8 @@ static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
 
     if(unlikely(!directory_exists(get_index_path(text_to_cstring(index), config.version))))
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE), errmsg("the files of index \"%s\" are missing", text_to_cstring(index)),
-                errhint("A database restored from a dump has no files of its indexes; sachem.sync_data builds an index anew.")));
+                errhint("A database restored from a dump has no files of its indexes, and sachem.cleanup removes the old versions "
+                        "of an index that a long statement may still read; sachem.sync_data builds a missing index anew.")));
 
     return config;
 }
