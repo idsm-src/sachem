@@ -447,8 +447,8 @@ public class BinaryMoleculeBuilder
         }
 
 
-        /* write SGroup count */
-        if(sgroups != null)
+        /* write SGroup count, as counted among the special records above */
+        if(sgroupCount > 0)
         {
             if(sgroupCount > maxID)
                 throw new CDKException("molecule is too big");
