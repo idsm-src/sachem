@@ -158,9 +158,15 @@ public class Indexer
         }
         catch(Throwable e)
         {
-            stopThreads();
+            try
+            {
+                rollback();
+            }
+            catch(Throwable suppressed)
+            {
+                e.addSuppressed(suppressed);
+            }
 
-            folder.close();
             throw e;
         }
     }
@@ -221,11 +227,17 @@ public class Indexer
 
     public void rollback() throws IOException
     {
+        /* the index may be rolled back after a failed begin, which leaves it unopened */
         stopThreads();
 
-        indexer.rollback();
-        indexer.close();
-        folder.close();
+        if(indexer != null)
+        {
+            indexer.rollback();
+            indexer.close();
+        }
+
+        if(folder != null)
+            folder.close();
     }
 
 
@@ -241,12 +253,16 @@ public class Indexer
                 for(int i = 0; i < documentThreads.length; i++)
                     if(documentThreads[i] != null)
                         documentThreads[i].join();
+
+                documentThreads = null;
             }
 
             if(indexThread != null)
             {
                 documentQueue.put(new Document());
                 indexThread.join();
+
+                indexThread = null;
             }
         }
         catch(InterruptedException e)
