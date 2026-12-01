@@ -21,6 +21,9 @@ static jmethodID addMethod;
 static jmethodID deleteMethod;
 static jmethodID commitMethod;
 static jmethodID rollbackMethod;
+static jmethodID getErrorsMethod;
+static jfieldID errorIdField;
+static jfieldID errorMessageField;
 
 
 static void indexer_java_init()
@@ -51,6 +54,20 @@ static void indexer_java_init()
 
     rollbackMethod = (*env)->GetMethodID(env, indexerClass, "rollback", "()V");
     java_check_exception(__func__);
+
+    getErrorsMethod = (*env)->GetMethodID(env, indexerClass, "getErrors", "()[Lcz/iocb/sachem/lucene/Indexer$IndexError;");
+    java_check_exception(__func__);
+
+    jclass errorClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$IndexError");
+    java_check_exception(__func__);
+
+    errorIdField = (*env)->GetFieldID(env, errorClass, "id", "I");
+    java_check_exception(__func__);
+
+    errorMessageField = (*env)->GetFieldID(env, errorClass, "message", "Ljava/lang/String;");
+    java_check_exception(__func__);
+
+    JavaDeleteRef(errorClass);
 
     initialized = true;
 }
@@ -160,6 +177,71 @@ static void indexer_commit(jobject indexer, jboolean optimize)
 {
     (*env)->CallVoidMethod(env, indexer, commitMethod, optimize);
     java_check_exception(__func__);
+}
+
+
+static void indexer_report_error(Datum indexId, int32 id, const char *message)
+{
+    elog(NOTICE, "%i: %s", id, message);
+
+    if(unlikely(SPI_execute_with_args("insert into sachem.compound_errors (index, compound, message) values ($1,$2,$3)", 3,
+            (Oid[]) { INT4OID, INT4OID, TEXTOID }, (Datum[]) { indexId, Int32GetDatum(id), CStringGetTextDatum(message) },
+            NULL, false, 0) != SPI_OK_INSERT))
+        elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
+}
+
+
+/*
+ * Reports the molecules whose documents could not be created (by the threads creating the documents), which are left
+ * out of the index like those that cannot be parsed.
+ */
+static void indexer_report_errors(jobject indexer, Datum indexId)
+{
+    jobjectArray volatile errors = NULL;
+    jobject volatile error = NULL;
+    jstring volatile message = NULL;
+
+    PG_TRY();
+    {
+        errors = (jobjectArray) (*env)->CallObjectMethod(env, indexer, getErrorsMethod);
+        java_check_exception(__func__);
+
+        jsize count = (*env)->GetArrayLength(env, errors);
+
+        for(jsize i = 0; i < count; i++)
+        {
+            error = (*env)->GetObjectArrayElement(env, errors, i);
+            java_check_exception(__func__);
+
+            jint id = (*env)->GetIntField(env, error, errorIdField);
+            message = (jstring) (*env)->GetObjectField(env, error, errorMessageField);
+
+            const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
+            char *text = pstrdup(mstr != NULL ? mstr : "unknown error");
+
+            if(mstr != NULL)
+                (*env)->ReleaseStringUTFChars(env, message, mstr);
+            else
+                (*env)->ExceptionClear(env);
+
+            JavaDeleteRef(message);
+            JavaDeleteRef(error);
+
+            indexer_report_error(indexId, id, text);
+            pfree(text);
+        }
+
+        JavaDeleteRef(errors);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(errors);
+        JavaDeleteRef(error);
+        JavaDeleteRef(message);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 }
 
 
@@ -426,15 +508,8 @@ Datum sync_data(PG_FUNCTION_ARGS)
                 if(unlikely(message != NULL))
                 {
                     char *notice = text_to_cstring(message);
-                    elog(NOTICE, "%i: %s", DatumGetInt32(id), notice);
+                    indexer_report_error(indexId, DatumGetInt32(id), notice);
                     pfree(notice);
-
-                    if(unlikely(SPI_execute_with_args(
-                            "insert into sachem.compound_errors (index, compound, message) values ($1,$2,$3)", 3,
-                            (Oid[]) { INT4OID, INT4OID, TEXTOID }, (Datum[]) { indexId, id, PointerGetDatum(message) },
-                            NULL, false, 0) != SPI_OK_INSERT))
-                        elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
-
                     pfree(message);
                 }
             }
@@ -463,6 +538,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
 
         indexer_commit(indexer, optimize);
+        indexer_report_errors(indexer, indexId);
     }
     PG_CATCH();
     {

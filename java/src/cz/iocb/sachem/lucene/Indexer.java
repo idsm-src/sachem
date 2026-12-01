@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.IntPoint;
@@ -41,6 +42,19 @@ public class Indexer
     }
 
 
+    public static class IndexError
+    {
+        public final int id;
+        public final String message;
+
+        private IndexError(int id, String message)
+        {
+            this.id = id;
+            this.message = message;
+        }
+    }
+
+
     private FSDirectory folder;
     private IndexWriter indexer;
     private int segments;
@@ -52,6 +66,9 @@ public class Indexer
 
 
     private volatile Throwable exception;
+
+    /* the molecules whose documents cannot be created, which are reported instead of ending the synchronization */
+    private final ConcurrentLinkedQueue<IndexError> errors = new ConcurrentLinkedQueue<IndexError>();
 
 
     public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
@@ -105,7 +122,18 @@ public class Indexer
                                 if(exception != null)
                                     continue;
 
-                                Document document = createDocument(item.id, item.molecule);
+                                Document document;
+
+                                try
+                                {
+                                    document = createDocument(item.id, item.molecule);
+                                }
+                                catch(Exception e)
+                                {
+                                    errors.add(new IndexError(item.id, e.toString()));
+                                    continue;
+                                }
+
                                 documentQueue.put(document);
                             }
                             catch(Throwable e)
@@ -198,6 +226,12 @@ public class Indexer
         }
 
         return null;
+    }
+
+
+    public IndexError[] getErrors()
+    {
+        return errors.toArray(new IndexError[0]);
     }
 
 
