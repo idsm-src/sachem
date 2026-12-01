@@ -22,7 +22,7 @@ static inline jobject ConvertEnumValue(EnumValue *table, Oid oid)
         if(table[i].oid == oid)
             return table[i].object;
 
-    return NULL;
+    elog(ERROR, "unknown enum value %u", oid);
 }
 
 

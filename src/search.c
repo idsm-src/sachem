@@ -14,13 +14,38 @@
 static bool initialized = false;
 static SPIPlanPtr configQueryPlan = NULL;
 
-static EnumValue searchModeTable[2];
-static EnumValue chargeModeTable[3];
-static EnumValue isotopeModeTable[3];
-static EnumValue radicalModeTable[3];
-static EnumValue stereoModeTable[2];
-static EnumValue aromaticityModeTable[3];
-static EnumValue tautomerModeTable[2];
+/* each table ends by an entry of InvalidOid, at which ConvertEnumValue stops */
+static EnumValue searchModeTable[2 + 1];
+static EnumValue chargeModeTable[3 + 1];
+static EnumValue isotopeModeTable[3 + 1];
+static EnumValue radicalModeTable[3 + 1];
+static EnumValue stereoModeTable[2 + 1];
+static EnumValue aromaticityModeTable[3 + 1];
+static EnumValue tautomerModeTable[2 + 1];
+
+typedef struct
+{
+    EnumValue *table;
+    const char *type;
+    const char *javaClass;
+    const char *values[3];
+    int count;
+}
+EnumDefinition;
+
+static const EnumDefinition enumDefinitions[] =
+{
+    { searchModeTable, "search_mode", "cz/iocb/sachem/molecule/SearchMode", { "SUBSTRUCTURE", "EXACT" }, 2 },
+    { chargeModeTable, "charge_mode", "cz/iocb/sachem/molecule/ChargeMode", { "IGNORE", "DEFAULT_AS_UNCHARGED", "DEFAULT_AS_ANY" }, 3 },
+    { isotopeModeTable, "isotope_mode", "cz/iocb/sachem/molecule/IsotopeMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3 },
+    { radicalModeTable, "radical_mode", "cz/iocb/sachem/molecule/RadicalMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3 },
+    { stereoModeTable, "stereo_mode", "cz/iocb/sachem/molecule/StereoMode", { "IGNORE", "STRICT" }, 2 },
+    { aromaticityModeTable, "aromaticity_mode", "cz/iocb/sachem/molecule/AromaticityMode", { "PRESERVE", "DETECT", "AUTO" }, 3 },
+    { tautomerModeTable, "tautomer_mode", "cz/iocb/sachem/molecule/TautomerMode", { "IGNORE", "INCHI" }, 2 }
+};
+
+/* the type search_mode of the extension whose enum values the OIDs in the tables are */
+static Oid enumType = InvalidOid;
 
 /* the greatest radius of the similarity fingerprints that an index keeps (Settings.maximumSimilarityDepth) */
 static int32 maxSimilarityRadius;
@@ -41,133 +66,67 @@ static jfieldID idsField;
 static jfieldID scoresField;
 
 
+static void load_enum_objects(void)
+{
+    for(int e = 0; e < lengthof(enumDefinitions); e++)
+    {
+        const EnumDefinition *definition = &enumDefinitions[e];
+
+        jclass enumClass = (*env)->FindClass(env, definition->javaClass);
+        java_check_exception(__func__);
+
+        char *signature = psprintf("L%s;", definition->javaClass);
+
+        for(int i = 0; i < definition->count; i++)
+            definition->table[i].object = LookupJavaEnumValue(enumClass, definition->values[i], signature);
+
+        JavaDeleteRef(enumClass);
+    }
+}
+
+
+static Oid get_enum_type(void)
+{
+    return LookupExplicitEnumType(LookupExplicitNamespace("sachem", false), "search_mode");
+}
+
+
+static void load_enum_oids(void)
+{
+    Oid spaceid = LookupExplicitNamespace("sachem", false);
+
+    for(int e = 0; e < lengthof(enumDefinitions); e++)
+    {
+        const EnumDefinition *definition = &enumDefinitions[e];
+        Oid typoid = LookupExplicitEnumType(spaceid, definition->type);
+
+        for(int i = 0; i < definition->count; i++)
+            definition->table[i].oid = LookupExplicitEnumValue(typoid, definition->values[i]);
+    }
+}
+
+
 static void lucene_search_init(void)
 {
     if(likely(initialized))
+    {
+        /* the enum types and their values get new OIDs when the extension is created anew in the session */
+        Oid typoid = get_enum_type();
+
+        if(unlikely(typoid != enumType))
+        {
+            load_enum_oids();
+            enumType = typoid;
+        }
+
         return;
+    }
 
     java_init();
 
-    Oid spaceid = LookupExplicitNamespace("sachem", false);
-
-
-    /* search modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "search_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/SearchMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "SUBSTRUCTURE", "EXACT" };
-
-        for(int i = 0; i < 2; i++)
-        {
-            searchModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            searchModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/SearchMode;");
-        }
-    }
-
-
-    /* charge modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "charge_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/ChargeMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "IGNORE", "DEFAULT_AS_UNCHARGED", "DEFAULT_AS_ANY" };
-
-        for(int i = 0; i < 3; i++)
-        {
-            chargeModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            chargeModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/ChargeMode;");
-        }
-    }
-
-
-    /* isotope modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "isotope_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/IsotopeMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" };
-
-        for(int i = 0; i < 3; i++)
-        {
-            isotopeModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            isotopeModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/IsotopeMode;");
-        }
-    }
-
-
-    /* radical modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "radical_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/RadicalMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" };
-
-        for(int i = 0; i < 3; i++)
-        {
-            radicalModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            radicalModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/RadicalMode;");
-        }
-    }
-
-
-    /* stereo modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "stereo_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/StereoMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "IGNORE", "STRICT" };
-
-        for(int i = 0; i < 2; i++)
-        {
-            stereoModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            stereoModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/StereoMode;");
-        }
-    }
-
-
-    /* aromaticity modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "aromaticity_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/AromaticityMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "PRESERVE", "DETECT", "AUTO" };
-
-        for(int i = 0; i < 3; i++)
-        {
-            aromaticityModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            aromaticityModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/AromaticityMode;");
-        }
-    }
-
-
-    /* tautomer modes */
-    {
-        Oid typoid = LookupExplicitEnumType(spaceid, "tautomer_mode");
-
-        jclass enumClass = (*env)->FindClass(env, "cz/iocb/sachem/molecule/TautomerMode");
-        java_check_exception(__func__);
-
-        const char* const values[] = { "IGNORE", "INCHI" };
-
-        for(int i = 0; i < 2; i++)
-        {
-            tautomerModeTable[i].oid = LookupExplicitEnumValue(typoid, values[i]);
-            tautomerModeTable[i].object = LookupJavaEnumValue(enumClass, values[i], "Lcz/iocb/sachem/molecule/TautomerMode;");
-        }
-    }
+    load_enum_objects();
+    load_enum_oids();
+    enumType = get_enum_type();
 
 
     /* prepare snapshot query plan */
