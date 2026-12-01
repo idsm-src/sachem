@@ -397,11 +397,15 @@ Datum sync_data(PG_FUNCTION_ARGS)
         elog(ERROR, "%s: SPI_connect() failed", __func__);
 
 
-    /* load configuration, locked so that synchronizations and cleanups of the index run one after another */
+    /*
+     * load configuration, locked so that synchronizations and cleanups of the index run one after another; the lock
+     * leaves the key of the row alone, as the audit rows refer to it: a lock for update would keep every change of a
+     * compound by another transaction waiting until the synchronization ends
+     */
     if(unlikely(SPI_execute_with_args("select id, version, quote_ident(schema_name), quote_ident(table_name), "
             "quote_ident(id_column), quote_ident(molfile_column), segments, buffered_docs, buffer_size, "
             "has_table_privilege($2, format('%I.%I', schema_name, table_name), 'SELECT') from "
-            "sachem.configuration where index_name = $1 for update", 2,
+            "sachem.configuration where index_name = $1 for no key update", 2,
             (Oid[]) { VARCHAROID, OIDOID }, (Datum[]) { PointerGetDatum(index), ObjectIdGetDatum(GetOuterUserId()) },
             NULL, false, 1) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
@@ -617,8 +621,8 @@ Datum cleanup(PG_FUNCTION_ARGS)
     int version = 0;
     bool removed = true;
 
-    /* locked, so that no synchronization of the index adds a version meanwhile */
-    if(unlikely(SPI_execute_with_args("select version from sachem.configuration where index_name = $1 for update",
+    /* locked, so that no synchronization of the index adds a version meanwhile (by the lock sync_data takes) */
+    if(unlikely(SPI_execute_with_args("select version from sachem.configuration where index_name = $1 for no key update",
             1, (Oid[]) { VARCHAROID }, (Datum[]) { PointerGetDatum(index) }, NULL, false, 1) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
 
