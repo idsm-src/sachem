@@ -18,6 +18,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.Directory;
@@ -108,7 +109,20 @@ public class Searcher
                 if(newThreadCount > 1)
                     newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
 
-                IndexSearcher newSearcher = new IndexSearcher(DirectoryReader.open(newFolder), newExecutor);
+                IndexSearcher newSearcher = new IndexSearcher(DirectoryReader.open(newFolder), newExecutor)
+                {
+                    /*
+                     * Every segment is searched by a task of its own. By default, segments of up to 250000 molecules
+                     * are joined into one task, by which an index of smaller segments is searched by fewer threads
+                     * than it has segments and threads.
+                     */
+                    @Override
+                    protected LeafSlice[] slices(List<LeafReaderContext> leaves)
+                    {
+                        return slices(leaves, Integer.MAX_VALUE, 1, false);
+                    }
+                };
+
                 newSearcher.setSimilarity(new BooleanSimilarity());
 
                 folder = newFolder;
