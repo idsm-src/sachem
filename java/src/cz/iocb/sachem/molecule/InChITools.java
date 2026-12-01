@@ -65,7 +65,6 @@ public class InChITools
     }
 
 
-    private static final int ZERO_ATW_DIFF = 127;
     private static final int MAXVAL = 20;
     private static final int RECORD_SIZE = 176;
     private static final int STEREO_RECORD_SIZE = 12;
@@ -457,8 +456,9 @@ public class InChITools
                 for(int i = 0; i < name.length; i++)
                     buffer.put(offset + Field.elname + i, name[i]);
 
+                /* a stated isotope of the reference mass differs by zero, which InChI marks by 1 (0 is no isotope) */
                 int iso = getMassDiff(atom);
-                buffer.put(offset + Field.iso_atw_diff, (byte) (iso == ZERO_ATW_DIFF ? 1 : iso > 0 ? iso + 1 : iso));
+                buffer.put(offset + Field.iso_atw_diff, (byte) (iso == 0 && hasMassDiff(atom) ? 1 : iso > 0 ? iso + 1 : iso));
                 buffer.put(offset + Field.el_number, (byte) (int) atom.getAtomicNumber());
             }
             else if(pseudoAtomId < Byte.MAX_VALUE)
@@ -493,6 +493,13 @@ public class InChITools
         }
 
         return array;
+    }
+
+
+    private static final boolean hasMassDiff(IAtom atom)
+    {
+        return atom.getMassNumber() != null && atom.getMassNumber() != -1 && atom.getAtomicNumber() != 0
+                && atom.getAtomicNumber() < isotopes.length;
     }
 
 

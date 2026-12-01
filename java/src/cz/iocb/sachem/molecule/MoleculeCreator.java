@@ -41,6 +41,7 @@ import org.openscience.cdk.interfaces.IIsotope;
 import org.openscience.cdk.interfaces.IPseudoAtom;
 import org.openscience.cdk.io.DefaultChemObjectReader;
 import org.openscience.cdk.io.MDLV2000Reader;
+import org.openscience.cdk.io.MDLV2000Writer.SPIN_MULTIPLICITY;
 import org.openscience.cdk.io.MDLV3000Reader;
 import org.openscience.cdk.io.RGroupQueryReader;
 import org.openscience.cdk.io.formats.RGroupQueryFormat;
@@ -346,6 +347,24 @@ public class MoleculeCreator
                     ((IPseudoAtom) atom).setLabel("Mu");
                     atom.setCharge(-1.0);
                 }
+            }
+        }
+
+
+        /*
+         * A radical given by single electrons, as CXSMILES gives it, gets the multiplicity that the readers of molfiles
+         * set and from which the radicals are written, mapped as the MDL writer of CDK maps the electrons.
+         */
+        for(IAtom atom : molecule.atoms())
+        {
+            if(atom.getProperty(CDKConstants.SPIN_MULTIPLICITY) == null)
+            {
+                int electrons = molecule.getConnectedSingleElectronsCount(atom);
+
+                if(electrons == 1)
+                    atom.setProperty(CDKConstants.SPIN_MULTIPLICITY, SPIN_MULTIPLICITY.Monovalent);
+                else if(electrons == 2)
+                    atom.setProperty(CDKConstants.SPIN_MULTIPLICITY, SPIN_MULTIPLICITY.DivalentSinglet);
             }
         }
 

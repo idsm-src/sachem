@@ -506,7 +506,7 @@ public final class BinaryMolecule extends Molecule
     @Override
     public final boolean isAtomInBond(int atom, int bond)
     {
-        return contains[bond * atomCount + 0] == atom || contains[bond * atomCount + 1] == atom;
+        return contains[bond * 2 + 0] == atom || contains[bond * 2 + 1] == atom;
     }
 
 
@@ -531,7 +531,7 @@ public final class BinaryMolecule extends Molecule
         int heavyAtomCount = xAtomCount + cAtomCount;
 
         for(int i = 0; i < xAtomCount; i++)
-            if(withRGroups && data[possition++] < 0)
+            if(data[possition++] < 0 && withRGroups)
                 return true;
 
 
@@ -584,7 +584,7 @@ public final class BinaryMolecule extends Molecule
 
             int idx = value & 0xFFF;
 
-            switch(type >> 4)
+            switch(type)
             {
                 case SpecialRecordType.CHARGE:
                     if(withCharges && idx >= heavyAtomCount)

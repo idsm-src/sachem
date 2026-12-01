@@ -692,6 +692,13 @@ public class Isomorphism
             if(queryGroups == null && targetGroups == null)
                 return true;
 
+            /* a molecule without sgroups has none to assign */
+            if(queryGroups == null)
+                queryGroups = new SGroup[0];
+
+            if(targetGroups == null)
+                targetGroups = new SGroup[0];
+
             if(queryGroups.length > targetGroups.length)
                 return false;
 

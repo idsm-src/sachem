@@ -166,7 +166,7 @@ public abstract class Molecule
 
     public abstract int getBondAtom(int bond, int atom);
 
-    public abstract boolean isAtomInBond(int bond, int atom);
+    public abstract boolean isAtomInBond(int atom, int bond);
 
     public abstract int[] getBondedAtoms(int atom);
 
