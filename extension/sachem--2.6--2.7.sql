@@ -31,36 +31,35 @@ ALTER FUNCTION "cleanup"(varchar) SET search_path = pg_catalog, pg_temp;
 
 
 -- The functions managing the indexes as sachem--2.7.sql defines them.
-CREATE OR REPLACE FUNCTION "add_index"(index_name varchar, schema_name varchar, table_name varchar, id_column varchar = 'id', molfile_column varchar = 'molfile', threads int = 4, segments int = 4, buffered_docs int = 1000, buffer_size float8 = 64) RETURNS void AS $$
+CREATE FUNCTION "create_audit_function"(index_name varchar) RETURNS void AS $$
 DECLARE
     idx int;
-    table_ident text := format('%I.%I', schema_name, table_name);
-    id_ident text := format('%I', id_column);
-    molfile_ident text := format('%I', molfile_column);
+    table_ident text;
+    id_ident text;
+    molfile_ident text;
 BEGIN
-    -- the role calling the function, which is the current one outside it, has to have the privilege to read the table
-    IF NOT has_table_privilege(coalesce(nullif(current_setting('role'), 'none'), session_user)::name, table_ident, 'SELECT') THEN
-        RAISE EXCEPTION 'permission denied for table %', table_name USING ERRCODE = 'insufficient_privilege';
+    SELECT tbl.id, format('%I.%I', tbl.schema_name, tbl.table_name), format('%I', tbl.id_column), format('%I', tbl.molfile_column)
+        INTO idx, table_ident, id_ident, molfile_ident
+        FROM sachem.configuration AS tbl WHERE tbl.index_name = "create_audit_function".index_name;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'index "%" does not exist', index_name USING ERRCODE = 'undefined_object';
     END IF;
 
-    INSERT INTO sachem.configuration (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, version)
-        VALUES (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, 0)
-        RETURNING id INTO idx;
-
-    EXECUTE format('CREATE FUNCTION sachem.%I() RETURNS trigger AS %L LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp',
+    EXECUTE format('CREATE OR REPLACE FUNCTION sachem.%I() RETURNS trigger AS %L LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp',
         index_name || '_compound_audit', format($body$
 BEGIN
     IF TG_OP = 'INSERT' THEN
         IF NEW.%2$s IS NOT NULL THEN
-            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
-                ON CONFLICT (index, id) DO NOTHING;
+            INSERT INTO sachem.compound_audit AS audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
+                ON CONFLICT (index, id) DO UPDATE SET delete = audit.delete;
         END IF;
 
         RETURN NEW;
     ELSIF TG_OP = 'UPDATE' THEN
         IF OLD.%2$s IS NULL AND NEW.%2$s IS NOT NULL THEN
-            INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
-                ON CONFLICT (index, id) DO NOTHING;
+            INSERT INTO sachem.compound_audit AS audit (index, id, delete) VALUES (%1$s, NEW.%3$s, false)
+                ON CONFLICT (index, id) DO UPDATE SET delete = audit.delete;
         ELSIF OLD.%2$s IS NOT NULL AND NEW.%2$s IS NULL THEN
             INSERT INTO sachem.compound_audit (index, id, delete) VALUES (%1$s, NEW.%3$s, true)
                 ON CONFLICT (index, id) DO UPDATE SET delete = true;
@@ -85,6 +84,26 @@ BEGIN
     END IF;
 END
 $body$, idx, molfile_ident, id_ident, table_ident));
+END
+$$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
+
+
+CREATE OR REPLACE FUNCTION "add_index"(index_name varchar, schema_name varchar, table_name varchar, id_column varchar = 'id', molfile_column varchar = 'molfile', threads int = 4, segments int = 4, buffered_docs int = 1000, buffer_size float8 = 64) RETURNS void AS $$
+DECLARE
+    idx int;
+    table_ident text := format('%I.%I', schema_name, table_name);
+    id_ident text := format('%I', id_column);
+BEGIN
+    -- the role calling the function, which is the current one outside it, has to have the privilege to read the table
+    IF NOT has_table_privilege(coalesce(nullif(current_setting('role'), 'none'), session_user)::name, table_ident, 'SELECT') THEN
+        RAISE EXCEPTION 'permission denied for table %', table_name USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    INSERT INTO sachem.configuration (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, version)
+        VALUES (index_name, schema_name, table_name, id_column, molfile_column, threads, segments, buffered_docs, buffer_size, 0)
+        RETURNING id INTO idx;
+
+    PERFORM sachem.create_audit_function(index_name);
 
     EXECUTE format('CREATE TRIGGER %I AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE PROCEDURE sachem.%I()',
         index_name || '_sachem_compound_audit', table_ident, index_name || '_compound_audit');
@@ -121,6 +140,7 @@ $$ LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_tem
 -- Only the owner of the extension, the owner of the database and the roles granted these functions manage indexes. The
 -- owner of the extension is read from the catalog, as an update script is given the role that runs the update in its
 -- place.
+REVOKE EXECUTE ON FUNCTION "create_audit_function"(varchar) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "remove_index"(varchar) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) FROM PUBLIC;
@@ -132,6 +152,7 @@ DECLARE
 BEGIN
     SELECT pg_get_userbyid(extowner) INTO owner FROM pg_extension WHERE extname = 'sachem';
 
+    EXECUTE format('GRANT EXECUTE ON FUNCTION "create_audit_function"(varchar) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "add_index"(varchar, varchar, varchar, varchar, varchar, int, int, int, float8) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "remove_index"(varchar) TO %I, pg_database_owner', owner);
     EXECUTE format('GRANT EXECUTE ON FUNCTION "sync_data"(varchar, boolean, boolean) TO %I, pg_database_owner', owner);
@@ -140,14 +161,24 @@ END
 $$;
 
 
--- The audit functions of the existing indexes fix their search_path as well.
+-- The audit functions of the existing indexes are generated anew. An extension script may replace only the functions of
+-- its extension, so an audit function is a member of the extension while it is replaced.
 DO $$
 DECLARE
     name varchar;
+    audit_function text;
 BEGIN
     FOR name IN SELECT index_name FROM configuration
     LOOP
-        EXECUTE format('ALTER FUNCTION sachem.%I() SET search_path = pg_catalog, pg_temp', name || '_compound_audit');
+        audit_function := format('sachem.%I()', name || '_compound_audit');
+
+        IF to_regprocedure(audit_function) IS NOT NULL THEN
+            EXECUTE format('ALTER EXTENSION sachem ADD FUNCTION %s', audit_function);
+        END IF;
+
+        PERFORM create_audit_function(name);
+
+        EXECUTE format('ALTER EXTENSION sachem DROP FUNCTION %s', audit_function);
     END LOOP;
 END
 $$;

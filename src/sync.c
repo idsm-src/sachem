@@ -2,6 +2,7 @@
 #include <catalog/pg_type.h>
 #include <executor/spi.h>
 #include <utils/builtins.h>
+#include <utils/snapmgr.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <dirent.h>
@@ -343,6 +344,14 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
 
 
+    /*
+     * The audit rows are read, and finally removed, under one snapshot, and only the versions of the rows it shows are
+     * removed: a compound that a concurrent transaction adds or changes meanwhile leaves a new version of its audit row
+     * (the audit triggers make one on every change), which stays for the next synchronization. Removing all rows of
+     * the index at the end lost the changes committed while the compounds were converted.
+     */
+    Snapshot snapshot = RegisterSnapshot(GetTransactionSnapshot());
+
     jobject indexer = indexer_init();
 
     PG_TRY();
@@ -350,9 +359,11 @@ Datum sync_data(PG_FUNCTION_ARGS)
         indexer_begin(indexer, indexPath, segments, bufferedDocs, bufferSize);
 
         /* delete unnecessary data */
+        PushActiveSnapshot(snapshot);
         Portal auditCursor = SPI_cursor_open_with_args(NULL,
                 "select id from sachem.compound_audit where delete and index = $1",
-                1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, false, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+                1, (Oid[]) { INT4OID }, (Datum[]) { indexId }, NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+        PopActiveSnapshot();
 
         while(true)
         {
@@ -379,8 +390,10 @@ Datum sync_data(PG_FUNCTION_ARGS)
         char *query = psprintf("select cmp.%s, cmp.%s from %s.%s cmp, sachem.compound_audit aud where cmp.%s = aud.id and cmp.%s is not null and aud.index = $1",
                 idColumn, molfileColumn, schemaName, tableName, idColumn, molfileColumn);
 
+        PushActiveSnapshot(snapshot);
         Portal compoundCursor = SPI_cursor_open_with_args(NULL, query, 1, (Oid[]) { INT4OID }, (Datum[]) { indexId },
-                NULL, false, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+                NULL, true, CURSOR_OPT_BINARY | CURSOR_OPT_NO_SCROLL);
+        PopActiveSnapshot();
 
         uint64 count = 0;
 
@@ -436,9 +449,17 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
         SPI_cursor_close(compoundCursor);
 
-        if(unlikely(SPI_execute_with_args("delete from sachem.compound_audit where index = $1", 1, (Oid[]) { INT4OID },
-                (Datum[]) { indexId }, NULL, false, 0) != SPI_OK_DELETE))
-            elog(ERROR, "%s: SPI_execute_with_args() failed", __func__);
+        /* a version changed meanwhile fails the comparison of the row identifiers when the deletion rechecks it */
+        SPIPlanPtr deletePlan = SPI_prepare("delete from sachem.compound_audit aud using "
+                "(select ctid from sachem.compound_audit where index = $1) old where aud.ctid = old.ctid",
+                1, (Oid[]) { INT4OID });
+
+        if(unlikely(deletePlan == NULL))
+            elog(ERROR, "%s: SPI_prepare() failed", __func__);
+
+        if(unlikely(SPI_execute_snapshot(deletePlan, (Datum[]) { indexId }, NULL, snapshot, InvalidSnapshot, false, true,
+                0) != SPI_OK_DELETE))
+            elog(ERROR, "%s: SPI_execute_snapshot() failed", __func__);
 
 
         indexer_commit(indexer, optimize);
@@ -453,6 +474,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
     PG_END_TRY();
 
     indexer_terminate(indexer);
+    UnregisterSnapshot(snapshot);
 
     SPI_finish();
     PG_RETURN_VOID();
