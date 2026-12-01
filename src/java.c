@@ -17,30 +17,40 @@ static jclass exceptionClass = NULL;
 static jmethodID toStringMethod = NULL;
 
 
-static void java_statement_cancel_handler(int signum)
+/*
+ * Since PostgreSQL 19, a signal handler takes the information about the sender of the signal as well.
+ */
+#if PG_VERSION_NUM >= 190000
+#define PG_SIGNAL_HANDLER_ARGS postgres_signal_arg, pg_siginfo
+#else
+#define PG_SIGNAL_HANDLER_ARGS postgres_signal_arg
+#endif
+
+
+static void java_statement_cancel_handler(SIGNAL_ARGS)
 {
     if(pthread_self() == mainThread)
-        StatementCancelHandler(signum);
+        StatementCancelHandler(PG_SIGNAL_HANDLER_ARGS);
     else
-        pthread_kill(mainThread, signum);
+        pthread_kill(mainThread, postgres_signal_arg);
 }
 
 
-static void java_die_handler(int signum)
+static void java_die_handler(SIGNAL_ARGS)
 {
     if(pthread_self() == mainThread)
-        die(signum);
+        die(PG_SIGNAL_HANDLER_ARGS);
     else
-        pthread_kill(mainThread, signum);
+        pthread_kill(mainThread, postgres_signal_arg);
 }
 
 
-static void java_quick_die_handler(int signum)
+static void java_quick_die_handler(SIGNAL_ARGS)
 {
     if(pthread_self() == mainThread)
-        quickdie(signum);
+        quickdie(PG_SIGNAL_HANDLER_ARGS);
     else
-        pthread_kill(mainThread, signum);
+        pthread_kill(mainThread, postgres_signal_arg);
 }
 
 

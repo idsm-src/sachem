@@ -203,6 +203,9 @@ static void lucene_search_init(void)
 
             TupleDescInitEntry(desc, (AttrNumber) 1, "compound", INT4OID, -1, 0);
             TupleDescInitEntry(desc, (AttrNumber) 2, "score", FLOAT4OID, -1, 0);
+            #if PG_VERSION_NUM >= 190000
+            TupleDescFinalize(desc);
+            #endif
             desc = BlessTupleDesc(desc);
             tupdesc = desc;
         }

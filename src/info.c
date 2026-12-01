@@ -49,6 +49,9 @@ static void lucene_info_init(void)
             TupleDescInitEntry(desc, (AttrNumber) 2, "molecules", INT4OID, -1, 0);
             TupleDescInitEntry(desc, (AttrNumber) 3, "deletes", INT4OID, -1, 0);
             TupleDescInitEntry(desc, (AttrNumber) 4, "size", INT8OID, -1, 0);
+            #if PG_VERSION_NUM >= 190000
+            TupleDescFinalize(desc);
+            #endif
             desc = BlessTupleDesc(desc);
             tupdesc = desc;
         }
