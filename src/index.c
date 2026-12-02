@@ -31,20 +31,28 @@
 #include <access/tableam.h>
 #include <access/xact.h>
 #include <access/xlog.h>
+#include <catalog/namespace.h>
+#include <catalog/pg_type.h>
 #include <catalog/index.h>
 #include <commands/vacuum.h>
 #include <executor/executor.h>
 #include <miscadmin.h>
+#include <nodes/makefuncs.h>
 #include <nodes/pathnodes.h>
+#include <nodes/supportnodes.h>
+#include <optimizer/optimizer.h>
+#include <parser/parse_func.h>
 #include <pgstat.h>
 #include <storage/bufmgr.h>
 #include <storage/bufpage.h>
 #include <storage/fd.h>
 #include <storage/lmgr.h>
+#include <utils/lsyscache.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/selfuncs.h>
 #include <utils/snapmgr.h>
+#include <utils/syscache.h>
 #include <limits.h>
 #include "index.h"
 #include "indexer.h"
@@ -75,6 +83,9 @@
 
 /* so many addresses of dead rows are collected before their documents are removed */
 #define VACUUM_DEAD_KEYS            1048576
+
+/* the selectivity of the predicates, which is that the planner takes for the operators (contsel) */
+#define PREDICATE_SELECTIVITY       0.001
 
 #define DEFAULT_THREADS             4
 #define DEFAULT_SEGMENTS            4
@@ -1208,20 +1219,181 @@ Datum sachem_index_handler(PG_FUNCTION_ARGS)
 
 
 /*
- * The functions of the operators, which the scans of the indexes never call: a scan passes the query to the search of
- * its index. They are asked for a row only where no index serves the operator.
+ * The functions of the operators and the predicates, which a scan of an index does not call: the scan passes the query
+ * to the search of its index. They are asked for a single row where no index serves the condition, like a condition
+ * that filters the rows found by another index, and they search the molecule of the row as an index holding just that
+ * molecule would be searched, so they agree with the scans in everything: a molecule that cannot be indexed matches
+ * nothing. Such a search converts the molecule as an index does when the row is added, which costs milliseconds.
  */
+static bool match_substructure(struct varlena *molecule, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical,
+        Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    jobject volatile handler = NULL;
+    bool volatile matched = false;
+
+    PG_TRY();
+    {
+        handler = lucene_submatch(VARDATA_ANY(molecule), VARSIZE_ANY_EXHDR(molecule), query, search, charge, isotope,
+                radical, stereo, aromaticity, tautomers, matchingLimit);
+
+        matched = lucene_result_matched(handler);
+
+        JavaDeleteRef(handler);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return matched;
+}
+
+
+static bool match_similarity(struct varlena *molecule, VarChar *query, float4 threshold, int32 radius, Oid aromaticity,
+        Oid tautomers)
+{
+    jobject volatile handler = NULL;
+    bool volatile matched = false;
+
+    PG_TRY();
+    {
+        handler = lucene_simmatch(VARDATA_ANY(molecule), VARSIZE_ANY_EXHDR(molecule), query, threshold, radius,
+                aromaticity, tautomers);
+
+        matched = lucene_result_matched(handler);
+
+        JavaDeleteRef(handler);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return matched;
+}
+
+
+PG_FUNCTION_INFO_V1(sachem_matches_substructure_query);
+Datum sachem_matches_substructure_query(PG_FUNCTION_ARGS)
+{
+    struct varlena *molecule = PG_GETARG_VARLENA_PP(0);
+    HeapTupleHeader query = PG_GETARG_HEAPTUPLEHEADER(1);
+
+    PG_RETURN_BOOL(match_substructure(molecule, DatumGetVarCharP(get_query_field(query, 1)),
+            DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
+            DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
+            DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
+            DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9))));
+}
+
+
+PG_FUNCTION_INFO_V1(sachem_matches_similarity_query);
+Datum sachem_matches_similarity_query(PG_FUNCTION_ARGS)
+{
+    struct varlena *molecule = PG_GETARG_VARLENA_PP(0);
+    HeapTupleHeader query = PG_GETARG_HEAPTUPLEHEADER(1);
+
+    PG_RETURN_BOOL(match_similarity(molecule, DatumGetVarCharP(get_query_field(query, 1)),
+            DatumGetFloat4(get_query_field(query, 2)), DatumGetInt32(get_query_field(query, 3)),
+            DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5))));
+}
+
+
 PG_FUNCTION_INFO_V1(sachem_has_substructure);
 Datum sachem_has_substructure(PG_FUNCTION_ARGS)
 {
-    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-            errmsg("substructure search without an index of access method \"sachem\" is not supported yet")));
+    PG_RETURN_BOOL(match_substructure(PG_GETARG_VARLENA_PP(0), PG_GETARG_VARCHAR_P(1), PG_GETARG_OID(2), PG_GETARG_OID(3),
+            PG_GETARG_OID(4), PG_GETARG_OID(5), PG_GETARG_OID(6), PG_GETARG_OID(7), PG_GETARG_OID(8), PG_GETARG_INT64(9)));
 }
 
 
 PG_FUNCTION_INFO_V1(sachem_is_similar);
 Datum sachem_is_similar(PG_FUNCTION_ARGS)
 {
-    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-            errmsg("similarity search without an index of access method \"sachem\" is not supported yet")));
+    PG_RETURN_BOOL(match_similarity(PG_GETARG_VARLENA_PP(0), PG_GETARG_VARCHAR_P(1), PG_GETARG_FLOAT4(2),
+            PG_GETARG_INT32(3), PG_GETARG_OID(4), PG_GETARG_OID(5)));
+}
+
+
+/*
+ * The planner support function of the predicates has_substructure and is_similar. It tells the planner that a call of
+ * a predicate on an indexed column is the condition "column operator query" of the index, exactly, where the query is
+ * what the function named as the type of the query makes of the arguments that follow the molecule: so a query needs
+ * neither the operator, which has to be written with its schema, nor the query type. It also gives the calls the
+ * selectivity that the operators have.
+ */
+PG_FUNCTION_INFO_V1(sachem_query_support);
+Datum sachem_query_support(PG_FUNCTION_ARGS)
+{
+    Node *request = (Node *) PG_GETARG_POINTER(0);
+
+    if(IsA(request, SupportRequestSelectivity))
+    {
+        ((SupportRequestSelectivity *) request)->selectivity = PREDICATE_SELECTIVITY;
+
+        PG_RETURN_POINTER(request);
+    }
+
+    if(!IsA(request, SupportRequestIndexCondition))
+        PG_RETURN_POINTER(NULL);
+
+    SupportRequestIndexCondition *condition = (SupportRequestIndexCondition *) request;
+
+    if(condition->indexarg != 0 || !IsA(condition->node, FuncExpr))
+        PG_RETURN_POINTER(NULL);
+
+    FuncExpr *call = (FuncExpr *) condition->node;
+    Oid schema = get_func_namespace(condition->funcid);
+    char *name = get_func_name(condition->funcid);
+    char *queryName;
+    StrategyNumber strategy;
+
+    if(strcmp(name, "has_substructure") == 0)
+    {
+        queryName = "substructure_query";
+        strategy = SUBSTRUCTURE_STRATEGY;
+    }
+    else if(strcmp(name, "is_similar") == 0)
+    {
+        queryName = "similarity_query";
+        strategy = SIMILARITY_STRATEGY;
+    }
+    else
+    {
+        PG_RETURN_POINTER(NULL);
+    }
+
+    /* the operator of the strategy in the operator family of the index, which another access method does not have */
+    Oid queryType = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum(queryName), ObjectIdGetDatum(schema));
+    Oid operator = OidIsValid(queryType) ? get_opfamily_member(condition->opfamily, TEXTOID, queryType, strategy) : InvalidOid;
+
+    if(!OidIsValid(operator))
+        PG_RETURN_POINTER(NULL);
+
+    Oid *types;
+    int count;
+
+    get_func_signature(condition->funcid, &types, &count);
+
+    if(unlikely(list_length(call->args) != count))
+        PG_RETURN_POINTER(NULL);
+
+    Oid constructor = LookupFuncName(list_make2(makeString(get_namespace_name(schema)), makeString(queryName)), count - 1,
+            types + 1, false);
+
+    Node *query = (Node *) makeFuncExpr(constructor, queryType, list_copy_tail(call->args, 1), InvalidOid, InvalidOid,
+            COERCE_EXPLICIT_CALL);
+
+    Expr *clause = make_opclause(operator, BOOLOID, false, (Expr *) linitial(call->args),
+            (Expr *) eval_const_expressions(condition->root, query), InvalidOid, condition->indexcollation);
+
+    condition->lossy = false;
+
+    PG_RETURN_POINTER(list_make1(clause));
 }

@@ -17,10 +17,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.apache.lucene.document.Document;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.openscience.cdk.exception.CDKException;
@@ -340,6 +345,58 @@ public class Searcher
         {
             lock.readLock().unlock();
         }
+    }
+
+
+    /*
+     * Searches a single molecule instead of an index, as an index holding just that molecule would be searched: the
+     * result has the molecule or nothing. A molecule that cannot be indexed is not found, as it is in no index.
+     */
+    private static SearchResult match(byte[] molfile, Query query, String name) throws IOException
+    {
+        Document document = Indexer.createDocument(molfile);
+
+        if(document == null)
+            return new SearchResult(name);
+
+        try(ByteBuffersDirectory memory = new ByteBuffersDirectory())
+        {
+            IndexWriterConfig config = new IndexWriterConfig(null);
+            config.setSimilarity(new BooleanSimilarity());
+
+            try(IndexWriter writer = new IndexWriter(memory, config))
+            {
+                writer.addDocument(document);
+            }
+
+            try(DirectoryReader reader = DirectoryReader.open(memory))
+            {
+                return createSearcher(reader, null).search(query, new ResultCollectorManager(name, Settings.idFieldName));
+            }
+        }
+    }
+
+
+    public static SearchResult submatch(byte[] molfile, byte[] molecule, SearchMode searchMode, ChargeMode chargeMode,
+            IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
+            TautomerMode tautomerMode, long matchingLimit) throws IOException, CDKException, TimeoutException
+    {
+        SubstructureQuery query = new SubstructureQuery(Settings.substructureFieldName, new String(molecule),
+                searchMode, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
+                matchingLimit);
+
+        return match(molfile, query, query.name);
+    }
+
+
+    public static SearchResult simmatch(byte[] molfile, byte[] molecule, float threshold, int depth,
+            AromaticityMode aromaticityMode, TautomerMode tautomerMode)
+            throws IOException, CDKException, TimeoutException
+    {
+        SimilarStructureQuery query = new SimilarStructureQuery(Settings.similarityFieldName, new String(molecule),
+                threshold, depth, aromaticityMode, tautomerMode);
+
+        return match(molfile, query, query.name);
     }
 
 

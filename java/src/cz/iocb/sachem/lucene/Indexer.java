@@ -480,6 +480,38 @@ public class Indexer
     }
 
 
+    /*
+     * The document of a molecule that is not to be kept in an index: that of a molecule that is searched by itself.
+     * Returns null for a molecule that cannot be indexed, which an index leaves out as well.
+     */
+    static Document createDocument(byte[] molfile)
+    {
+        Indexer indexer = new Indexer();
+        indexer.substructureType = fingerprintType;
+        indexer.similarityType = fingerprintType;
+
+        try
+        {
+            IAtomContainer container;
+
+            try
+            {
+                container = MoleculeCreator.translateMolecule(new String(molfile), true);
+            }
+            catch(InChIException e)
+            {
+                container = MoleculeCreator.translateMolecule(new String(molfile), false);
+            }
+
+            return indexer.createDocument(new IndexItem(0, BinaryMoleculeBuilder.asBytes(container, true), null));
+        }
+        catch(Exception e)
+        {
+            return null;
+        }
+    }
+
+
     private Document createKeyDocument(long key, String message)
     {
         Document document = new Document();

@@ -278,15 +278,25 @@ CREATE FUNCTION "similarity_query"(query varchar, threshold float4 = 0.85, radiu
     SELECT ROW($1, $2, $3, $4, $5)::sachem.similarity_query
 $$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
 
--- The functions of the operators are declared expensive, as they are: a scan of an index does not call them, and no
--- plan that would call one for every row of a table should look better than a scan. They are PARALLEL RESTRICTED like
--- the search functions, so a scan of an index runs in the leader of a parallel query, where the JVM is.
-CREATE FUNCTION "has_substructure"(text, substructure_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_has_substructure' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
-CREATE FUNCTION "is_similar"(text, similarity_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_is_similar' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
+-- The functions of the operators are declared expensive, as they are: a scan of an index does not call them, whereas a
+-- call for a single row converts the molecule of the row as an index does, so no plan that would call one for every row
+-- of a table should look better than a scan. They are PARALLEL RESTRICTED like the search functions, so a scan of an
+-- index runs in the leader of a parallel query, where the JVM is.
+CREATE FUNCTION "matches_substructure_query"(text, substructure_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_matches_substructure_query' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
+CREATE FUNCTION "matches_similarity_query"(text, similarity_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_matches_similarity_query' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
 
-CREATE OPERATOR @> (LEFTARG = text, RIGHTARG = substructure_query, FUNCTION = "has_substructure", RESTRICT = contsel, JOIN = contjoinsel);
-CREATE OPERATOR % (LEFTARG = text, RIGHTARG = similarity_query, FUNCTION = "is_similar", RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR @> (LEFTARG = text, RIGHTARG = substructure_query, FUNCTION = "matches_substructure_query", RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR % (LEFTARG = text, RIGHTARG = similarity_query, FUNCTION = "matches_similarity_query", RESTRICT = contsel, JOIN = contjoinsel);
 
 CREATE OPERATOR CLASS molfile_ops DEFAULT FOR TYPE text USING sachem AS
     OPERATOR 1 @> (text, substructure_query),
     OPERATOR 2 % (text, similarity_query);
+
+-- The predicates has_substructure(molecule, query, ...) and is_similar(molecule, query, ...) say the same as the operators
+-- do, with the arguments of the queries following the molecule. The planner takes a call on an indexed column for the
+-- condition of the index (by the support function), so a query using them needs neither the operators, which are to be
+-- written with their schema unless the search_path has it, nor the query types.
+CREATE FUNCTION "query_support"(internal) RETURNS internal AS 'MODULE_PATHNAME', 'sachem_query_support' LANGUAGE C STRICT;
+
+CREATE FUNCTION "has_substructure"(molecule text, query varchar, search_mode search_mode = 'SUBSTRUCTURE', charge_mode charge_mode = 'DEFAULT_AS_ANY', isotope_mode isotope_mode = 'IGNORE', radical_mode radical_mode = 'IGNORE', stereo_mode stereo_mode = 'IGNORE', aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE', matching_limit bigint = 0) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_has_substructure' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000 SUPPORT "query_support";
+CREATE FUNCTION "is_similar"(molecule text, query varchar, threshold float4 = 0.85, radius int = 1, aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE') RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_is_similar' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000 SUPPORT "query_support";

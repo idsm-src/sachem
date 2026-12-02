@@ -60,6 +60,8 @@ static jmethodID getMethod;
 static jmethodID indexSizeMethod;
 static jmethodID subsearchMethod;
 static jmethodID simsearchMethod;
+static jmethodID submatchMethod;
+static jmethodID simmatchMethod;
 static jmethodID similarityMethod;
 static jfieldID nameField;
 static jfieldID lengthField;
@@ -173,6 +175,12 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     simsearchMethod = (*env)->GetMethodID(env, searcherClass, "simsearch", "([BIZFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;)Lcz/iocb/sachem/lucene/SearchResult;");
+    java_check_exception(__func__);
+
+    submatchMethod = (*env)->GetStaticMethodID(env, searcherClass, "submatch", "([B[BLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;J)Lcz/iocb/sachem/lucene/SearchResult;");
+    java_check_exception(__func__);
+
+    simmatchMethod = (*env)->GetStaticMethodID(env, searcherClass, "simmatch", "([B[BFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;)Lcz/iocb/sachem/lucene/SearchResult;");
     java_check_exception(__func__);
 
     similarityMethod = (*env)->GetStaticMethodID(env, searcherClass, "similarity", "([B[BILcz/iocb/sachem/molecule/AromaticityMode;)F");
@@ -534,9 +542,35 @@ void check_similarity_arguments(float4 threshold, int32 radius)
 }
 
 
-static jobject call_subsearch(jobject lucene, jbyteArray queryArray, int32 topn, bool sort, Oid search, Oid charge,
-        Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit)
+static jbyteArray create_byte_array(const char *data, size_t length)
 {
+    jbyteArray array = (jbyteArray) (*env)->NewByteArray(env, length);
+    java_check_exception(__func__);
+
+    (*env)->SetByteArrayRegion(env, array, 0, length, (jbyte *) data);
+    java_check_exception(__func__);
+
+    return array;
+}
+
+
+/*
+ * A search is that of an index, by its searcher, or of the single molecule of the target.
+ */
+static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray queryArray, int32 topn, bool sort, Oid search,
+        Oid charge, Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit)
+{
+    if(target != NULL)
+        return (*env)->CallStaticObjectMethod(env, searcherClass, submatchMethod, target, queryArray,
+                ConvertEnumValue(searchModeTable, search),
+                ConvertEnumValue(chargeModeTable, charge),
+                ConvertEnumValue(isotopeModeTable, isotope),
+                ConvertEnumValue(radicalModeTable, radical),
+                stereoMode,
+                ConvertEnumValue(aromaticityModeTable, aromaticity),
+                tautomerMode,
+                matchingLimit);
+
     return (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
             ConvertEnumValue(searchModeTable, search),
             ConvertEnumValue(chargeModeTable, charge),
@@ -549,27 +583,25 @@ static jobject call_subsearch(jobject lucene, jbyteArray queryArray, int32 topn,
 }
 
 
-jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
-        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLength, VarChar *query, int32 topn, bool sort,
+        Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
 {
+    jbyteArray volatile target = NULL;
     jbyteArray volatile queryArray = NULL;
     jobject volatile handler = NULL;
 
     PG_TRY();
     {
-        size_t length = VARSIZE(query) - VARHDRSZ;
+        if(molecule != NULL)
+            target = create_byte_array(molecule, moleculeLength);
 
-        queryArray = (jbyteArray) (*env)->NewByteArray(env, length);
-        java_check_exception(__func__);
-
-        (*env)->SetByteArrayRegion(env, queryArray, 0, length, (jbyte *) VARDATA(query));
-        java_check_exception(__func__);
+        queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
 
         jobject stereoMode = ConvertEnumValue(stereoModeTable, stereo);
         jobject tautomerMode = ConvertEnumValue(tautomerModeTable, tautomers);
         char *message;
 
-        handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+        handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
                 aromaticity, tautomerMode, matchingLimit);
 
         if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
@@ -577,7 +609,7 @@ jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, 
             elog(WARNING, "tautomers cannot be generated: %s", message);
 
             tautomerMode = tautomerModeTable[0].object;
-            handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+            handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
                     aromaticity, tautomerMode, matchingLimit);
         }
 
@@ -587,17 +619,98 @@ jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, 
 
             stereoMode = stereoModeTable[0].object;
             tautomerMode = tautomerModeTable[0].object;
-            handler = call_subsearch(lucene, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
+            handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
                     aromaticity, tautomerMode, matchingLimit);
         }
 
-        java_check_exception(__func__);
+        java_check_exception("lucene_subsearch");
 
         JavaDeleteRef(queryArray);
+        JavaDeleteRef(target);
     }
     PG_CATCH();
     {
         JavaDeleteRef(queryArray);
+        JavaDeleteRef(target);
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return handler;
+}
+
+
+jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
+        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    return subsearch(lucene, NULL, 0, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity, tautomers,
+            matchingLimit);
+}
+
+
+/*
+ * Searches the molecule of the given molfile as an index of that molecule alone would be searched.
+ */
+jobject lucene_submatch(const char *molecule, size_t length, VarChar *query, Oid search, Oid charge, Oid isotope,
+        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    lucene_search_init();
+
+    return subsearch(NULL, molecule, length, query, -1, false, search, charge, isotope, radical, stereo, aromaticity,
+            tautomers, matchingLimit);
+}
+
+
+static jobject call_simsearch(jobject lucene, jbyteArray target, jbyteArray queryArray, int32 topn, bool sort,
+        float4 threshold, int32 radius, Oid aromaticity, jobject tautomerMode)
+{
+    if(target != NULL)
+        return (*env)->CallStaticObjectMethod(env, searcherClass, simmatchMethod, target, queryArray, threshold, radius,
+                ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode);
+
+    return (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
+            ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode);
+}
+
+
+static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLength, VarChar *query, int32 topn, bool sort,
+        float4 threshold, int32 radius, Oid aromaticity, Oid tautomers)
+{
+    jbyteArray volatile target = NULL;
+    jbyteArray volatile queryArray = NULL;
+    jobject volatile handler = NULL;
+
+    PG_TRY();
+    {
+        if(molecule != NULL)
+            target = create_byte_array(molecule, moleculeLength);
+
+        queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
+
+        char *message;
+
+        handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
+                ConvertEnumValue(tautomerModeTable, tautomers));
+
+        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
+        {
+            elog(WARNING, "tautomers cannot be generated: %s", message);
+
+            handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
+                    tautomerModeTable[0].object);
+        }
+
+        java_check_exception("lucene_simsearch");
+
+        JavaDeleteRef(queryArray);
+        JavaDeleteRef(target);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(queryArray);
+        JavaDeleteRef(target);
         JavaDeleteRef(handler);
 
         PG_RE_THROW();
@@ -611,48 +724,49 @@ jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, 
 jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
         Oid aromaticity, Oid tautomers)
 {
-    jbyteArray volatile queryArray = NULL;
-    jobject volatile handler = NULL;
+    return simsearch(lucene, NULL, 0, query, topn, sort, threshold, radius, aromaticity, tautomers);
+}
 
-    PG_TRY();
+
+/*
+ * Searches the molecule of the given molfile as an index of that molecule alone would be searched.
+ */
+jobject lucene_simmatch(const char *molecule, size_t length, VarChar *query, float4 threshold, int32 radius,
+        Oid aromaticity, Oid tautomers)
+{
+    lucene_search_init();
+    check_similarity_arguments(threshold, radius);
+
+    return simsearch(NULL, molecule, length, query, -1, false, threshold, radius, aromaticity, tautomers);
+}
+
+
+/*
+ * Tells whether the search of a single molecule has found it. A zero score marks a molecule whose matching exceeded
+ * the iteration limit, which is reported and taken for not found, as the searches of the indexes leave such out.
+ */
+bool lucene_result_matched(jobject handler)
+{
+    jint length = (*env)->GetIntField(env, handler, lengthField);
+
+    if(length == 0)
+        return false;
+
+    jfloatArray scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
+    jfloat score = 0;
+
+    (*env)->GetFloatArrayRegion(env, scoresArray, 0, 1, &score);
+    java_check_exception(__func__);
+
+    JavaDeleteRef(scoresArray);
+
+    if(score == 0)
     {
-        size_t length = VARSIZE(query) - VARHDRSZ;
-
-        queryArray = (jbyteArray) (*env)->NewByteArray(env, length);
-        java_check_exception(__func__);
-
-        (*env)->SetByteArrayRegion(env, queryArray, 0, length, (jbyte *) VARDATA(query));
-        java_check_exception(__func__);
-
-        char *message;
-
-        handler = (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
-                ConvertEnumValue(aromaticityModeTable, aromaticity),
-                ConvertEnumValue(tautomerModeTable, tautomers));
-
-        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
-        {
-            elog(WARNING, "tautomers cannot be generated: %s", message);
-
-            handler = (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
-                    ConvertEnumValue(aromaticityModeTable, aromaticity),
-                    tautomerModeTable[0].object);
-        }
-
-        java_check_exception(__func__);
-
-        JavaDeleteRef(queryArray);
+        elog(NOTICE, "isomorphism: iteration limit exceeded");
+        return false;
     }
-    PG_CATCH();
-    {
-        JavaDeleteRef(queryArray);
-        JavaDeleteRef(handler);
 
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-
-    return handler;
+    return true;
 }
 
 
