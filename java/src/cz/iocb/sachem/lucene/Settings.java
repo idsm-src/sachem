@@ -17,6 +17,10 @@ class Settings
     static final String warningKind = "warning";
     static final String errorKind = "error";
 
+    /* the keys of the marks that the commits of an index of an access method bear */
+    static final String generationKey = "generation";
+    static final String tokenKey = "token";
+
     static final String substructureFieldName = "mol_sub";
     static final String similarityFieldName = "mol_sim";
     static final int maximumSimilarityDepth = 3;

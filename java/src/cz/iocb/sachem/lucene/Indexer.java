@@ -2,8 +2,10 @@ package cz.iocb.sachem.lucene;
 
 import java.io.IOException;
 import java.nio.file.Paths;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -392,6 +394,47 @@ public class Indexer
             indexer.deleteDocuments(LongPoint.newExactQuery(Settings.tidFieldName, key));
         else
             indexer.deleteDocuments(IntPoint.newExactQuery(Settings.idFieldName, (int) key));
+    }
+
+
+    /*
+     * The marks of a commit of an index of an access method: the generation that the index has by the commit, and a
+     * token of the commit. The database keeps the marks of the last commit that it knows of, by which files that do
+     * not belong to its state are told, like files restored from another copy or time. Returns null when the commit
+     * that the index was opened with has no marks.
+     */
+    public long[] getCommitMarks()
+    {
+        HashMap<String, String> data = new HashMap<String, String>();
+        Iterable<Map.Entry<String, String>> entries = indexer.getLiveCommitData();
+
+        if(entries != null)
+            for(Map.Entry<String, String> entry : entries)
+                data.put(entry.getKey(), entry.getValue());
+
+        return readCommitMarks(data);
+    }
+
+
+    public void setCommitMarks(long generation, long token)
+    {
+        HashMap<String, String> data = new HashMap<String, String>();
+        data.put(Settings.generationKey, Long.toString(generation));
+        data.put(Settings.tokenKey, Long.toString(token));
+
+        indexer.setLiveCommitData(data.entrySet());
+    }
+
+
+    static long[] readCommitMarks(Map<String, String> data)
+    {
+        String generation = data.get(Settings.generationKey);
+        String token = data.get(Settings.tokenKey);
+
+        if(generation == null || token == null)
+            return null;
+
+        return new long[] { Long.parseLong(generation), Long.parseLong(token) };
     }
 
 

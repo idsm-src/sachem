@@ -34,6 +34,7 @@
 #include <access/relscan.h>
 #include <access/table.h>
 #include <access/tableam.h>
+#include <access/transam.h>
 #include <access/xact.h>
 #include <access/xlog.h>
 #include <catalog/pg_class.h>
@@ -79,7 +80,10 @@
 
 #define META_BLOCK                  0
 #define META_MAGIC                  0x53414348
-#define META_VERSION                1
+#define META_VERSION                2
+
+/* the names of the directories: the number of a directory and the transaction that has made it */
+#define DIRECTORY_NAME_FORMAT       "index-%016" PRIx64 "-%016" PRIx64
 
 /* the strategies of the operator class: the numbers of its operators */
 #define SUBSTRUCTURE_STRATEGY       1
@@ -115,7 +119,9 @@ typedef struct
     uint32 magic;
     uint32 version;
     uint64 directory;
-    uint64 generation;      /* raised with every commit of the Lucene files */
+    uint64 creator;         /* the transaction that has made the directory */
+    uint64 generation;      /* the marks of the last commit of the Lucene files that the page was told of */
+    uint64 token;
 }
 SachemMetaPage;
 
@@ -266,36 +272,51 @@ static inline void key_to_tid(int64 key, ItemPointer tid)
 
 /*
  * The directories of the indexes of the access method lie next to those of the indexes of the configuration, which
- * are named by the names of their indexes: a hyphen, which no such name can have, keeps the two kinds apart.
+ * are named by the names of their indexes: a hyphen, which no such name can have, keeps the two kinds apart. The name
+ * of a directory has its number and the transaction that has made it: a directory that no index has is that of an
+ * index being built for as long as that transaction runs, and can be removed afterwards.
  */
-static char *get_directory_name(uint64 directory)
+static char *get_directory_name(const SachemMetaPage *meta)
 {
-    return psprintf("index-%016" PRIx64, directory);
+    return psprintf(DIRECTORY_NAME_FORMAT, meta->directory, meta->creator);
 }
 
 
-static char *get_directory_path(uint64 directory)
+static char *get_directory_path(const SachemMetaPage *meta)
 {
-    return psprintf("%s/%s", get_database_path(), get_directory_name(directory));
+    return psprintf("%s/%s", get_database_path(), get_directory_name(meta));
 }
 
 
-static uint64 create_directory(void)
+static uint64 new_number(void)
+{
+    uint64 number;
+
+    if(unlikely(!pg_strong_random(&number, sizeof(number))))
+        elog(ERROR, "%s: pg_strong_random() failed", __func__);
+
+    return number;
+}
+
+
+/*
+ * Creates the directory of an index that is being built, which the meta data name then.
+ */
+static void create_directory(SachemMetaPage *meta)
 {
     make_directory(psprintf("%s/sachem_indexes", DataDir));
     make_directory(get_database_path());
 
+    meta->creator = U64FromFullTransactionId(GetTopFullTransactionId());
+
     for(int attempt = 0; attempt < 16; attempt++)
     {
-        uint64 directory;
+        meta->directory = new_number();
 
-        if(unlikely(!pg_strong_random(&directory, sizeof(directory))))
-            elog(ERROR, "%s: pg_strong_random() failed", __func__);
-
-        char *path = get_directory_path(directory);
+        char *path = get_directory_path(meta);
 
         if(likely(mkdir(path, S_IRUSR | S_IWUSR | S_IXUSR) == 0))
-            return directory;
+            return;
 
         if(unlikely(errno != EEXIST))
             ereport(ERROR, (errcode_for_file_access(), errmsg("could not create directory \"%s\": %m", path)));
@@ -308,7 +329,7 @@ static uint64 create_directory(void)
 /*
  * Writes the meta page of a new index, which becomes the first page of its relation.
  */
-static void write_meta_page(Relation index, uint64 directory, uint64 generation)
+static void write_meta_page(Relation index, const SachemMetaPage *meta)
 {
     Buffer buffer = ExtendBufferedRel(BMR_REL(index), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
 
@@ -320,41 +341,58 @@ static void write_meta_page(Relation index, uint64 directory, uint64 generation)
 
     PageInit(page, BLCKSZ, 0);
 
-    SachemMetaPage *meta = (SachemMetaPage *) PageGetContents(page);
-    meta->magic = META_MAGIC;
-    meta->version = META_VERSION;
-    meta->directory = directory;
-    meta->generation = generation;
+    SachemMetaPage *data = (SachemMetaPage *) PageGetContents(page);
+    *data = *meta;
 
     /* what lies between pd_lower and pd_upper is taken for unused and is not written to the log */
-    ((PageHeader) page)->pd_lower = (char *) meta + sizeof(SachemMetaPage) - (char *) page;
+    ((PageHeader) page)->pd_lower = (char *) data + sizeof(SachemMetaPage) - (char *) page;
 
     GenericXLogFinish(state);
     UnlockReleaseBuffer(buffer);
 }
 
 
-static SachemMetaPage read_meta_page(Relation index)
+/*
+ * Reads the meta page of an index, if the relation has one that this version of the access method reads; with the
+ * position in the log at which the page was changed last, when asked for it.
+ */
+static bool try_read_meta_page(Relation index, SachemMetaPage *meta, XLogRecPtr *lsn)
 {
+    if(RelationGetNumberOfBlocks(index) == 0)
+        return false;
+
     Buffer buffer = ReadBuffer(index, META_BLOCK);
     LockBuffer(buffer, BUFFER_LOCK_SHARE);
 
-    SachemMetaPage meta = *(SachemMetaPage *) PageGetContents(BufferGetPage(buffer));
+    Page page = BufferGetPage(buffer);
+    *meta = *(SachemMetaPage *) PageGetContents(page);
+
+    if(lsn != NULL)
+        *lsn = PageGetLSN(page);
 
     UnlockReleaseBuffer(buffer);
 
-    if(unlikely(meta.magic != META_MAGIC || meta.version != META_VERSION))
+    return meta->magic == META_MAGIC && meta->version == META_VERSION;
+}
+
+
+static SachemMetaPage read_meta_page(Relation index, XLogRecPtr *lsn)
+{
+    SachemMetaPage meta;
+
+    if(unlikely(!try_read_meta_page(index, &meta, lsn)))
         ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED), errmsg("index \"%s\" has no meta page that this version "
-                "of the access method \"sachem\" reads", RelationGetRelationName(index))));
+                "of the access method \"sachem\" reads", RelationGetRelationName(index)),
+                errhint("REINDEX builds the index anew.")));
 
     return meta;
 }
 
 
 /*
- * Raises the generation of an index, after its files have been committed.
+ * Notes in the meta page the marks of the commit that the files of an index have got: its generation and its token.
  */
-static void raise_generation(Relation index)
+static void raise_generation(Relation index, uint64 generation, uint64 token)
 {
     Buffer buffer = ReadBuffer(index, META_BLOCK);
     LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
@@ -362,10 +400,20 @@ static void raise_generation(Relation index)
     GenericXLogState *state = GenericXLogStart(index);
     SachemMetaPage *meta = (SachemMetaPage *) PageGetContents(GenericXLogRegisterBuffer(state, buffer, 0));
 
-    meta->generation++;
+    meta->generation = generation;
+    meta->token = token;
 
     GenericXLogFinish(state);
     UnlockReleaseBuffer(buffer);
+}
+
+
+static void raise_foreign_files(Relation index)
+{
+    ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+            errmsg("the files of index \"%s\" do not belong to the state that the database has", RelationGetRelationName(index)),
+            errhint("The files of the indexes are not logged: files restored from another copy or time than the database "
+                    "are of no use. REINDEX builds the index anew.")));
 }
 
 
@@ -459,8 +507,8 @@ static void build_callback(Relation index, ItemPointer tid, Datum *values, bool 
 /*
  * Builds an index from the rows of its table: the Lucene files in a new directory, then the meta page naming it. The
  * files are complete and synchronized to the disk before the meta page is written, so the page never names files that
- * a crash could leave incomplete. A build that fails removes its directory; one whose transaction is rolled back
- * later leaves it behind.
+ * a crash could leave incomplete. A build that fails removes its directory; that of a build whose transaction is
+ * rolled back later is removed by a vacuum, like those of the indexes that are dropped or built anew.
  */
 static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *indexInfo)
 {
@@ -472,8 +520,11 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
         elog(ERROR, "index \"%s\" already contains data", RelationGetRelationName(index));
 
     SachemOptions options = get_options(index);
-    uint64 directory = create_directory();
-    char *path = get_directory_path(directory);
+    SachemMetaPage meta = { .magic = META_MAGIC, .version = META_VERSION, .generation = 1, .token = new_number() };
+
+    create_directory(&meta);
+
+    char *path = get_directory_path(&meta);
 
     SachemBuild state = { .indexer = NULL, .identifiers = has_identifiers(index), .indexed = 0, .warnings = 0, .errors = 0 };
     state.context = AllocSetContextCreate(CurrentMemoryContext, "sachem index build", ALLOCSET_DEFAULT_SIZES);
@@ -490,6 +541,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
 
         tuples = table_index_build_scan(heap, index, indexInfo, true, true, build_callback, &state, NULL);
 
+        indexer_set_marks(indexer, meta.generation, meta.token);
         indexer_commit(indexer, true);
         state.errors += indexer_error_count(indexer);
 
@@ -516,7 +568,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
     fsync_fname(psprintf("%s/sachem_indexes", DataDir), true);
     fsync_fname(DataDir, true);
 
-    write_meta_page(index, directory, 1);
+    write_meta_page(index, &meta);
 
     report_messages(index, state.warnings, state.errors);
 
@@ -573,51 +625,143 @@ static void clear_batch(SachemBatch *batch)
 
 
 /*
- * Writes the rows of a batch into the files of their index and commits the files.
+ * A change of the files of an index, by one backend at a time, which the lock on the meta page sees to.
  *
- * The lock on the meta page lets one backend change the files at a time. The log of the database is flushed before the
- * files are committed, as far as this transaction has written it, which covers the rows of the batch: a document that
- * outlived a crash while the row of its address did not would be found for the row that gets the address later. The
- * generation is raised only once the files are committed, so a backend that reads the new generation finds the
- * changes there. A transaction that is rolled back afterwards leaves the documents of its rows in the files, where
- * they are found and left out as the rows of any rolled back transaction are, by what the table says about them.
+ * The files bear the marks of their last commit, a generation and a token, and the meta page has the marks of the last
+ * commit that it was told of. A change begins by checking that the files are those of the meta page, or one commit
+ * ahead of it, as they are when a crash came between the commit and the note in the meta page: other files do not
+ * belong to this state of the database. It ends by committing the files with new marks and noting these in the meta
+ * page, which tells the backends that have the files open to take the changes over.
+ *
+ * Before the commit, the log of the database is flushed as far as this transaction has written it, which covers the
+ * rows that the change adds: a document that outlived a crash while the row of its address did not would be found
+ * for the row that gets the address later. It is flushed as well as far as the meta page was changed last, so the
+ * files are never more than one commit ahead of what the meta page says after a crash.
+ */
+typedef struct
+{
+    Relation index;
+    jobject indexer;
+    SachemMetaPage meta;
+    XLogRecPtr lsn;
+    int64 generation;       /* of the files as the change has found them */
+}
+SachemChange;
+
+
+static void abort_change(SachemChange *change)
+{
+    if(change->indexer != NULL)
+    {
+        jobject indexer = change->indexer;
+        change->indexer = NULL;
+
+        indexer_rollback(indexer);
+        indexer_terminate(indexer);
+    }
+}
+
+
+static void begin_change(SachemChange *change, Relation index)
+{
+    SachemOptions options = get_options(index);
+
+    change->index = index;
+    change->indexer = NULL;
+
+    LockPage(index, META_BLOCK, ExclusiveLock);
+
+    change->meta = read_meta_page(index, &change->lsn);
+
+    char *path = get_directory_path(&change->meta);
+
+    check_files(index, path);
+
+    PG_TRY();
+    {
+        change->indexer = indexer_init();
+        indexer_begin_changes(change->indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
+
+        int64 token;
+
+        if(!indexer_get_marks(change->indexer, &change->generation, &token) ||
+                !(change->generation == change->meta.generation ? token == change->meta.token :
+                change->generation == change->meta.generation + 1))
+            raise_foreign_files(index);
+    }
+    PG_CATCH();
+    {
+        abort_change(change);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+
+/*
+ * Commits a change; returns the number of the molecules whose documents could not be created.
+ */
+static int commit_change(SachemChange *change)
+{
+    XLogRecPtr flushed = Max(XactLastRecEnd, change->lsn);
+
+    if(flushed != InvalidXLogRecPtr)
+        XLogFlush(flushed);
+
+    uint64 generation = change->generation + 1;
+    uint64 token = new_number();
+
+    indexer_set_marks(change->indexer, generation, token);
+    indexer_commit_changes(change->indexer);
+
+    int errors = indexer_error_count(change->indexer);
+
+    jobject indexer = change->indexer;
+    change->indexer = NULL;
+
+    indexer_terminate(indexer);
+
+    raise_generation(change->index, generation, token);
+
+    UnlockPage(change->index, META_BLOCK, ExclusiveLock);
+
+    return errors;
+}
+
+
+/*
+ * Writes the rows of a batch into the files of their index and commits the files. A transaction that is rolled back
+ * afterwards leaves the documents of its rows in the files, where they are found and left out as the rows of any
+ * rolled back transaction are, by what the table says about them.
  */
 static void flush_batch(Relation index, SachemBatch *batch)
 {
     if(batch->count == 0)
         return;
 
-    SachemOptions options = get_options(index);
     uint64 warnings = 0;
     uint64 errors = 0;
 
-    LockPage(index, META_BLOCK, ExclusiveLock);
-
-    SachemMetaPage meta = read_meta_page(index);
-    char *path = get_directory_path(meta.directory);
-
-    /*
-     * An index built anew (REINDEX, TRUNCATE, a rewrite of its table) has other files, to which the addresses of the
-     * rows waiting for the previous ones do not belong. The end of every statement writes its rows, so none wait then.
-     */
-    if(unlikely(meta.directory != batch->directory))
-        elog(ERROR, "index \"%s\" was built anew while rows waited to be written into it", RelationGetRelationName(index));
-
-    check_files(index, path);
-
-    jobject volatile indexer = NULL;
+    SachemChange change;
+    begin_change(&change, index);
 
     PG_TRY();
     {
-        indexer = indexer_init();
-        indexer_begin_changes(indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
+        /*
+         * An index built anew (REINDEX, TRUNCATE, a rewrite of its table) has other files, to which the addresses of
+         * the rows waiting for the previous ones do not belong. The end of every statement writes its rows, so none
+         * wait then.
+         */
+        if(unlikely(change.meta.directory != batch->directory))
+            elog(ERROR, "index \"%s\" was built anew while rows waited to be written into it", RelationGetRelationName(index));
 
         for(int i = 0; i < batch->count; i++)
         {
             CHECK_FOR_INTERRUPTS();
 
             SachemRow *row = &batch->rows[i];
-            VarChar *message = indexer_add(indexer, row->key, row->id, row->molfile, row->length);
+            VarChar *message = indexer_add(change.indexer, row->key, row->id, row->molfile, row->length);
 
             if(unlikely(message != NULL))
             {
@@ -626,29 +770,15 @@ static void flush_batch(Relation index, SachemBatch *batch)
             }
         }
 
-        if(XactLastRecEnd != InvalidXLogRecPtr)
-            XLogFlush(XactLastRecEnd);
-
-        indexer_commit_changes(indexer);
-        errors += indexer_error_count(indexer);
-
-        indexer_terminate(indexer);
+        errors += commit_change(&change);
     }
     PG_CATCH();
     {
-        if(indexer != NULL)
-        {
-            indexer_rollback(indexer);
-            indexer_terminate(indexer);
-        }
+        abort_change(&change);
 
         PG_RE_THROW();
     }
     PG_END_TRY();
-
-    raise_generation(index);
-
-    UnlockPage(index, META_BLOCK, ExclusiveLock);
 
     clear_batch(batch);
     report_messages(index, warnings, errors);
@@ -678,7 +808,7 @@ static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPoint
 
     /* the first row of a batch says which files the batch is for */
     if(batch->count == 0)
-        batch->directory = read_meta_page(index).directory;
+        batch->directory = read_meta_page(index, NULL).directory;
 
     struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
 
@@ -775,39 +905,23 @@ static void finish_subtransaction(SubXactEvent event, SubTransactionId subtransa
  * Removes the documents of the given addresses from the files of an index and commits the files. The removal has to
  * be committed before the vacuum goes on, which then lets the addresses be given to other rows.
  */
-static void delete_keys(Relation index, const char *path, const int64 *keys, int count)
+static void delete_keys(Relation index, const int64 *keys, int count)
 {
-    SachemOptions options = get_options(index);
-
-    LockPage(index, META_BLOCK, ExclusiveLock);
-
-    jobject volatile indexer = NULL;
+    SachemChange change;
+    begin_change(&change, index);
 
     PG_TRY();
     {
-        indexer = indexer_init();
-        indexer_begin_changes(indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
-
-        indexer_delete_keys(indexer, keys, count);
-
-        indexer_commit_changes(indexer);
-        indexer_terminate(indexer);
+        indexer_delete_keys(change.indexer, keys, count);
+        commit_change(&change);
     }
     PG_CATCH();
     {
-        if(indexer != NULL)
-        {
-            indexer_rollback(indexer);
-            indexer_terminate(indexer);
-        }
+        abort_change(&change);
 
         PG_RE_THROW();
     }
     PG_END_TRY();
-
-    raise_generation(index);
-
-    UnlockPage(index, META_BLOCK, ExclusiveLock);
 }
 
 
@@ -827,8 +941,8 @@ static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulk
     if(stats == NULL)
         stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));
 
-    SachemMetaPage meta = read_meta_page(index);
-    char *path = get_directory_path(meta.directory);
+    SachemMetaPage meta = read_meta_page(index, NULL);
+    char *path = get_directory_path(&meta);
 
     check_files(index, path);
 
@@ -873,14 +987,14 @@ static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulk
 
                 if(deadCount == VACUUM_DEAD_KEYS)
                 {
-                    delete_keys(index, path, dead, deadCount);
+                    delete_keys(index, dead, deadCount);
                     deadCount = 0;
                 }
             }
         }
 
         if(deadCount > 0)
-            delete_keys(index, path, dead, deadCount);
+            delete_keys(index, dead, deadCount);
 
         key_reader_close(reader, false);
     }
@@ -905,8 +1019,189 @@ static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulk
 }
 
 
+/*
+ * Removes the directories of the database that no index of the access method has. The database does not tell the
+ * access method that an index was dropped, built anew or that its build was rolled back, so the directories that such
+ * indexes leave behind are looked for when a table is vacuumed, which is always in a transaction of its own.
+ *
+ * A directory is in use when the meta page of an index names it, of an index as the committed catalog has it. An
+ * index that another transaction is dropping or building anew is locked by it, and nothing is removed while the meta
+ * page of some index cannot be read for that. A directory that no index has is that of an index being built for as
+ * long as the transaction that has made it runs, and for the snapshot of the vacuum it runs when it had not ended
+ * before the snapshot was taken: the catalog is read later than that, so an index created meanwhile is found there.
+ */
+static void remove_unused_directories(Relation current)
+{
+    if(!ActiveSnapshotSet())
+        return;
+
+    char *databasePath = get_database_path();
+    DIR *dir = AllocateDir(databasePath);
+
+    if(dir == NULL)
+        return;
+
+    List *names = NIL;
+    struct dirent *entry;
+
+    while((entry = ReadDirExtended(dir, databasePath, LOG)) != NULL)
+    {
+        uint64 directory;
+        uint64 creator;
+        int length = 0;
+
+        if(sscanf(entry->d_name, "index-%16" SCNx64 "-%16" SCNx64 "%n", &directory, &creator, &length) == 2 &&
+                entry->d_name[length] == '\0')
+            names = lappend(names, pstrdup(entry->d_name));
+    }
+
+    FreeDir(dir);
+
+    if(names == NIL)
+        return;
+
+
+    /* the indexes of the access method */
+    List *indexes = NIL;
+    Relation classes = table_open(RelationRelationId, AccessShareLock);
+    SysScanDesc scan = systable_beginscan(classes, InvalidOid, false, NULL, 0, NULL);
+    HeapTuple tuple;
+
+    while(HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_class class = (Form_pg_class) GETSTRUCT(tuple);
+
+        if(class->relkind == RELKIND_INDEX && class->relam == current->rd_rel->relam)
+            indexes = lappend_oid(indexes, class->oid);
+    }
+
+    systable_endscan(scan);
+    table_close(classes, AccessShareLock);
+
+
+    /* the directories that the indexes have */
+    List *used = NIL;
+    ListCell *cell;
+
+    foreach(cell, indexes)
+    {
+        Oid oid = lfirst_oid(cell);
+        bool other = oid != RelationGetRelid(current);
+
+        if(other && !ConditionalLockRelationOid(oid, AccessShareLock))
+            return;
+
+        Relation index = other ? try_relation_open(oid, NoLock) : current;
+
+        if(index == NULL)
+        {
+            UnlockRelationOid(oid, AccessShareLock);
+            continue;
+        }
+
+        SachemMetaPage meta;
+        bool empty = RelationGetNumberOfBlocks(index) == 0;
+        bool known = !empty && try_read_meta_page(index, &meta, NULL);
+
+        if(known)
+            used = lappend(used, get_directory_name(&meta));
+
+        if(other)
+            relation_close(index, AccessShareLock);
+
+        if(!empty && !known)
+            return;
+    }
+
+
+    /* the directories that no index has and that no running transaction has made */
+    Snapshot snapshot = GetActiveSnapshot();
+    uint64 next = U64FromFullTransactionId(ReadNextFullTransactionId());
+
+    foreach(cell, names)
+    {
+        char *name = (char *) lfirst(cell);
+        bool found = false;
+        ListCell *item;
+
+        foreach(item, used)
+            if(strcmp(name, (char *) lfirst(item)) == 0)
+                found = true;
+
+        if(found)
+            continue;
+
+        uint64 directory;
+        uint64 creator;
+
+        if(sscanf(name, "index-%16" SCNx64 "-%16" SCNx64, &directory, &creator) != 2)
+            continue;
+
+        /* the status of a transaction is known only for those that are not too far in the past */
+        bool running = creator >= next;
+
+        if(!running && next - creator < (UINT64CONST(1) << 31))
+            running = TransactionIdIsCurrentTransactionId((TransactionId) creator) ||
+                    XidInMVCCSnapshot((TransactionId) creator, snapshot);
+
+        if(running)
+            continue;
+
+        if(rmtree(psprintf("%s/%s", databasePath, name), true))
+            ereport(LOG, (errmsg("removed the files \"%s\" of an index that exists no more", name)));
+    }
+}
+
+
+/*
+ * Removes the directories of the indexes of the databases that exist no more.
+ */
+static void remove_directories_of_dropped_databases(void)
+{
+    char *root = psprintf("%s/sachem_indexes", DataDir);
+    DIR *dir = AllocateDir(root);
+
+    if(dir == NULL)
+        return;
+
+    List *names = NIL;
+    struct dirent *entry;
+
+    while((entry = ReadDirExtended(dir, root, LOG)) != NULL)
+    {
+        size_t length = strspn(entry->d_name, "0123456789");
+
+        if(length == 0 || length > 10 || entry->d_name[length] != '\0')
+            continue;
+
+        Oid database = (Oid) strtoul(entry->d_name, NULL, 10);
+
+        if(database != MyDatabaseId && !SearchSysCacheExists1(DATABASEOID, ObjectIdGetDatum(database)))
+            names = lappend(names, pstrdup(entry->d_name));
+    }
+
+    FreeDir(dir);
+
+    ListCell *cell;
+
+    foreach(cell, names)
+        if(rmtree(psprintf("%s/%s", root, (char *) lfirst(cell)), true))
+            ereport(LOG, (errmsg("removed the files of the indexes of the dropped database %s", (char *) lfirst(cell))));
+}
+
+
+/*
+ * Nothing is left to do for the index itself after a vacuum. It is the occasion to remove the files that no index has
+ * any more, which the log of the server tells about.
+ */
 static IndexBulkDeleteResult *sachem_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 {
+    if(!info->analyze_only)
+    {
+        remove_unused_directories(info->index);
+        remove_directories_of_dropped_databases();
+    }
+
     return stats;
 }
 
@@ -1100,13 +1395,41 @@ static jobject open_searcher(Relation index, Snapshot snapshot)
     if(batch != NULL)
         flush_batch(index, batch);
 
-    SachemMetaPage meta = read_meta_page(index);
+    SachemMetaPage meta = read_meta_page(index, NULL);
     SachemOptions options = get_options(index);
-    char *path = get_directory_path(meta.directory);
+    char *path = get_directory_path(&meta);
 
     check_files(index, path);
 
-    return lucene_open(get_directory_name(meta.directory), path, options.threads, true, meta.generation);
+    jobject lucene = lucene_open(get_directory_name(&meta), path, options.threads, true, meta.generation);
+
+    /*
+     * The files are to be those that the meta page knows, or newer by what was committed since the page was read: the
+     * marks of their commit lie between the generation read before they were opened and the one after that read now,
+     * which the files have when a crash came before the meta page was told. Other files do not belong here.
+     */
+    PG_TRY();
+    {
+        int64 generation;
+        int64 token;
+        bool marked = lucene_commit_marks(lucene, &generation, &token);
+
+        SachemMetaPage now = read_meta_page(index, NULL);
+
+        if(!marked || generation < meta.generation || generation > now.generation + 1 ||
+                (generation == meta.generation && token != meta.token) ||
+                (generation == now.generation && token != now.token))
+            raise_foreign_files(index);
+    }
+    PG_CATCH();
+    {
+        lucene_free(lucene);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return lucene;
 }
 
 
@@ -1257,7 +1580,8 @@ char *sachem_index_path(VarChar *name)
     if(index == NULL)
         return NULL;
 
-    char *path = get_directory_path(read_meta_page(index).directory);
+    SachemMetaPage meta = read_meta_page(index, NULL);
+    char *path = get_directory_path(&meta);
 
     check_files(index, path);
     relation_close(index, NoLock);

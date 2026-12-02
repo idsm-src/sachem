@@ -29,6 +29,8 @@ void indexer_begin_changes(jobject indexer, const char *path, int segments, int 
 VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
+bool indexer_get_marks(jobject indexer, int64 *generation, int64 *token);
+void indexer_set_marks(jobject indexer, int64 generation, int64 token);
 void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);

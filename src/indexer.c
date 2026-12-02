@@ -21,6 +21,8 @@ static jmethodID commitMethod;
 static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
 static jmethodID getErrorsMethod;
+static jmethodID getCommitMarksMethod;
+static jmethodID setCommitMarksMethod;
 static jfieldID errorIdField;
 static jfieldID errorMessageField;
 
@@ -69,6 +71,12 @@ static void indexer_java_init()
     java_check_exception(__func__);
 
     getErrorsMethod = (*env)->GetMethodID(env, indexerClass, "getErrors", "()[Lcz/iocb/sachem/lucene/Indexer$IndexError;");
+    java_check_exception(__func__);
+
+    getCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "getCommitMarks", "()[J");
+    java_check_exception(__func__);
+
+    setCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "setCommitMarks", "(JJ)V");
     java_check_exception(__func__);
 
     jclass errorClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$IndexError");
@@ -253,6 +261,41 @@ void indexer_delete_keys(jobject indexer, const int64 *keys, int count)
         PG_RE_THROW();
     }
     PG_END_TRY();
+}
+
+
+/*
+ * Reads the marks of the commit that an index of the access method was opened with: its generation and its token.
+ * Returns false when the commit has no marks.
+ */
+bool indexer_get_marks(jobject indexer, int64 *generation, int64 *token)
+{
+    jlongArray marks = (jlongArray) (*env)->CallObjectMethod(env, indexer, getCommitMarksMethod);
+    java_check_exception(__func__);
+
+    if(marks == NULL)
+        return false;
+
+    jlong values[2];
+    (*env)->GetLongArrayRegion(env, marks, 0, 2, values);
+    java_check_exception(__func__);
+
+    JavaDeleteRef(marks);
+
+    *generation = values[0];
+    *token = values[1];
+
+    return true;
+}
+
+
+/*
+ * Sets the marks that the next commit of the index gets.
+ */
+void indexer_set_marks(jobject indexer, int64 generation, int64 token)
+{
+    (*env)->CallVoidMethod(env, indexer, setCommitMarksMethod, (jlong) generation, (jlong) token);
+    java_check_exception(__func__);
 }
 
 

@@ -36,6 +36,7 @@ jobject lucene_open(const char *indexName, const char *path, int32 threads, bool
 void lucene_free(jobject lucene);
 
 int32 lucene_index_size(jobject lucene);
+bool lucene_commit_marks(jobject lucene, int64 *generation, int64 *token);
 
 jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge, Oid isotope,
         Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, bool rows);

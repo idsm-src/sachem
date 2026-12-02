@@ -65,6 +65,7 @@ static jmethodID submatchMethod;
 static jmethodID simmatchMethod;
 static jmethodID similarityMethod;
 static jmethodID messagesMethod;
+static jmethodID commitMarksMethod;
 static jfieldID messageTidsField;
 static jfieldID messageTextsField;
 static jfieldID nameField;
@@ -194,6 +195,9 @@ void lucene_search_init(void)
     messagesMethod = (*env)->GetMethodID(env, searcherClass, "messages", "()Lcz/iocb/sachem/lucene/Searcher$Messages;");
     java_check_exception(__func__);
 
+    commitMarksMethod = (*env)->GetMethodID(env, searcherClass, "commitMarks", "()[J");
+    java_check_exception(__func__);
+
     jclass messagesClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Searcher$Messages");
     java_check_exception(__func__);
 
@@ -301,6 +305,31 @@ static jobject lucene_get(VarChar *index)
 void lucene_free(jobject lucene)
 {
     JavaDeleteRef(lucene);
+}
+
+
+/*
+ * Reads the marks of the commit of the files as a searcher of an index of the access method has them open: the
+ * generation and the token. Returns false when the commit has no marks.
+ */
+bool lucene_commit_marks(jobject lucene, int64 *generation, int64 *token)
+{
+    jlongArray marks = (jlongArray) (*env)->CallObjectMethod(env, lucene, commitMarksMethod);
+    java_check_exception(__func__);
+
+    if(marks == NULL)
+        return false;
+
+    jlong values[2];
+    (*env)->GetLongArrayRegion(env, marks, 0, 2, values);
+    java_check_exception(__func__);
+
+    JavaDeleteRef(marks);
+
+    *generation = values[0];
+    *token = values[1];
+
+    return true;
 }
 
 

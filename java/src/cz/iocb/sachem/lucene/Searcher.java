@@ -286,6 +286,27 @@ public class Searcher
     }
 
 
+    /*
+     * The marks of the commit of the files as the searcher has them open: the generation and the token; null when
+     * the commit has none.
+     */
+    public long[] commitMarks() throws IOException
+    {
+        lock.readLock().lock();
+
+        try
+        {
+            DirectoryReader reader = (DirectoryReader) getSearcher().getIndexReader();
+
+            return Indexer.readCommitMarks(reader.getIndexCommit().getUserData());
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
+    }
+
+
     /* what the indexer has said about the molecules of rows, with the addresses of the rows */
     public static class Messages
     {
