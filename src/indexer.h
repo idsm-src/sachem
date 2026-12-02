@@ -5,6 +5,15 @@
 #include "java.h"
 
 
+/* a molecule whose document could not be created, with what the indexer says about it */
+typedef struct
+{
+    int64 key;
+    char *message;
+}
+IndexerError;
+
+
 /*
  * The indexer of the Java side, which writes the documents of the molecules into the files of an index: of an index of
  * the configuration for sync_data, and of an index of the access method.
@@ -19,5 +28,6 @@ void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
 int indexer_error_count(jobject indexer);
+IndexerError *indexer_get_errors(jobject indexer, int *count);
 
 #endif /* INDEXER_H_ */

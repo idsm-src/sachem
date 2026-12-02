@@ -9,6 +9,7 @@ libsachem_la_LIBADD = ../lib/libinchi.la
 libsachem_la_SOURCES = \
         inchi.c \
         index.c \
+        indexer.c \
         info.c \
         isomorphism.c \
         java.c \
