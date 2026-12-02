@@ -632,6 +632,16 @@ Datum cleanup(PG_FUNCTION_ARGS)
     VarChar *index = PG_GETARG_VARCHAR_P(0);
     char *indexName = text_to_cstring(index);
 
+    /*
+     * The name is a part of the path of the files to remove, also when no index of the configuration bears it, like
+     * the name of an index that was removed. So it has to be a name an index can have (the check of the configuration
+     * table): another one, like "../<database>/<index>", would lead to the files of other indexes.
+     */
+    size_t length = strspn(indexName, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+
+    if(unlikely(length == 0 || indexName[length] != '\0'))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_NAME), errmsg("invalid index name \"%s\"", indexName)));
+
 
     if(unlikely(SPI_connect() != SPI_OK_CONNECT))
         elog(ERROR, "%s: SPI_connect() failed", __func__);
