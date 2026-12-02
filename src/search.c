@@ -63,6 +63,7 @@ static jmethodID subsearchMethod;
 static jmethodID simsearchMethod;
 static jmethodID submatchMethod;
 static jmethodID simmatchMethod;
+static jmethodID subestimateMethod;
 static jmethodID similarityMethod;
 static jmethodID messagesMethod;
 static jmethodID commitMarksMethod;
@@ -187,6 +188,9 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     simmatchMethod = (*env)->GetStaticMethodID(env, searcherClass, "simmatch", "([B[BFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;)Lcz/iocb/sachem/lucene/SearchResult;");
+    java_check_exception(__func__);
+
+    subestimateMethod = (*env)->GetMethodID(env, searcherClass, "subestimate", "([BLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;J)J");
     java_check_exception(__func__);
 
     similarityMethod = (*env)->GetStaticMethodID(env, searcherClass, "similarity", "([B[BILcz/iocb/sachem/molecule/AromaticityMode;)F");
@@ -857,6 +861,46 @@ jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, 
 {
     return subsearch(lucene, NULL, 0, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity, tautomers,
             matchingLimit, rows);
+}
+
+
+/*
+ * Estimates the number of the molecules that a substructure query finds in an index, for the planner; negative when
+ * it cannot be told, like for a query that cannot be read.
+ */
+double lucene_subestimate(jobject lucene, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo,
+        Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    jbyteArray volatile queryArray = NULL;
+    jlong volatile estimate = -1;
+
+    PG_TRY();
+    {
+        queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
+
+        estimate = (*env)->CallLongMethod(env, lucene, subestimateMethod, queryArray,
+                ConvertEnumValue(searchModeTable, search),
+                ConvertEnumValue(chargeModeTable, charge),
+                ConvertEnumValue(isotopeModeTable, isotope),
+                ConvertEnumValue(radicalModeTable, radical),
+                ConvertEnumValue(stereoModeTable, stereo),
+                ConvertEnumValue(aromaticityModeTable, aromaticity),
+                ConvertEnumValue(tautomerModeTable, tautomers),
+                matchingLimit);
+
+        java_check_exception(__func__);
+
+        JavaDeleteRef(queryArray);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(queryArray);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return estimate;
 }
 
 

@@ -50,6 +50,7 @@
 #include <nodes/supportnodes.h>
 #include <optimizer/optimizer.h>
 #include <parser/parse_func.h>
+#include <parser/parsetree.h>
 #include <pgstat.h>
 #include <storage/bufmgr.h>
 #include <storage/bufpage.h>
@@ -1521,9 +1522,10 @@ static bool sachem_gettuple(IndexScanDesc scan, ScanDirection direction)
 /*
  * Opens the index of the access method that a name denotes, as the name can be written in a query: with a schema or
  * found by the search_path. Returns NULL when the name denotes no such index. The functions that read an index by its
- * name tell what its table holds, so their caller has to have the privilege to read the table.
+ * name tell what its table holds, so their caller has to have the privilege to read the table. Asked to be quiet, it
+ * returns NULL as well for an index that the caller may not read or that is not valid, instead of failing.
  */
-static Relation open_named_index(VarChar *name)
+static Relation try_open_named_index(VarChar *name, bool quiet)
 {
     ErrorSaveContext context = { T_ErrorSaveContext };
     List *names = stringToQualifiedNameList(text_to_cstring(name), (Node *) &context);
@@ -1547,6 +1549,12 @@ static Relation open_named_index(VarChar *name)
     Oid table = index->rd_index->indrelid;
     AclResult result = pg_class_aclcheck(table, GetUserId(), ACL_SELECT);
 
+    if(quiet && (result != ACLCHECK_OK || !index->rd_index->indisvalid))
+    {
+        relation_close(index, AccessShareLock);
+        return NULL;
+    }
+
     if(result != ACLCHECK_OK)
         aclcheck_error(result, OBJECT_TABLE, get_rel_name(table));
 
@@ -1555,6 +1563,12 @@ static Relation open_named_index(VarChar *name)
                 errmsg("index \"%s\" is not valid", RelationGetRelationName(index))));
 
     return index;
+}
+
+
+static Relation open_named_index(VarChar *name)
+{
+    return try_open_named_index(name, false);
 }
 
 
@@ -1879,6 +1893,228 @@ Datum sachem_index_messages(PG_FUNCTION_ARGS)
 }
 
 
+/*
+ * Estimates the number of the documents that a substructure query finds in an index, for the planner. Negative when it
+ * cannot be told: nothing here fails for what a search of the index would report by itself, like missing files.
+ *
+ * The planner asks about a condition several times as it plans a query, so the last estimate is kept.
+ */
+static double estimate_substructure(Relation index, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical,
+        Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    static struct
+    {
+        Oid index;
+        uint64 generation;
+        Oid modes[7];
+        int64 matchingLimit;
+        Size length;
+        char *query;
+        double estimate;
+    }
+    last = { .index = InvalidOid };
+
+    SachemBatch *batch = find_batch(RelationGetRelid(index));
+    SachemMetaPage meta;
+
+    if((batch != NULL && batch->count > 0) || !try_read_meta_page(index, &meta, NULL))
+        return -1;
+
+    Oid modes[7] = { search, charge, isotope, radical, stereo, aromaticity, tautomers };
+    Size length = VARSIZE(query) - VARHDRSZ;
+
+    if(last.index == RelationGetRelid(index) && last.generation == meta.generation && last.matchingLimit == matchingLimit &&
+            last.length == length && memcmp(last.modes, modes, sizeof(modes)) == 0 &&
+            memcmp(last.query, VARDATA(query), length) == 0)
+        return last.estimate;
+
+    char *path = get_directory_path(&meta);
+
+    if(!directory_exists(path))
+        return -1;
+
+    jobject lucene = lucene_open(get_directory_name(&meta), path, get_options(index).threads, true, meta.generation);
+    double estimate;
+
+    PG_TRY();
+    {
+        estimate = lucene_subestimate(lucene, query, search, charge, isotope, radical, stereo, aromaticity, tautomers,
+                matchingLimit);
+    }
+    PG_FINALLY();
+    {
+        lucene_free(lucene);
+    }
+    PG_END_TRY();
+
+    last.index = InvalidOid;
+
+    if(last.query != NULL)
+        pfree(last.query);
+
+    last.query = (char *) MemoryContextAlloc(TopMemoryContext, Max(length, 1));
+    memcpy(last.query, VARDATA(query), length);
+    memcpy(last.modes, modes, sizeof(modes));
+
+    last.length = length;
+    last.matchingLimit = matchingLimit;
+    last.generation = meta.generation;
+    last.estimate = estimate;
+    last.index = RelationGetRelid(index);
+
+    return estimate;
+}
+
+
+/*
+ * Estimates the fraction of the rows of a table that a substructure query on the given column finds, by an index of
+ * the access method on that column, as the planner has it for the table. Negative when it cannot be told. Like the
+ * statistics of a column, the estimate is for those who may read the table.
+ */
+static double estimate_selectivity(PlannerInfo *root, Node *column, VarChar *query, Oid search, Oid charge, Oid isotope,
+        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    if(IsA(column, RelabelType))
+        column = (Node *) ((RelabelType *) column)->arg;
+
+    if(root == NULL || !IsA(column, Var) || ((Var *) column)->varlevelsup != 0)
+        return -1;
+
+    Var *var = (Var *) column;
+
+    if(var->varno <= 0 || var->varno >= root->simple_rel_array_size || root->simple_rel_array[var->varno] == NULL)
+        return -1;
+
+    RelOptInfo *rel = root->simple_rel_array[var->varno];
+    RangeTblEntry *entry = planner_rt_fetch(var->varno, root);
+
+    if(entry->rtekind != RTE_RELATION || pg_class_aclcheck(entry->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+        return -1;
+
+    ListCell *cell;
+
+    foreach(cell, rel->indexlist)
+    {
+        IndexOptInfo *info = (IndexOptInfo *) lfirst(cell);
+
+        if(info->amcostestimate != sachem_costestimate || info->hypothetical || info->indpred != NIL ||
+                info->indexkeys[0] != var->varattno)
+            continue;
+
+        lucene_search_init();
+
+        Relation index = index_open(info->indexoid, NoLock);
+        double estimate = estimate_substructure(index, query, search, charge, isotope, radical, stereo, aromaticity,
+                tautomers, matchingLimit);
+
+        index_close(index, NoLock);
+
+        if(estimate < 0)
+            return -1;
+
+        return Min(estimate / Max(Max(rel->tuples, estimate), 1), 1);
+    }
+
+    return -1;
+}
+
+
+/*
+ * The selectivity of the substructure operator, which the planner asks for a condition "column @> query".
+ */
+PG_FUNCTION_INFO_V1(sachem_substructure_selectivity);
+Datum sachem_substructure_selectivity(PG_FUNCTION_ARGS)
+{
+    PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+    List *args = (List *) PG_GETARG_POINTER(2);
+    double selectivity = -1;
+
+    if(list_length(args) == 2 && IsA(lsecond(args), Const) && !((Const *) lsecond(args))->constisnull)
+    {
+        HeapTupleHeader query = DatumGetHeapTupleHeader(((Const *) lsecond(args))->constvalue);
+        Datum values[9];
+        bool known = true;
+
+        for(int i = 0; i < 9; i++)
+        {
+            bool isnull;
+            values[i] = GetAttributeByNum(query, i + 1, &isnull);
+
+            if(isnull)
+                known = false;
+        }
+
+        if(known)
+            selectivity = estimate_selectivity(root, (Node *) linitial(args), DatumGetVarCharP(values[0]),
+                    DatumGetObjectId(values[1]), DatumGetObjectId(values[2]), DatumGetObjectId(values[3]),
+                    DatumGetObjectId(values[4]), DatumGetObjectId(values[5]), DatumGetObjectId(values[6]),
+                    DatumGetObjectId(values[7]), DatumGetInt64(values[8]));
+    }
+
+    PG_RETURN_FLOAT8(selectivity >= 0 ? selectivity : PREDICATE_SELECTIVITY);
+}
+
+
+/*
+ * The planner support function of substructure_search: the number of the rows that a call returns is estimated by the
+ * index, when the call names an index of the access method and its arguments are known when it is planned. The planner
+ * takes a thousand rows for a call otherwise, whatever the query is.
+ */
+PG_FUNCTION_INFO_V1(sachem_search_support);
+Datum sachem_search_support(PG_FUNCTION_ARGS)
+{
+    Node *request = (Node *) PG_GETARG_POINTER(0);
+
+    if(!IsA(request, SupportRequestRows))
+        PG_RETURN_POINTER(NULL);
+
+    SupportRequestRows *rows = (SupportRequestRows *) request;
+
+    if(!IsA(rows->node, FuncExpr) || list_length(((FuncExpr *) rows->node)->args) != 12)
+        PG_RETURN_POINTER(NULL);
+
+    Datum values[12];
+    ListCell *cell;
+    int count = 0;
+
+    foreach(cell, ((FuncExpr *) rows->node)->args)
+    {
+        Node *argument = (Node *) lfirst(cell);
+
+        if(!IsA(argument, Const) || ((Const *) argument)->constisnull)
+            PG_RETURN_POINTER(NULL);
+
+        values[count++] = ((Const *) argument)->constvalue;
+    }
+
+    lucene_search_init();
+
+    Relation index = try_open_named_index(DatumGetVarCharPP(values[0]), true);
+
+    if(index == NULL)
+        PG_RETURN_POINTER(NULL);
+
+    double estimate = estimate_substructure(index, DatumGetVarCharP(values[1]), DatumGetObjectId(values[2]),
+            DatumGetObjectId(values[3]), DatumGetObjectId(values[4]), DatumGetObjectId(values[5]),
+            DatumGetObjectId(values[6]), DatumGetObjectId(values[7]), DatumGetObjectId(values[8]),
+            DatumGetInt64(values[11]));
+
+    relation_close(index, NoLock);
+
+    if(estimate < 0)
+        PG_RETURN_POINTER(NULL);
+
+    int32 topn = DatumGetInt32(values[9]);
+
+    if(topn >= 0)
+        estimate = Min(estimate, topn);
+
+    rows->rows = Max(estimate, 1);
+
+    PG_RETURN_POINTER(rows);
+}
+
+
 PG_FUNCTION_INFO_V1(sachem_index_handler);
 Datum sachem_index_handler(PG_FUNCTION_ARGS)
 {
@@ -2061,7 +2297,34 @@ Datum sachem_query_support(PG_FUNCTION_ARGS)
 
     if(IsA(request, SupportRequestSelectivity))
     {
-        ((SupportRequestSelectivity *) request)->selectivity = PREDICATE_SELECTIVITY;
+        SupportRequestSelectivity *selectivity = (SupportRequestSelectivity *) request;
+        char *name = get_func_name(selectivity->funcid);
+        double estimate = -1;
+
+        /* a call of has_substructure on a column of a table, with the query and its arguments known */
+        if(!selectivity->is_join && name != NULL && strcmp(name, "has_substructure") == 0 && list_length(selectivity->args) == 10)
+        {
+            Datum values[10];
+            bool known = true;
+
+            for(int i = 1; i < 10; i++)
+            {
+                Node *argument = (Node *) list_nth(selectivity->args, i);
+
+                if(IsA(argument, Const) && !((Const *) argument)->constisnull)
+                    values[i] = ((Const *) argument)->constvalue;
+                else
+                    known = false;
+            }
+
+            if(known)
+                estimate = estimate_selectivity(selectivity->root, (Node *) linitial(selectivity->args),
+                        DatumGetVarCharP(values[1]), DatumGetObjectId(values[2]), DatumGetObjectId(values[3]),
+                        DatumGetObjectId(values[4]), DatumGetObjectId(values[5]), DatumGetObjectId(values[6]),
+                        DatumGetObjectId(values[7]), DatumGetObjectId(values[8]), DatumGetInt64(values[9]));
+        }
+
+        selectivity->selectivity = estimate >= 0 ? estimate : PREDICATE_SELECTIVITY;
 
         PG_RETURN_POINTER(request);
     }

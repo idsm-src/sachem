@@ -50,6 +50,9 @@ jobject lucene_simmatch(const char *molecule, size_t length, VarChar *query, flo
         Oid aromaticity, Oid tautomers);
 bool lucene_result_matched(jobject handler);
 
+double lucene_subestimate(jobject lucene, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo,
+        Oid aromaticity, Oid tautomers, int64 matchingLimit);
+
 int64 *lucene_result_keys(jobject handler, const char *indexName, uint64 *count);
 SearchRow *lucene_result_rows(jobject handler, uint64 *count);
 IndexMessage *lucene_messages(jobject lucene, uint64 *count);

@@ -69,6 +69,9 @@ public class Searcher
 
     private static HashMap<String, Searcher> instances = new HashMap<String, Searcher>();
 
+    private static String lastSubstructureKey = null;
+    private static SubstructureQuery lastSubstructureQuery = null;
+
     /*
      * The searches hold the read lock, whereas opening another version and closing the reader of a version whose
      * directory was deleted (by the watcher thread) hold the write lock, so that no reader is closed under a search.
@@ -423,16 +426,75 @@ public class Searcher
     }
 
 
+    /*
+     * The substructure query of the given arguments. The last one is kept: the planner of the database asks for an
+     * estimate of a query right before the query is searched, and reading the molecule of a query takes as long as
+     * the search of a selective one.
+     */
+    private static SubstructureQuery getSubstructureQuery(byte[] molecule, SearchMode searchMode,
+            ChargeMode chargeMode, IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode,
+            AromaticityMode aromaticityMode, TautomerMode tautomerMode, long matchingLimit)
+            throws IOException, CDKException, TimeoutException
+    {
+        String text = new String(molecule);
+        String key = searchMode + " " + chargeMode + " " + isotopeMode + " " + radicalMode + " " + stereoMode + " "
+                + aromaticityMode + " " + tautomerMode + " " + matchingLimit + " " + text;
+
+        if(!key.equals(lastSubstructureKey))
+        {
+            lastSubstructureKey = null;
+            lastSubstructureQuery = new SubstructureQuery(Settings.substructureFieldName, text, searchMode, chargeMode,
+                    isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode, matchingLimit);
+            lastSubstructureKey = key;
+        }
+
+        return lastSubstructureQuery;
+    }
+
+
     public SearchResult subsearch(byte[] molecule, int n, boolean sort, SearchMode searchMode, ChargeMode chargeMode,
             IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
             TautomerMode tautomerMode, long matchingLimit, boolean rows)
             throws IOException, CDKException, TimeoutException
     {
-        SubstructureQuery query = new SubstructureQuery(Settings.substructureFieldName, new String(molecule),
-                searchMode, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
-                matchingLimit);
+        SubstructureQuery query = getSubstructureQuery(molecule, searchMode, chargeMode, isotopeMode, radicalMode,
+                stereoMode, aromaticityMode, tautomerMode, matchingLimit);
 
         return search(query, query.name, n, sort, rows);
+    }
+
+
+    /*
+     * Estimates the number of the molecules that a substructure query finds in the index, for the planner of the
+     * database: cheaply, by the frequencies of the fingerprint bits of the query. Returns -1 when it cannot tell,
+     * like for a query that cannot be read, which the search itself reports then.
+     */
+    public long subestimate(byte[] molecule, SearchMode searchMode, ChargeMode chargeMode, IsotopeMode isotopeMode,
+            RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode, TautomerMode tautomerMode,
+            long matchingLimit)
+    {
+        try
+        {
+            SubstructureQuery query = getSubstructureQuery(molecule, searchMode, chargeMode, isotopeMode, radicalMode,
+                    stereoMode, aromaticityMode, tautomerMode, matchingLimit);
+
+            lock.readLock().lock();
+
+            try
+            {
+                IndexSearcher index = getSearcher();
+
+                return Math.round(query.estimate(index) * index.getIndexReader().numDocs());
+            }
+            finally
+            {
+                lock.readLock().unlock();
+            }
+        }
+        catch(Exception e)
+        {
+            return -1;
+        }
     }
 
 
@@ -480,9 +542,8 @@ public class Searcher
             IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
             TautomerMode tautomerMode, long matchingLimit) throws IOException, CDKException, TimeoutException
     {
-        SubstructureQuery query = new SubstructureQuery(Settings.substructureFieldName, new String(molecule),
-                searchMode, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
-                matchingLimit);
+        SubstructureQuery query = getSubstructureQuery(molecule, searchMode, chargeMode, isotopeMode, radicalMode,
+                stereoMode, aromaticityMode, tautomerMode, matchingLimit);
 
         return match(molfile, query, query.name);
     }

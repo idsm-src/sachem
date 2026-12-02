@@ -63,6 +63,7 @@ public class SubstructureQuery extends Query
     private final TautomerMode tautomerMode;
     private final long iterationLimit;
     private final Query subquery;
+    private final ArrayList<SingleSubstructureQuery> singles;
     final String name;
 
 
@@ -87,11 +88,58 @@ public class SubstructureQuery extends Query
         this.name = queryMolecules.name;
 
         ArrayList<Query> subqueries = new ArrayList<Query>(queryMolecules.tautomers.size());
+        this.singles = new ArrayList<SingleSubstructureQuery>(queryMolecules.tautomers.size());
 
         for(IAtomContainer molecule : queryMolecules.tautomers)
-            subqueries.add(new SingleSubstructureQuery(molecule));
+        {
+            SingleSubstructureQuery single = new SingleSubstructureQuery(molecule);
+
+            subqueries.add(single);
+            singles.add(single);
+        }
 
         this.subquery = new DisjunctionMaxQuery(subqueries, 0);
+    }
+
+
+    /*
+     * Estimates the fraction of the molecules of an index that the query finds. No more molecules match a query than
+     * have the rarest of its fingerprint bits, whose frequency is taken from the largest segment, as a sample of the
+     * index; the tautomers of a query are counted together.
+     */
+    public double estimate(IndexSearcher searcher) throws IOException
+    {
+        LeafReaderContext sample = null;
+
+        for(LeafReaderContext context : searcher.getIndexReader().leaves())
+            if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
+                sample = context;
+
+        if(sample == null)
+            return 0;
+
+        Terms terms = sample.reader().terms(field);
+        double fraction = 0;
+
+        for(SingleSubstructureQuery single : singles)
+        {
+            if(single.fp.isEmpty())
+                return 1;
+
+            if(terms == null)
+                continue;
+
+            FingerprintBitMapping mapping = new FingerprintBitMapping();
+            TermsEnum termsEnum = terms.iterator();
+            int least = Integer.MAX_VALUE;
+
+            for(int bit : single.fp)
+                least = Math.min(least, termsEnum.seekExact(new BytesRef(mapping.bitAsString(bit))) ? termsEnum.docFreq() : 0);
+
+            fraction += least / (double) sample.reader().maxDoc();
+        }
+
+        return Math.min(fraction, 1);
     }
 
 
