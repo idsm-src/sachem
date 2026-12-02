@@ -15,6 +15,12 @@
  * its row from the table and leave the address of the row to another one. One backend changes the files at a time, and
  * a counter in the meta page, the generation, is raised with every commit of theirs, which tells the backends having
  * the files open to take the changes over.
+ *
+ * The documents of the rows that the table has got rid of are removed when the table is vacuumed: all addresses of the
+ * index are read and the documents of those that the vacuum says to be dead are removed and the removal committed,
+ * before the vacuum lets the addresses be given to other rows. A backend that still has the files open as they were
+ * may find such an address afterwards. That is safe for the scans of the access method, which the snapshots of the
+ * queries decide the visibility of: a row that gets the address later is one that such a snapshot does not see.
  */
 #include <postgres.h>
 #include <access/amapi.h>
@@ -38,6 +44,7 @@
 #include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/selfuncs.h>
+#include <utils/snapmgr.h>
 #include <limits.h>
 #include "index.h"
 #include "indexer.h"
@@ -62,6 +69,12 @@
 /* a batch of added rows is written once it has so many rows or bytes of molecules */
 #define BATCH_ROWS                  16384
 #define BATCH_SIZE                  (64 * 1024 * 1024)
+
+/* the addresses of an index are read by so many at a time when its dead rows are looked for */
+#define VACUUM_KEYS                 65536
+
+/* so many addresses of dead rows are collected before their documents are removed */
+#define VACUUM_DEAD_KEYS            1048576
 
 #define DEFAULT_THREADS             4
 #define DEFAULT_SEGMENTS            4
@@ -712,11 +725,137 @@ static void finish_subtransaction(SubXactEvent event, SubTransactionId subtransa
 }
 
 
+/*
+ * Removes the documents of the given addresses from the files of an index and commits the files. The removal has to
+ * be committed before the vacuum goes on, which then lets the addresses be given to other rows.
+ */
+static void delete_keys(Relation index, const char *path, const int64 *keys, int count)
+{
+    SachemOptions options = get_options(index);
+
+    LockPage(index, META_BLOCK, ExclusiveLock);
+
+    jobject volatile indexer = NULL;
+
+    PG_TRY();
+    {
+        indexer = indexer_init();
+        indexer_begin_changes(indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
+
+        indexer_delete_keys(indexer, keys, count);
+
+        indexer_commit_changes(indexer);
+        indexer_terminate(indexer);
+    }
+    PG_CATCH();
+    {
+        if(indexer != NULL)
+        {
+            indexer_rollback(indexer);
+            indexer_terminate(indexer);
+        }
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    raise_generation(index);
+
+    UnlockPage(index, META_BLOCK, ExclusiveLock);
+}
+
+
+/*
+ * Reads the addresses of all documents of an index, asks the callback about each, and removes the documents of the
+ * addresses that the callback says to be dead. A vacuum of the table calls it with the dead rows that it has found,
+ * and so does the validation of an index created concurrently, which only collects the addresses.
+ *
+ * The addresses are read from the files as they are now, without the lock that the changes of the files take: a
+ * document added meanwhile is that of a new row, which is not dead. The lock is taken only to remove documents.
+ */
 static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         IndexBulkDeleteCallback callback, void *callbackState)
 {
-    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-            errmsg("access method \"sachem\" does not support the removal of dead rows yet")));
+    Relation index = info->index;
+
+    if(stats == NULL)
+        stats = (IndexBulkDeleteResult *) palloc0(sizeof(IndexBulkDeleteResult));
+
+    SachemMetaPage meta = read_meta_page(index);
+    char *path = get_directory_path(meta.directory);
+
+    check_files(index, path);
+
+    int64 *keys = (int64 *) palloc(VACUUM_KEYS * sizeof(int64));
+    int64 *dead = (int64 *) palloc(VACUUM_DEAD_KEYS * sizeof(int64));
+    int volatile deadCount = 0;
+    double volatile kept = 0;
+    double volatile removed = 0;
+
+    jobject volatile reader = NULL;
+
+    PG_TRY();
+    {
+        reader = key_reader_open(path);
+
+        while(true)
+        {
+            #if PG_VERSION_NUM >= 180000
+            vacuum_delay_point(false);
+            #else
+            vacuum_delay_point();
+            #endif
+
+            int count = key_reader_next(reader, keys, VACUUM_KEYS);
+
+            if(count == 0)
+                break;
+
+            for(int i = 0; i < count; i++)
+            {
+                ItemPointerData tid;
+                key_to_tid(keys[i], &tid);
+
+                if(!callback(&tid, callbackState))
+                {
+                    kept++;
+                    continue;
+                }
+
+                dead[deadCount++] = keys[i];
+                removed++;
+
+                if(deadCount == VACUUM_DEAD_KEYS)
+                {
+                    delete_keys(index, path, dead, deadCount);
+                    deadCount = 0;
+                }
+            }
+        }
+
+        if(deadCount > 0)
+            delete_keys(index, path, dead, deadCount);
+
+        key_reader_close(reader, false);
+    }
+    PG_CATCH();
+    {
+        if(reader != NULL)
+            key_reader_close(reader, true);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    pfree(keys);
+    pfree(dead);
+
+    stats->num_pages = RelationGetNumberOfBlocks(index);
+    stats->num_index_tuples = kept;
+    stats->tuples_removed += removed;
+    stats->estimated_count = false;
+
+    return stats;
 }
 
 
@@ -901,6 +1040,13 @@ static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uin
 static void search(IndexScanDesc scan, SachemScan *state)
 {
     Relation index = scan->indexRelation;
+
+    /*
+     * The files that the backend has open may hold the address of a row that was removed since, and that another row
+     * has got: such a row is one that a snapshot of a query does not see, whereas other snapshots might.
+     */
+    if(unlikely(!IsMVCCSnapshot(scan->xs_snapshot)))
+        elog(ERROR, "access method \"sachem\" supports only scans by the snapshots of queries");
 
     /* the rows that the transaction has added and not yet written have to be found as well */
     SachemBatch *batch = find_batch(RelationGetRelid(index));

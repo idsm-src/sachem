@@ -60,6 +60,7 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/lucene/Hit.java \
     src/cz/iocb/sachem/lucene/Indexer.java \
     src/cz/iocb/sachem/lucene/IndexInfo.java \
+    src/cz/iocb/sachem/lucene/KeyReader.java \
     src/cz/iocb/sachem/lucene/ResultCollectorManager.java \
     src/cz/iocb/sachem/lucene/Searcher.java \
     src/cz/iocb/sachem/lucene/SearchResult.java \

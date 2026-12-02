@@ -24,10 +24,18 @@ void indexer_begin(jobject indexer, const char *path, int segments, int buffered
 void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
 VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
+void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
 void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
 int indexer_error_count(jobject indexer);
 IndexerError *indexer_get_errors(jobject indexer, int *count);
+
+/*
+ * The reader of the keys of all documents of an index of the access method.
+ */
+jobject key_reader_open(const char *path);
+int key_reader_next(jobject reader, int64 *keys, int limit);
+void key_reader_close(jobject reader, bool failed);
 
 #endif /* INDEXER_H_ */

@@ -16,12 +16,18 @@ static jmethodID beginMethod;
 static jmethodID beginChangesMethod;
 static jmethodID addMethod;
 static jmethodID deleteMethod;
+static jmethodID deleteAllMethod;
 static jmethodID commitMethod;
 static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
 static jmethodID getErrorsMethod;
 static jfieldID errorIdField;
 static jfieldID errorMessageField;
+
+static jclass keyReaderClass;
+static jmethodID keyReaderConstructor;
+static jmethodID keyReaderNextMethod;
+static jmethodID keyReaderCloseMethod;
 
 
 static void indexer_java_init()
@@ -53,6 +59,9 @@ static void indexer_java_init()
     deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(J)V");
     java_check_exception(__func__);
 
+    deleteAllMethod = (*env)->GetMethodID(env, indexerClass, "deleteAll", "([J)V");
+    java_check_exception(__func__);
+
     commitMethod = (*env)->GetMethodID(env, indexerClass, "commit", "(Z)V");
     java_check_exception(__func__);
 
@@ -72,6 +81,18 @@ static void indexer_java_init()
     java_check_exception(__func__);
 
     JavaDeleteRef(errorClass);
+
+    keyReaderClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "cz/iocb/sachem/lucene/KeyReader"));
+    java_check_exception(__func__);
+
+    keyReaderConstructor = (*env)->GetMethodID(env, keyReaderClass, "<init>", "(Ljava/lang/String;)V");
+    java_check_exception(__func__);
+
+    keyReaderNextMethod = (*env)->GetMethodID(env, keyReaderClass, "next", "(I)[J");
+    java_check_exception(__func__);
+
+    keyReaderCloseMethod = (*env)->GetMethodID(env, keyReaderClass, "close", "()V");
+    java_check_exception(__func__);
 
     initialized = true;
 }
@@ -204,6 +225,36 @@ void indexer_delete(jobject indexer, int64 key)
 }
 
 
+/*
+ * Removes the documents of the given keys from an index of the access method.
+ */
+void indexer_delete_keys(jobject indexer, const int64 *keys, int count)
+{
+    jlongArray volatile array = NULL;
+
+    PG_TRY();
+    {
+        array = (*env)->NewLongArray(env, count);
+        java_check_exception(__func__);
+
+        (*env)->SetLongArrayRegion(env, array, 0, count, (const jlong *) keys);
+        java_check_exception(__func__);
+
+        (*env)->CallVoidMethod(env, indexer, deleteAllMethod, array);
+        java_check_exception(__func__);
+
+        JavaDeleteRef(array);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(array);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+
 void indexer_commit(jobject indexer, bool optimize)
 {
     (*env)->CallVoidMethod(env, indexer, commitMethod, (jboolean) optimize);
@@ -296,4 +347,88 @@ void indexer_rollback(jobject indexer)
 {
     (*env)->CallVoidMethod(env, indexer, rollbackMethod);
     java_check_exception(__func__);
+}
+
+
+/*
+ * Opens a reader of the keys of all documents that the index in the directory of the path has now.
+ */
+jobject key_reader_open(const char *path)
+{
+    indexer_java_init();
+
+    jstring volatile folder = NULL;
+    jobject volatile reader = NULL;
+
+    PG_TRY();
+    {
+        folder = (*env)->NewStringUTF(env, path);
+        java_check_exception(__func__);
+
+        reader = (*env)->NewObject(env, keyReaderClass, keyReaderConstructor, folder);
+        java_check_exception(__func__);
+
+        JavaDeleteRef(folder);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(folder);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return reader;
+}
+
+
+/*
+ * Reads the keys of the next documents into the given array, at most as many as the limit says, and returns their
+ * number, which is zero at the end of the index.
+ */
+int key_reader_next(jobject reader, int64 *keys, int limit)
+{
+    jlongArray volatile array = NULL;
+    int volatile count = 0;
+
+    PG_TRY();
+    {
+        array = (jlongArray) (*env)->CallObjectMethod(env, reader, keyReaderNextMethod, (jint) limit);
+        java_check_exception(__func__);
+
+        count = (*env)->GetArrayLength(env, array);
+
+        if(unlikely(count > limit))
+            elog(ERROR, "%s: more keys than asked for", __func__);
+
+        (*env)->GetLongArrayRegion(env, array, 0, count, (jlong *) keys);
+        java_check_exception(__func__);
+
+        JavaDeleteRef(array);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(array);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return count;
+}
+
+
+/*
+ * Closes a reader of keys. A reader closed for an error that is being handled reports no failure of its own.
+ */
+void key_reader_close(jobject reader, bool failed)
+{
+    (*env)->CallVoidMethod(env, reader, keyReaderCloseMethod);
+
+    if(failed)
+        (*env)->ExceptionClear(env);
+    else
+        java_check_exception(__func__);
+
+    JavaDeleteRef(reader);
 }

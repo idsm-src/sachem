@@ -384,6 +384,16 @@ public class Indexer
     }
 
 
+    /*
+     * Removes the documents of the given keys from an index of an access method: the documents of the rows that the
+     * table has got rid of.
+     */
+    public void deleteAll(long[] keys) throws IOException
+    {
+        indexer.deleteDocuments(LongPoint.newSetQuery(Settings.tidFieldName, keys));
+    }
+
+
     public void commit(boolean optimize) throws IOException
     {
         stopThreads();
