@@ -1,0 +1,86 @@
+--
+-- What the modes of a substructure search mean, on a few molecules made for it.
+--
+set search_path = public, sachem;
+
+create table special (id int primary key, name varchar not null, molecule text not null);
+
+insert into special values
+    (1, 'acetic acid', 'CC(=O)O'),
+    (2, 'acetate', 'CC(=O)[O-]'),
+    (3, 'acetic acid with carbon 13', '[13CH3]C(=O)O'),
+    (4, 'L-alanine', 'C[C@H](N)C(=O)O'),
+    (5, 'D-alanine', 'C[C@@H](N)C(=O)O'),
+    (6, 'alanine', 'CC(N)C(=O)O'),
+    (7, 'methyl radical', '[CH3] |^1:0|'),
+    (8, 'methane', 'C'),
+    (9, '(E)-but-2-ene', 'C/C=C/C'),
+    (10, '(Z)-but-2-ene', 'C/C=C\C'),
+    (11, 'but-2-ene', 'CC=CC'),
+    (12, 'benzene, aromatic', 'c1ccccc1'),
+    (13, 'benzene, alternating', 'C1=CC=CC=C1'),
+    (14, 'pyridin-2-one', 'O=C1C=CC=CN1'),
+    (15, 'pyridin-2-ol', 'Oc1ccccn1'),
+    (16, 'methanol with deuterium', '[2H]C([2H])([2H])O'),
+    (17, 'methanol', 'CO'),
+    (18, 'ammonium', '[NH4+]'),
+    (19, 'ammonia', 'N'),
+    (20, 'cyclohexane', 'C1CCCCC1'),
+    (21, 'cyclohexene', 'C1=CCCCC1');
+
+create index special_index on special using sachem (molecule) include (id);
+
+create function found(query varchar, search search_mode = 'SUBSTRUCTURE', charge charge_mode = 'DEFAULT_AS_ANY',
+        isotope isotope_mode = 'IGNORE', radical radical_mode = 'IGNORE', stereo stereo_mode = 'IGNORE',
+        aromaticity aromaticity_mode = 'AUTO', tautomer tautomer_mode = 'IGNORE') returns varchar language sql as
+$$
+    select coalesce(string_agg(id::text, ' ' order by id), '-') from special where molecule
+        operator(sachem.@>) sachem.substructure_query(query, search, charge, isotope, radical, stereo, aromaticity, tautomer);
+$$;
+
+-- substructures and exact matches
+select query, found(query) as substructure, found(query, 'EXACT') as exact
+    from (values ('C'), ('CC(=O)O'), ('CO'), ('N'), ('c1ccccc1'), ('C1CCCCC1'), ('C=C')) as queries (query);
+
+-- charges
+select query, found(query, charge => 'IGNORE') as ignore, found(query, charge => 'DEFAULT_AS_UNCHARGED') as uncharged,
+        found(query, charge => 'DEFAULT_AS_ANY') as any
+    from (values ('CC(=O)O'), ('CC(=O)[O-]'), ('N'), ('[NH4+]')) as queries (query);
+
+-- isotopes
+select query, found(query, isotope => 'IGNORE') as ignore, found(query, isotope => 'DEFAULT_AS_STANDARD') as standard,
+        found(query, isotope => 'DEFAULT_AS_ANY') as any
+    from (values ('CC(=O)O'), ('[13CH3]C(=O)O'), ('CO'), ('[2H]C([2H])([2H])O')) as queries (query);
+
+-- radicals
+select query, found(query, radical => 'IGNORE') as ignore, found(query, radical => 'DEFAULT_AS_STANDARD') as standard,
+        found(query, radical => 'DEFAULT_AS_ANY') as any
+    from (values ('C'), ('[CH3]'), ('[CH3] |^1:0|')) as queries (query);
+
+-- stereo
+select query, found(query, stereo => 'IGNORE') as ignore, found(query, stereo => 'STRICT') as strict
+    from (values ('C[C@H](N)C(=O)O'), ('C[C@@H](N)C(=O)O'), ('CC(N)C(=O)O'), ('C/C=C/C'), ('C/C=C\C'), ('CC=CC'))
+        as queries (query);
+
+-- aromaticity
+select query, found(query, aromaticity => 'AUTO') as auto, found(query, aromaticity => 'DETECT') as detect,
+        found(query, aromaticity => 'PRESERVE') as preserve
+    from (values ('c1ccccc1'), ('C1=CC=CC=C1'), ('C=C'), ('cc')) as queries (query);
+
+-- tautomers
+select query, found(query, tautomer => 'IGNORE') as ignore, found(query, tautomer => 'INCHI') as inchi,
+        found(query, 'EXACT', tautomer => 'INCHI') as exact
+    from (values ('O=C1C=CC=CN1'), ('Oc1ccccn1')) as queries (query);
+
+-- the function over the index gives what the operator does
+select query, found(query) = (select coalesce(string_agg(compound::text, ' ' order by compound), '-')
+        from substructure_search('special_index', query)) as same
+    from (values ('C'), ('CC(=O)O'), ('c1ccccc1'), ('C=C')) as queries (query);
+
+-- a molecule is tested by itself as well, without an index
+select name, molecule @> substructure_query('C=C') as alkene, has_substructure(molecule, 'c1ccccc1') as benzene,
+        molecule % similarity_query('CC(=O)O', 0.5) as acid, is_similar(molecule, 'CC(=O)O', 0.5) as similar
+    from special where id in (1, 6, 11, 12, 13, 21) order by id;
+
+drop function found;
+drop table special;

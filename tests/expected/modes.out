@@ -1,0 +1,148 @@
+--
+-- What the modes of a substructure search mean, on a few molecules made for it.
+--
+set search_path = public, sachem;
+create table special (id int primary key, name varchar not null, molecule text not null);
+insert into special values
+    (1, 'acetic acid', 'CC(=O)O'),
+    (2, 'acetate', 'CC(=O)[O-]'),
+    (3, 'acetic acid with carbon 13', '[13CH3]C(=O)O'),
+    (4, 'L-alanine', 'C[C@H](N)C(=O)O'),
+    (5, 'D-alanine', 'C[C@@H](N)C(=O)O'),
+    (6, 'alanine', 'CC(N)C(=O)O'),
+    (7, 'methyl radical', '[CH3] |^1:0|'),
+    (8, 'methane', 'C'),
+    (9, '(E)-but-2-ene', 'C/C=C/C'),
+    (10, '(Z)-but-2-ene', 'C/C=C\C'),
+    (11, 'but-2-ene', 'CC=CC'),
+    (12, 'benzene, aromatic', 'c1ccccc1'),
+    (13, 'benzene, alternating', 'C1=CC=CC=C1'),
+    (14, 'pyridin-2-one', 'O=C1C=CC=CN1'),
+    (15, 'pyridin-2-ol', 'Oc1ccccn1'),
+    (16, 'methanol with deuterium', '[2H]C([2H])([2H])O'),
+    (17, 'methanol', 'CO'),
+    (18, 'ammonium', '[NH4+]'),
+    (19, 'ammonia', 'N'),
+    (20, 'cyclohexane', 'C1CCCCC1'),
+    (21, 'cyclohexene', 'C1=CCCCC1');
+create index special_index on special using sachem (molecule) include (id);
+create function found(query varchar, search search_mode = 'SUBSTRUCTURE', charge charge_mode = 'DEFAULT_AS_ANY',
+        isotope isotope_mode = 'IGNORE', radical radical_mode = 'IGNORE', stereo stereo_mode = 'IGNORE',
+        aromaticity aromaticity_mode = 'AUTO', tautomer tautomer_mode = 'IGNORE') returns varchar language sql as
+$$
+    select coalesce(string_agg(id::text, ' ' order by id), '-') from special where molecule
+        operator(sachem.@>) sachem.substructure_query(query, search, charge, isotope, radical, stereo, aromaticity, tautomer);
+$$;
+-- substructures and exact matches
+select query, found(query) as substructure, found(query, 'EXACT') as exact
+    from (values ('C'), ('CC(=O)O'), ('CO'), ('N'), ('c1ccccc1'), ('C1CCCCC1'), ('C=C')) as queries (query);
+  query   |                  substructure                   | exact 
+----------+-------------------------------------------------+-------
+ C        | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21 | 8
+ CC(=O)O  | 1 2 3 4 5 6                                     | 1 3
+ CO       | 1 2 3 4 5 6 15 16 17                            | 16 17
+ N        | 4 5 6 14 15 18 19                               | 19
+ c1ccccc1 | 12 13                                           | 12 13
+ C1CCCCC1 | 20                                              | 20
+ C=C      | 9 10 11 21                                      | -
+(7 rows)
+
+-- charges
+select query, found(query, charge => 'IGNORE') as ignore, found(query, charge => 'DEFAULT_AS_UNCHARGED') as uncharged,
+        found(query, charge => 'DEFAULT_AS_ANY') as any
+    from (values ('CC(=O)O'), ('CC(=O)[O-]'), ('N'), ('[NH4+]')) as queries (query);
+   query    |      ignore       |   uncharged    |        any        
+------------+-------------------+----------------+-------------------
+ CC(=O)O    | 1 2 3 4 5 6       | 1 3 4 5 6      | 1 2 3 4 5 6
+ CC(=O)[O-] | 1 2 3 4 5 6       | 2              | 2
+ N          | 4 5 6 14 15 18 19 | 4 5 6 14 15 19 | 4 5 6 14 15 18 19
+ [NH4+]     | 4 5 6 14 15 18 19 | 18             | 18
+(4 rows)
+
+-- isotopes
+select query, found(query, isotope => 'IGNORE') as ignore, found(query, isotope => 'DEFAULT_AS_STANDARD') as standard,
+        found(query, isotope => 'DEFAULT_AS_ANY') as any
+    from (values ('CC(=O)O'), ('[13CH3]C(=O)O'), ('CO'), ('[2H]C([2H])([2H])O')) as queries (query);
+       query        |        ignore        |       standard       |         any          
+--------------------+----------------------+----------------------+----------------------
+ CC(=O)O            | 1 2 3 4 5 6          | 1 2 4 5 6            | 1 2 3 4 5 6
+ [13CH3]C(=O)O      | 1 2 3 4 5 6          | 3                    | 3
+ CO                 | 1 2 3 4 5 6 15 16 17 | 1 2 3 4 5 6 15 16 17 | 1 2 3 4 5 6 15 16 17
+ [2H]C([2H])([2H])O | 16 17                | 16                   | 16
+(4 rows)
+
+-- radicals
+select query, found(query, radical => 'IGNORE') as ignore, found(query, radical => 'DEFAULT_AS_STANDARD') as standard,
+        found(query, radical => 'DEFAULT_AS_ANY') as any
+    from (values ('C'), ('[CH3]'), ('[CH3] |^1:0|')) as queries (query);
+    query     |                     ignore                      |                   standard                    |                       any                       
+--------------+-------------------------------------------------+-----------------------------------------------+-------------------------------------------------
+ C            | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21 | 1 2 3 4 5 6 8 9 10 11 12 13 14 15 16 17 20 21 | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21
+ [CH3]        | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21 | 1 2 3 4 5 6 8 9 10 11 12 13 14 15 16 17 20 21 | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21
+ [CH3] |^1:0| | 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 20 21 | 7                                             | 7
+(3 rows)
+
+-- stereo
+select query, found(query, stereo => 'IGNORE') as ignore, found(query, stereo => 'STRICT') as strict
+    from (values ('C[C@H](N)C(=O)O'), ('C[C@@H](N)C(=O)O'), ('CC(N)C(=O)O'), ('C/C=C/C'), ('C/C=C\C'), ('CC=CC'))
+        as queries (query);
+      query       |   ignore   |   strict   
+------------------+------------+------------
+ C[C@H](N)C(=O)O  | 4 5 6      | 4 6
+ C[C@@H](N)C(=O)O | 4 5 6      | 5 6
+ CC(N)C(=O)O      | 4 5 6      | 4 5 6
+ C/C=C/C          | 9 10 11 21 | 9 11 21
+ C/C=C\C          | 9 10 11 21 | 10 11 21
+ CC=CC            | 9 10 11 21 | 9 10 11 21
+(6 rows)
+
+-- aromaticity
+select query, found(query, aromaticity => 'AUTO') as auto, found(query, aromaticity => 'DETECT') as detect,
+        found(query, aromaticity => 'PRESERVE') as preserve
+    from (values ('c1ccccc1'), ('C1=CC=CC=C1'), ('C=C'), ('cc')) as queries (query);
+    query    |    auto     |   detect   |  preserve   
+-------------+-------------+------------+-------------
+ c1ccccc1    | 12 13       | 12 13      | 12 13
+ C1=CC=CC=C1 | 12 13       | 12 13      | -
+ C=C         | 9 10 11 21  | 9 10 11 21 | 9 10 11 21
+ cc          | 12 13 14 15 | 9 10 11 21 | 12 13 14 15
+(4 rows)
+
+-- tautomers
+select query, found(query, tautomer => 'IGNORE') as ignore, found(query, tautomer => 'INCHI') as inchi,
+        found(query, 'EXACT', tautomer => 'INCHI') as exact
+    from (values ('O=C1C=CC=CN1'), ('Oc1ccccn1')) as queries (query);
+    query     | ignore | inchi | exact 
+--------------+--------+-------+-------
+ O=C1C=CC=CN1 | 14     | 14 15 | 14 15
+ Oc1ccccn1    | 15     | 14 15 | 14 15
+(2 rows)
+
+-- the function over the index gives what the operator does
+select query, found(query) = (select coalesce(string_agg(compound::text, ' ' order by compound), '-')
+        from substructure_search('special_index', query)) as same
+    from (values ('C'), ('CC(=O)O'), ('c1ccccc1'), ('C=C')) as queries (query);
+  query   | same 
+----------+------
+ C        | t
+ CC(=O)O  | t
+ c1ccccc1 | t
+ C=C      | t
+(4 rows)
+
+-- a molecule is tested by itself as well, without an index
+select name, molecule @> substructure_query('C=C') as alkene, has_substructure(molecule, 'c1ccccc1') as benzene,
+        molecule % similarity_query('CC(=O)O', 0.5) as acid, is_similar(molecule, 'CC(=O)O', 0.5) as similar
+    from special where id in (1, 6, 11, 12, 13, 21) order by id;
+         name         | alkene | benzene | acid | similar 
+----------------------+--------+---------+------+---------
+ acetic acid          | f      | f       | t    | t
+ alanine              | f      | f       | t    | t
+ but-2-ene            | t      | f       | f    | f
+ benzene, aromatic    | f      | t       | f    | f
+ benzene, alternating | f      | t       | f    | f
+ cyclohexene          | t      | f       | f    | f
+(6 rows)
+
+drop function found;
+drop table special;

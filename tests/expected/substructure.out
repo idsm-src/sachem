@@ -1,0 +1,166 @@
+--
+-- Substructure searches: the search functions over both kinds of indexes and the operator of the access method find
+-- the same compounds.
+--
+set search_path = public, sachem;
+-- the compounds of every query, by the function over the index of the configuration, with whether the function over
+-- the index of the access method and the operator found the same
+select q.id, q.smiles, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+    from queries q,
+        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
+            from substructure_search('molecules_config', q.smiles)) f,
+        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
+            from substructure_search('molecules_index', q.smiles)) i,
+        lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
+            from molecules m where m.molfile @> substructure_query(q.smiles)) o
+    order by q.id;
+ id |           smiles            | count | compounds | index | operator 
+----+-----------------------------+-------+-----------+-------+----------
+  0 | c1ccccc1                    |  1487 | 7ce15404  | t     | t
+  1 | C1CCCCC1                    |   146 | fbfa7364  | t     | t
+  2 | c1ccncc1                    |   277 | bc840114  | t     | t
+  3 | c1ccc2ccccc2c1              |    45 | 3ae9433e  | t     | t
+  4 | c1ccc2[nH]ccc2c1            |    54 | dd344b20  | t     | t
+  5 | C(=O)O                      |   443 | 3e3c218f  | t     | t
+  6 | C(=O)N                      |  1021 | d3d84de0  | t     | t
+  7 | S(=O)(=O)N                  |   165 | f30d5df2  | t     | t
+  8 | CC(=O)Oc1ccccc1C(O)=O       |     0 | d41d8cd9  | t     | t
+  9 | OC(=O)c1ccccc1              |    67 | 169121a1  | t     | t
+ 10 | Clc1ccccc1                  |   235 | eed0ea29  | t     | t
+ 11 | FC(F)F                      |    97 | 2a8d8350  | t     | t
+ 12 | c1cnc2ccccc2c1              |    41 | 3f594974  | t     | t
+ 13 | c1ncc2nc[nH]c2n1            |     6 | 5cd1118b  | t     | t
+ 14 | O=C1CCCCC1                  |     7 | 19d1f071  | t     | t
+ 15 | C1CCNCC1                    |   230 | f78b1295  | t     | t
+ 16 | C1COCCN1                    |    48 | 5e28710c  | t     | t
+ 17 | c1ccsc1                     |   117 | 2c294898  | t     | t
+ 18 | c1ccoc1                     |    80 | 56626588  | t     | t
+ 19 | c1cnccn1                    |    13 | deb3237a  | t     | t
+ 20 | N#C                         |    84 | 69a7c166  | t     | t
+ 21 | [N+](=O)[O-]                |    60 | 271de8d7  | t     | t
+ 22 | CCCCCCCC                    |   155 | 3a8d1e9a  | t     | t
+ 23 | C1CC2CCC1C2                 |     7 | 3a6a8476  | t     | t
+ 24 | c1ccc(cc1)c1ccccc1          |    13 | 488e7786  | t     | t
+ 25 | c1ccc(cc1)Oc1ccccc1         |    18 | b10dee7d  | t     | t
+ 26 | c1ccc(cc1)Nc1ccccc1         |     7 | aaa98583  | t     | t
+ 27 | NC(=O)c1ccccc1              |   188 | 602fcdd7  | t     | t
+ 28 | C1CCC2C(C1)CCC1C2CCC2CCCC12 |     1 | 0005af6f  | t     | t
+ 29 | O=C1CC(=O)NC(=O)N1          |     4 | a3c39635  | t     | t
+ 30 | c1ccc2c(c1)[nH]c1ccccc12    |     9 | 8835d4d5  | t     | t
+ 31 | Cn1cnc2c1c(=O)n(C)c(=O)n2C  |     2 | e246707d  | t     | t
+ 32 | CC(C)Cc1ccc(cc1)C(C)C(O)=O  |     0 | d41d8cd9  | t     | t
+ 33 | NCCc1ccc(O)c(O)c1           |    13 | dc696789  | t     | t
+ 34 | c1ccc2c(c1)ccc1ccccc12      |     4 | e806f3dd  | t     | t
+ 35 | OCC1OC(O)C(O)C(O)C1O        |    10 | 0ec6e8dc  | t     | t
+ 36 | CC(N)C(O)=O                 |    72 | b04bdb10  | t     | t
+ 37 | C=CC=C                      |    38 | 7567f654  | t     | t
+ 38 | P(=O)(O)O                   |    17 | 7c6d7b8e  | t     | t
+ 39 | C                           |  1998 | 3bfb2124  | t     | t
+ 40 | CC                          |  1980 | dd6e9682  | t     | t
+ 41 | N                           |  1822 | 053f66b2  | t     | t
+ 42 | O=C                         |  1361 | aec425e1  | t     | t
+ 43 | NS(=O)(=O)c1ccccc1          |   106 | 14945db6  | t     | t
+ 44 | Brc1ccccc1                  |   102 | 1b8efe70  | t     | t
+ 45 | c1ccc2cnccc2c1              |     8 | a0f2f972  | t     | t
+ 46 | c1cc[nH]c1                  |    98 | a5d8adb1  | t     | t
+ 47 | c1cn[nH]c1                  |   117 | ec13a30d  | t     | t
+ 48 | c1c[nH]cn1                  |   104 | d5422978  | t     | t
+ 49 | CCN(CC)CC                   |   433 | 112dacd4  | t     | t
+ 50 | *                           |  2000 | a2d30cc0  | t     | t
+ 51 | [H][H]                      |     0 | d41d8cd9  | t     | t
+(52 rows)
+
+-- the smallest molecules, given as molfiles and searched exactly: each of them finds itself
+select count(*) as molecules, count(*) filter (where found) as found, sum(hits) as hits,
+        md5(string_agg(id || ':' || compounds, ',' order by id)) as compounds
+    from (select * from molecules order by length(molfile), id limit 100) m,
+        lateral (select count(*) as hits, coalesce(bool_or(compound = m.id), false) as found,
+                string_agg(compound::text, ' ' order by compound) as compounds
+            from substructure_search('molecules_index', m.molfile, 'EXACT')) r;
+ molecules | found | hits |            compounds             
+-----------+-------+------+----------------------------------
+       100 |   100 |  100 | 46a9aad17a9ba40938e436fd5b97ca7d
+(1 row)
+
+-- and so by the operator, as substructures
+select count(*) as molecules, sum(hits) as hits, md5(string_agg(id || ':' || compounds, ',' order by id)) as compounds
+    from (select * from molecules order by length(molfile), id limit 100) m,
+        lateral (select count(*) as hits, string_agg(n.id::text, ' ' order by n.id) as compounds
+            from molecules n where n.molfile @> substructure_query(m.molfile)) r;
+ molecules | hits |            compounds             
+-----------+------+----------------------------------
+       100 |  100 | 46a9aad17a9ba40938e436fd5b97ca7d
+(1 row)
+
+-- the modes of the searches, over both indexes and by the operator
+select mode, sum(config) as hits, bool_and(config_compounds = index_compounds) as index,
+        bool_and(config_compounds = operator_compounds) as operator,
+        md5(string_agg(id || ':' || config_compounds, ',' order by id)) as compounds
+    from (values ('defaults', 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE', 'IGNORE', 'IGNORE'),
+                ('exact', 'EXACT', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE', 'IGNORE', 'IGNORE'),
+                ('charges', 'SUBSTRUCTURE', 'DEFAULT_AS_UNCHARGED', 'IGNORE', 'IGNORE', 'IGNORE', 'IGNORE'),
+                ('isotopes', 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'DEFAULT_AS_STANDARD', 'IGNORE', 'IGNORE', 'IGNORE'),
+                ('radicals', 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'IGNORE', 'DEFAULT_AS_STANDARD', 'IGNORE', 'IGNORE'),
+                ('stereo', 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE', 'STRICT', 'IGNORE'),
+                ('tautomers', 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE', 'IGNORE', 'INCHI'),
+                ('all', 'SUBSTRUCTURE', 'DEFAULT_AS_UNCHARGED', 'DEFAULT_AS_STANDARD', 'DEFAULT_AS_STANDARD', 'STRICT',
+                    'INCHI'))
+            as modes (mode, search, charge, isotope, radical, stereo, tautomer),
+        (select * from queries where id < 50
+            union all values (100, 'C[C@H](N)C(=O)O'), (101, 'C[C@@H](N)C(=O)O'), (102, 'C/C=C/C'), (103, 'C/C=C\C'),
+                (104, 'CC(=O)[O-]'), (105, 'C[N+](C)(C)C'), (106, '[2H]C'), (107, 'O=C1C=CC=CN1'), (108, 'OC1=CC=CC=N1')) q,
+        lateral (select count(*) as config, coalesce(string_agg(compound::text, ' ' order by compound), '') as config_compounds
+            from substructure_search('molecules_config', q.smiles, search::search_mode, charge::charge_mode,
+                isotope::isotope_mode, radical::radical_mode, stereo::stereo_mode, 'AUTO', tautomer::tautomer_mode)) c,
+        lateral (select coalesce(string_agg(compound::text, ' ' order by compound), '') as index_compounds
+            from substructure_search('molecules_index', q.smiles, search::search_mode, charge::charge_mode,
+                isotope::isotope_mode, radical::radical_mode, stereo::stereo_mode, 'AUTO', tautomer::tautomer_mode)) i,
+        lateral (select coalesce(string_agg(m.id::text, ' ' order by m.id), '') as operator_compounds
+            from molecules m where m.molfile @> substructure_query(q.smiles, search::search_mode, charge::charge_mode,
+                isotope::isotope_mode, radical::radical_mode, stereo::stereo_mode, 'AUTO', tautomer::tautomer_mode)) o
+    group by mode order by mode;
+   mode    | hits  | index | operator |            compounds             
+-----------+-------+-------+----------+----------------------------------
+ all       | 13967 | t     | t        | 8933e898653754691d09b9cbfe2e82b9
+ charges   | 16062 | t     | t        | 93c0d789bdb8ba1d6213cbb775fdfc71
+ defaults  | 16123 | t     | t        | 4e00efc40be5a55940e40635b069ccb2
+ exact     |     0 | t     | t        | 2eb678695207a2eb0f8ff13958f6ecbc
+ isotopes  | 14132 | t     | t        | fb1d266cf6feb736cc51e894ede4bab5
+ radicals  | 16118 | t     | t        | cac49d5cfa570af78ed14dd8d112df25
+ stereo    | 15982 | t     | t        | 4004dfcb465fa5639f7f43a24230c374
+ tautomers | 16166 | t     | t        | 6a34b7caa33a0e3df8979a6fecb0d7bf
+(8 rows)
+
+-- the best compounds of a search: as many as asked for, with the best scores first
+select q.id, count(*), min(score) <= max(score) as scored,
+        bool_and(score <= coalesce(previous, score)) as ordered,
+        bool_and(compound in (select compound from substructure_search('molecules_index', q.smiles))) as found
+    from queries q,
+        lateral (select compound, score, lag(score) over () as previous
+            from substructure_search('molecules_index', q.smiles, 'SUBSTRUCTURE', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
+                'IGNORE', 'AUTO', 'IGNORE', 10, true)) r
+    where q.id < 10
+    group by q.id order by q.id;
+ id | count | scored | ordered | found 
+----+-------+--------+---------+-------
+  0 |    10 | t      | t       | t
+  1 |    10 | t      | t       | t
+  2 |    10 | t      | t       | t
+  3 |    10 | t      | t       | t
+  4 |    10 | t      | t       | t
+  5 |    10 | t      | t       | t
+  6 |    10 | t      | t       | t
+  7 |    10 | t      | t       | t
+  9 |    10 | t      | t       | t
+(9 rows)
+
+-- a query that is no molecule
+\set VERBOSITY sqlstate
+select count(*) from substructure_search('molecules_index', 'this is no molecule');
+ERROR:  XX000
+select count(*) from molecules where molfile @> substructure_query('this is no molecule');
+ERROR:  XX000
+\set VERBOSITY default
+-- an index that does not exist
+select count(*) from substructure_search('nothing', 'C');
+ERROR:  index "nothing" does not exist

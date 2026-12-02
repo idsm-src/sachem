@@ -1,0 +1,123 @@
+--
+-- Similarity searches: the search functions over both kinds of indexes and the operator of the access method find
+-- the same compounds with the same scores.
+--
+set search_path = public, sachem;
+-- the compounds similar to the smallest molecules, for several thresholds and radii
+select threshold, radius, count(*) as molecules, sum(hits) as hits, bool_and(found) as found,
+        bool_and(config = index) as index, bool_and(config_compounds = operator_compounds) as operator,
+        md5(string_agg(id || ':' || config, ',' order by id)) as result
+    from (values (0.9::float4, 1), (0.7, 1), (0.5, 1), (0.5, 2), (0.5, 3), (0.2, 1)) as limits (threshold, radius),
+        (select * from molecules order by length(molfile), id limit 60) m,
+        lateral (select count(*) as hits, coalesce(bool_or(compound = m.id and score = 1), false) as found,
+                string_agg(compound || '=' || round(score::numeric, 4), ' ' order by compound) as config,
+                string_agg(compound::text, ' ' order by compound) as config_compounds
+            from similarity_search('molecules_config', m.molfile, threshold, radius)) c,
+        lateral (select string_agg(compound || '=' || round(score::numeric, 4), ' ' order by compound) as index
+            from similarity_search('molecules_index', m.molfile, threshold, radius)) i,
+        lateral (select string_agg(n.id::text, ' ' order by n.id) as operator_compounds
+            from molecules n where n.molfile % similarity_query(m.molfile, threshold, radius)) o
+    group by threshold, radius order by threshold desc, radius;
+ threshold | radius | molecules | hits  | found | index | operator |              result              
+-----------+--------+-----------+-------+-------+-------+----------+----------------------------------
+       0.9 |      1 |        60 |    60 | t     | t     | t        | 0f78fc1df590e198e1f9658fe1b545b6
+       0.7 |      1 |        60 |    61 | t     | t     | t        | 06be01f5922e42c38c0ac46261e0463a
+       0.5 |      1 |        60 |   266 | t     | t     | t        | 28c8cb8137e20d00d5d648bcd7cb99e5
+       0.5 |      2 |        60 |    63 | t     | t     | t        | d4f288658780b0ea1d49a5bde900ee6d
+       0.5 |      3 |        60 |    60 | t     | t     | t        | 0f78fc1df590e198e1f9658fe1b545b6
+       0.2 |      1 |        60 | 56068 | t     | t     | t        | f0643fedb4cfe207ec9522e3fd6943d1
+(6 rows)
+
+-- queries given as SMILES
+select q.id, q.smiles, c.count, c.best, c = i as index, c.count = o.count as operator
+    from queries q,
+        lateral (select count(*), round(max(score)::numeric, 4) as best
+            from similarity_search('molecules_config', q.smiles, 0.4)) c,
+        lateral (select count(*), round(max(score)::numeric, 4) as best
+            from similarity_search('molecules_index', q.smiles, 0.4)) i,
+        lateral (select count(*) from molecules m where m.molfile % similarity_query(q.smiles, 0.4)) o
+    where q.id < 50 and c.count > 0
+    order by q.id;
+ id |           smiles            | count |  best  | index | operator 
+----+-----------------------------+-------+--------+-------+----------
+  0 | c1ccccc1                    |     2 | 0.4400 | t     | t
+  1 | C1CCCCC1                    |     6 | 0.5000 | t     | t
+  2 | c1ccncc1                    |     4 | 0.4615 | t     | t
+  3 | c1ccc2ccccc2c1              |    89 | 0.5758 | t     | t
+  4 | c1ccc2[nH]ccc2c1            |    54 | 0.5517 | t     | t
+  8 | CC(=O)Oc1ccccc1C(O)=O       |   292 | 0.6970 | t     | t
+  9 | OC(=O)c1ccccc1              |    86 | 0.6296 | t     | t
+ 10 | Clc1ccccc1                  |    12 | 0.5652 | t     | t
+ 11 | FC(F)F                      |     1 | 0.4118 | t     | t
+ 12 | c1cnc2ccccc2c1              |    96 | 0.5667 | t     | t
+ 13 | c1ncc2nc[nH]c2n1            |     2 | 0.4375 | t     | t
+ 14 | O=C1CCCCC1                  |    16 | 0.4815 | t     | t
+ 15 | C1CCNCC1                    |    14 | 0.5333 | t     | t
+ 16 | C1COCCN1                    |     7 | 0.4400 | t     | t
+ 17 | c1ccsc1                     |     2 | 0.5294 | t     | t
+ 18 | c1ccoc1                     |     1 | 0.4000 | t     | t
+ 22 | CCCCCCCC                    |    54 | 0.6190 | t     | t
+ 23 | C1CC2CCC1C2                 |    22 | 0.6000 | t     | t
+ 24 | c1ccc(cc1)c1ccccc1          |   162 | 0.6000 | t     | t
+ 25 | c1ccc(cc1)Oc1ccccc1         |   308 | 0.6667 | t     | t
+ 26 | c1ccc(cc1)Nc1ccccc1         |   308 | 0.6410 | t     | t
+ 27 | NC(=O)c1ccccc1              |   109 | 0.5862 | t     | t
+ 28 | C1CCC2C(C1)CCC1C2CCC2CCCC12 |   120 | 0.6818 | t     | t
+ 29 | O=C1CC(=O)NC(=O)N1          |     9 | 0.5200 | t     | t
+ 30 | c1ccc2c(c1)[nH]c1ccccc12    |   238 | 0.6111 | t     | t
+ 31 | Cn1cnc2c1c(=O)n(C)c(=O)n2C  |    13 | 0.7500 | t     | t
+ 32 | CC(C)Cc1ccc(cc1)C(C)C(O)=O  |   799 | 0.7778 | t     | t
+ 33 | NCCc1ccc(O)c(O)c1           |   138 | 0.5676 | t     | t
+ 34 | c1ccc2c(c1)ccc1ccccc12      |   218 | 0.6364 | t     | t
+ 35 | OCC1OC(O)C(O)C(O)C1O        |     8 | 0.6216 | t     | t
+ 36 | CC(N)C(O)=O                 |     3 | 0.5000 | t     | t
+ 37 | C=CC=C                      |     1 | 0.4444 | t     | t
+ 40 | CC                          |     1 | 0.6667 | t     | t
+ 43 | NS(=O)(=O)c1ccccc1          |    28 | 0.4762 | t     | t
+ 44 | Brc1ccccc1                  |     8 | 0.4615 | t     | t
+ 45 | c1ccc2cnccc2c1              |    74 | 0.6429 | t     | t
+ 46 | c1cc[nH]c1                  |     2 | 0.4286 | t     | t
+ 47 | c1cn[nH]c1                  |     1 | 0.4000 | t     | t
+ 49 | CCN(CC)CC                   |    21 | 0.6000 | t     | t
+(39 rows)
+
+-- the best compounds of a search: as many as asked for, with the best scores first
+select q.id, count(*), bool_and(score <= coalesce(previous, score)) as ordered, round(max(score)::numeric, 4) as best,
+        round(max(score)::numeric, 4) = (select round(max(score)::numeric, 4)
+            from similarity_search('molecules_index', q.smiles, 0.1)) as same
+    from queries q,
+        lateral (select compound, score, lag(score) over () as previous
+            from similarity_search('molecules_index', q.smiles, 0.1, 1, 'AUTO', 'IGNORE', 5, true)) r
+    where q.id in (0, 2, 5, 8, 31, 35)
+    group by q.id order by q.id;
+ id | count | ordered |  best  | same 
+----+-------+---------+--------+------
+  0 |     5 | t       | 0.4400 | t
+  2 |     5 | t       | 0.4615 | t
+  5 |     5 | t       | 0.2381 | t
+  8 |     5 | t       | 0.6970 | t
+ 31 |     5 | t       | 0.7500 | t
+ 35 |     5 | t       | 0.6216 | t
+(6 rows)
+
+-- the similarity of two molecules
+select a, b, round(similarity(a, b)::numeric, 4) as radius1, round(similarity(a, b, 2)::numeric, 4) as radius2,
+        round(similarity(a, b, 3)::numeric, 4) as radius3
+    from (values ('CCO', 'CCO'), ('CCO', 'CCN'), ('CCO', 'OCC'), ('c1ccccc1', 'C1=CC=CC=C1'), ('c1ccccc1', 'c1ccncc1'),
+            ('CC(=O)Oc1ccccc1C(O)=O', 'OC(=O)c1ccccc1O'), ('C', 'CCCCCCCC')) as pairs (a, b);
+           a           |        b        | radius1 | radius2 | radius3 
+-----------------------+-----------------+---------+---------+---------
+ CCO                   | CCO             |  1.0000 |  1.0000 |  1.0000
+ CCO                   | CCN             |  0.3333 |  0.2308 |  0.1765
+ CCO                   | OCC             |  1.0000 |  1.0000 |  1.0000
+ c1ccccc1              | C1=CC=CC=C1     |  1.0000 |  1.0000 |  1.0000
+ c1ccccc1              | c1ccncc1        |  0.5000 |  0.3333 |  0.2308
+ CC(=O)Oc1ccccc1C(O)=O | OC(=O)c1ccccc1O |  0.7037 |  0.6429 |  0.5593
+ C                     | CCCCCCCC        |  0.0625 |  0.0417 |  0.0313
+(7 rows)
+
+-- a threshold that no similarity reaches is refused
+select count(*) from similarity_search('molecules_index', 'CCO', 1.5);
+ERROR:  similarity threshold must be greater than 0 and at most 1
+select count(*) from molecules where molfile % similarity_query('CCO', 1.5);
+ERROR:  similarity threshold must be greater than 0 and at most 1

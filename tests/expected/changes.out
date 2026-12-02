@@ -1,0 +1,303 @@
+--
+-- Changes of a table with an index of the access method: the index follows the rows that are added, changed and
+-- removed, in transactions that commit and that are rolled back.
+--
+set search_path = public, sachem;
+create table changed (id int primary key, molfile text);
+create index changed_index on changed using sachem (molfile) include (id) with (segments = 2);
+create function benzenes() returns table (rows bigint, compounds varchar) language sql as
+$$
+    select count(*), md5(coalesce(string_agg(id::text, ',' order by id), '')) from changed
+        where molfile operator(sachem.@>) sachem.substructure_query('c1ccccc1');
+$$;
+-- a single row is found at once
+insert into changed select id, molfile from molecules where id = (select min(id) from molecules);
+select count(*) from changed where molfile @> substructure_query('C');
+ count 
+-------
+     1
+(1 row)
+
+-- many rows in a transaction: found inside it, gone after its rollback
+begin;
+insert into changed select id, molfile from molecules where id % 4 = 0 on conflict do nothing;
+select rows from benzenes();
+ rows 
+------
+  368
+(1 row)
+
+rollback;
+select rows from benzenes();
+ rows 
+------
+    1
+(1 row)
+
+-- the same rows committed give what the index of all molecules gives for them
+insert into changed select id, molfile from molecules where id % 4 = 0 on conflict do nothing;
+select count(*) from changed;
+ count 
+-------
+   478
+(1 row)
+
+select rows, compounds = (select md5(coalesce(string_agg(compound::text, ',' order by compound), ''))
+        from substructure_search('molecules_index', 'c1ccccc1') where compound in (select id from changed)) as same
+    from benzenes();
+ rows | same 
+------+------
+  368 | t
+(1 row)
+
+select count(*) as similar, count(*) = (select count(*) from similarity_search('molecules_index', 'OC(=O)c1ccccc1', 0.4)
+        where compound in (select id from changed)) as same
+    from changed where molfile % similarity_query('OC(=O)c1ccccc1', 0.4);
+ similar | same 
+---------+------
+      23 | t
+(1 row)
+
+select index_size('changed_index');
+ index_size 
+------------
+        955
+(1 row)
+
+-- changed and removed molecules
+select count(*) from changed where molfile @> substructure_query('CCO', 'EXACT');
+ count 
+-------
+     0
+(1 row)
+
+update changed set molfile = 'CCO'
+    where id in (select id from changed where molfile @> substructure_query('c1ccccc1') order by id limit 10);
+delete from changed where id in (select id from changed where molfile @> substructure_query('c1ccccc1') order by id limit 5);
+select count(*) from changed where molfile @> substructure_query('CCO', 'EXACT');
+ count 
+-------
+    10
+(1 row)
+
+select rows from benzenes();
+ rows 
+------
+  353
+(1 row)
+
+-- a molecule that cannot be indexed, a null and a good one in one statement
+insert into changed values (-1, 'this is no molecule'), (-2, null), (-3, 'c1ccccc1');
+NOTICE:  index "changed_index" leaves out 1 molecule that cannot be indexed
+select id from changed where molfile @> substructure_query('c1ccccc1') and id < 0;
+ id 
+----
+ -3
+(1 row)
+
+select compound, address is not null as address, left(split_part(message, E'\n', 1), 44) as message from index_messages('changed_index');
+ compound | address |                   message                    
+----------+---------+----------------------------------------------
+       -1 | t       | could not parse 'this is no molecule', unexp
+(1 row)
+
+-- savepoints
+begin;
+savepoint first;
+insert into changed values (-10, 'c1ccccc1O');
+rollback to first;
+insert into changed values (-11, 'c1ccccc1N');
+savepoint second;
+insert into changed values (-12, 'c1ccccc1S');
+release second;
+commit;
+select id from changed where molfile @> substructure_query('c1ccccc1') and id < 0 order by id;
+ id  
+-----
+ -12
+ -11
+  -3
+(3 rows)
+
+-- a row that a statement adds and takes back
+insert into changed values (-12, 'c1ccccc1Cl') on conflict (id) do nothing;
+insert into changed values (-12, 'c1ccccc1Cl') on conflict (id) do update set molfile = excluded.molfile;
+select id from changed where molfile @> substructure_query('c1ccccc1Cl') and id < 0 order by id;
+ id  
+-----
+ -12
+(1 row)
+
+select id from changed where molfile @> substructure_query('c1ccccc1S') and id < 0 order by id;
+ id 
+----
+(0 rows)
+
+-- a search in the transaction that has added the rows
+begin;
+insert into changed values (-20, 'c1ccccc1F'), (-21, 'c1ccccc1Br');
+select id from changed where molfile @> substructure_query('c1ccccc1') and id < -15 order by id;
+ id  
+-----
+ -21
+ -20
+(2 rows)
+
+insert into changed values (-22, 'c1ccccc1I');
+select id from changed where molfile @> substructure_query('c1ccccc1') and id < -15 order by id;
+ id  
+-----
+ -22
+ -21
+ -20
+(3 rows)
+
+select compound from substructure_search('changed_index', 'c1ccccc1I') order by compound;
+ compound  
+-----------
+       -22
+  10021260
+  68486480
+ 100366156
+ 113917068
+(5 rows)
+
+commit;
+select id from changed where molfile @> substructure_query('c1ccccc1') and id < -15 order by id;
+ id  
+-----
+ -22
+ -21
+ -20
+(3 rows)
+
+-- a row trigger that searches the index while its statement adds rows
+create function count_pyridines() returns trigger language plpgsql as
+$$
+begin
+    raise notice 'row %: % rows with a pyridine ring so far', new.id, (select count(*) from public.changed
+        where molfile operator(sachem.@>) sachem.substructure_query('c1ccncc1') and id < -30);
+    return new;
+end
+$$;
+create trigger count_pyridines before insert on changed for each row when (new.id < -30) execute function count_pyridines();
+insert into changed values (-31, 'c1ccncc1'), (-32, 'c1ccncc1C'), (-33, 'c1ccncc1N');
+NOTICE:  row -31: 0 rows with a pyridine ring so far
+NOTICE:  row -32: 1 rows with a pyridine ring so far
+NOTICE:  row -33: 2 rows with a pyridine ring so far
+drop trigger count_pyridines on changed;
+drop function count_pyridines;
+select count(*) from changed where molfile @> substructure_query('c1ccncc1') and id < -30;
+ count 
+-------
+     3
+(1 row)
+
+-- a statement that fails after it has added rows
+insert into changed values (-40, 'c1ccccc1P'), (-3, 'a duplicate key');
+ERROR:  duplicate key value violates unique constraint "changed_pkey"
+DETAIL:  Key (id)=(-3) already exists.
+select count(*) from changed where molfile @> substructure_query('c1ccccc1P');
+ count 
+-------
+     0
+(1 row)
+
+-- vacuums remove the documents of the rows that the table has got rid of
+select index_size('changed_index') > (select count(*) from changed where molfile is not null) as more;
+ more 
+------
+ t
+(1 row)
+
+vacuum (index_cleanup on) changed;
+select index_size('changed_index') = (select count(*) from changed where molfile is not null) as same;
+ same 
+------
+ t
+(1 row)
+
+-- an index built anew finds what it has found before
+create temporary table before as select * from benzenes();
+reindex index changed_index;
+NOTICE:  index "changed_index" leaves out 1 molecule that cannot be indexed
+select b.rows, b = a as same from before b, benzenes() a;
+ rows | same 
+------+------
+  359 | t
+(1 row)
+
+select compound, left(split_part(message, E'\n', 1), 44) as message from index_messages('changed_index');
+ compound |                   message                    
+----------+----------------------------------------------
+       -1 | could not parse 'this is no molecule', unexp
+(1 row)
+
+-- a table emptied in a transaction that is rolled back, and for good
+begin;
+truncate changed;
+select rows from benzenes();
+ rows 
+------
+    0
+(1 row)
+
+insert into changed values (-50, 'c1ccccc1');
+select rows from benzenes();
+ rows 
+------
+    1
+(1 row)
+
+rollback;
+select b.rows, b = a as same from before b, benzenes() a;
+ rows | same 
+------+------
+  359 | t
+(1 row)
+
+truncate changed;
+select rows from benzenes();
+ rows 
+------
+    0
+(1 row)
+
+select index_size('changed_index');
+ index_size 
+------------
+          0
+(1 row)
+
+-- molecules that are indexed with a warning, and the messages while an index is built
+insert into changed values (1, 'c1ccccc1'), (2, 'xyz'), (3, repeat('*C*.', 130) || 'CCC'), (4, 'C1CC');
+NOTICE:  index "changed_index" leaves out 2 molecules that cannot be indexed
+NOTICE:  index "changed_index" has 1 molecule indexed with a warning
+select compound, left(split_part(message, E'\n', 1), 71) as message from index_messages('changed_index') order by compound;
+ compound |                                 message                                 
+----------+-------------------------------------------------------------------------
+        2 | could not parse 'xyz', unexpected character:
+        3 | warning: stereo cannot be determined: too many pseudo atoms or query bo
+        4 | could not parse 'C1CC', Unclosed ring detected, SMILES may be truncated
+(3 rows)
+
+drop index changed_index;
+create index changed_index on changed using sachem (molfile) include (id);
+NOTICE:  index "changed_index" leaves out 2 molecules that cannot be indexed
+NOTICE:  index "changed_index" has 1 molecule indexed with a warning
+select compound, left(split_part(message, E'\n', 1), 71) as message from index_messages('changed_index') order by compound;
+ compound |                                 message                                 
+----------+-------------------------------------------------------------------------
+        2 | could not parse 'xyz', unexpected character:
+        3 | warning: stereo cannot be determined: too many pseudo atoms or query bo
+        4 | could not parse 'C1CC', Unclosed ring detected, SMILES may be truncated
+(3 rows)
+
+select id from changed where molfile @> substructure_query('CCC') order by id;
+ id 
+----
+  3
+(1 row)
+
+drop function benzenes;
+drop table changed;

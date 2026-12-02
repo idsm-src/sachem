@@ -1,0 +1,308 @@
+--
+-- Scans of an index of the access method: how they are planned and what they do in the plans of the queries.
+--
+set search_path = public, sachem;
+-- the plans of the conditions: the identifiers alone come from the index, other columns from the table
+explain (costs off) select id from molecules where molfile @> substructure_query('c1ccccc1');
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Index Only Scan using molecules_index on molecules
+   Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
+(2 rows)
+
+explain (costs off) select id from molecules where molfile % similarity_query('c1ccccc1', 0.5);
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Only Scan using molecules_index on molecules
+   Index Cond: (molfile % '(c1ccccc1,0.5,1,AUTO,IGNORE)'::similarity_query)
+(2 rows)
+
+explain (costs off) select id, molfile from molecules where molfile @> substructure_query('c1ccccc1');
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Index Scan using molecules_index on molecules
+   Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
+(2 rows)
+
+explain (costs off) select id from molecules where has_substructure(molfile, 'c1ccccc1');
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
+ Index Only Scan using molecules_index on molecules
+   Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
+(2 rows)
+
+explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1', 0.5);
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Index Only Scan using molecules_index on molecules
+   Index Cond: (molfile % '(c1ccccc1,0.5,1,AUTO,IGNORE)'::similarity_query)
+(2 rows)
+
+explain (costs off) select count(*) from molecules where has_substructure(molfile, 'c1ccccc1') and id > 100000;
+                                                            QUERY PLAN                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using molecules_index on molecules
+         Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
+         Filter: (id > 100000)
+(4 rows)
+
+-- the identifiers that an index-only scan returns are those of the rows
+select count(*), sum(id::bigint) from molecules where molfile @> substructure_query('c1ccncc1');
+ count |     sum     
+-------+-------------
+   277 | 19724130647
+(1 row)
+
+select count(*), sum(id::bigint) from molecules where molfile @> substructure_query('c1ccncc1') and length(molfile) > 0;
+ count |     sum     
+-------+-------------
+   277 | 19724130647
+(1 row)
+
+select count(*), sum(compound::bigint) from substructure_search('molecules_index', 'c1ccncc1');
+ count |     sum     
+-------+-------------
+   277 | 19724130647
+(1 row)
+
+-- a prepared statement whose query is a parameter
+set plan_cache_mode = force_generic_plan;
+prepare search(varchar) as select count(*) from molecules where molfile @> substructure_query($1);
+explain (costs off) execute search('c1ccccc1');
+                                                                                                                         QUERY PLAN                                                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using molecules_index on molecules
+         Index Cond: (molfile @> substructure_query($1, 'SUBSTRUCTURE'::search_mode, 'DEFAULT_AS_ANY'::charge_mode, 'IGNORE'::isotope_mode, 'IGNORE'::radical_mode, 'IGNORE'::stereo_mode, 'AUTO'::aromaticity_mode, 'IGNORE'::tautomer_mode, '0'::bigint))
+(3 rows)
+
+execute search('c1ccccc1');
+ count 
+-------
+  1487
+(1 row)
+
+execute search('c1ccncc1');
+ count 
+-------
+   277
+(1 row)
+
+deallocate search;
+reset plan_cache_mode;
+-- two conditions of one scan
+explain (costs off) select count(*) from molecules
+    where molfile @> substructure_query('c1ccccc1') and molfile @> substructure_query('C(=O)O');
+                                                                                                                     QUERY PLAN                                                                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using molecules_index on molecules
+         Index Cond: ((molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query) AND (molfile @> '("C(=O)O",SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query))
+(3 rows)
+
+select count(*) from molecules where molfile @> substructure_query('c1ccccc1') and molfile @> substructure_query('C(=O)O');
+ count 
+-------
+   328
+(1 row)
+
+select count(*) from (select compound from substructure_search('molecules_index', 'c1ccccc1')
+    intersect select compound from substructure_search('molecules_index', 'C(=O)O')) compounds;
+ count 
+-------
+   328
+(1 row)
+
+select count(*) from molecules
+    where molfile @> substructure_query('c1ccccc1') and molfile % similarity_query('OC(=O)c1ccccc1', 0.4);
+ count 
+-------
+    78
+(1 row)
+
+select count(*) from (select compound from substructure_search('molecules_index', 'c1ccccc1')
+    intersect select compound from similarity_search('molecules_index', 'OC(=O)c1ccccc1', 0.4)) compounds;
+ count 
+-------
+    78
+(1 row)
+
+-- a query that is null matches nothing
+select count(*) from molecules where molfile @> null::substructure_query;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from molecules where molfile % null::similarity_query;
+ count 
+-------
+     0
+(1 row)
+
+-- a scan repeated for the rows of another table
+explain (costs off) select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
+    where q.id < 5 group by q.id;
+                                                                                                                               QUERY PLAN                                                                                                                               
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ HashAggregate
+   Group Key: q.id
+   ->  Nested Loop Left Join
+         ->  Bitmap Heap Scan on queries q
+               Recheck Cond: (id < 5)
+               ->  Bitmap Index Scan on queries_pkey
+                     Index Cond: (id < 5)
+         ->  Index Scan using molecules_index on molecules m
+               Index Cond: (molfile @> substructure_query(q.smiles, 'SUBSTRUCTURE'::search_mode, 'DEFAULT_AS_ANY'::charge_mode, 'IGNORE'::isotope_mode, 'IGNORE'::radical_mode, 'IGNORE'::stereo_mode, 'AUTO'::aromaticity_mode, 'IGNORE'::tautomer_mode, '0'::bigint))
+(9 rows)
+
+select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
+    where q.id < 5 group by q.id order by q.id;
+ id | count 
+----+-------
+  0 |  1487
+  1 |   146
+  2 |   277
+  3 |    45
+  4 |    54
+(5 rows)
+
+-- a scan that is not read to its end
+select count(*) from (select id from molecules where molfile @> substructure_query('c1ccccc1') limit 5) rows;
+ count 
+-------
+     5
+(1 row)
+
+select exists (select from molecules where molfile @> substructure_query('c1ccccc1'));
+ exists 
+--------
+ t
+(1 row)
+
+select count(*) from (select id from molecules where molfile @> substructure_query('C') limit 1900) rows;
+ count 
+-------
+  1900
+(1 row)
+
+begin;
+declare found cursor for select id from molecules where molfile @> substructure_query('CCO');
+move 3 from found;
+select count(*) from (select id from molecules where molfile @> substructure_query('CCO')) rows;
+ count 
+-------
+   987
+(1 row)
+
+move all from found;
+close found;
+commit;
+-- the operators without an index
+set enable_indexscan = off;
+set enable_indexonlyscan = off;
+set enable_bitmapscan = off;
+explain (costs off) select count(*) from molecules where molfile @> substructure_query('c1ccncc1') and id < 5000000;
+                                                                    QUERY PLAN                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on molecules
+         Filter: ((id < 5000000) AND (molfile @> '(c1ccncc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query))
+(3 rows)
+
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1') and id < 5000000;
+ count 
+-------
+     9
+(1 row)
+
+select count(*) from molecules where molfile % similarity_query('c1ccncc1', 0.3) and id < 5000000;
+ count 
+-------
+     2
+(1 row)
+
+reset enable_indexscan;
+reset enable_indexonlyscan;
+reset enable_bitmapscan;
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1') and id < 5000000;
+ count 
+-------
+     9
+(1 row)
+
+select count(*) from molecules where molfile % similarity_query('c1ccncc1', 0.3) and id < 5000000;
+ count 
+-------
+     2
+(1 row)
+
+select 'CCO'::text @> substructure_query('CO'), 'CCO'::text @> substructure_query('CN'), 'CCO'::text % similarity_query('CCO');
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | f        | t
+(1 row)
+
+-- the rows that a query sees are decided by the table
+begin;
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1');
+ count 
+-------
+   277
+(1 row)
+
+delete from molecules where id in (select id from molecules where molfile @> substructure_query('c1ccncc1') order by id limit 7);
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1');
+ count 
+-------
+   270
+(1 row)
+
+select count(*) from substructure_search('molecules_index', 'c1ccncc1');
+ count 
+-------
+   270
+(1 row)
+
+rollback;
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1');
+ count 
+-------
+   277
+(1 row)
+
+-- the options of an index
+alter index molecules_index set (threads = 2);
+select count(*) from molecules where molfile @> substructure_query('c1ccncc1');
+ count 
+-------
+   277
+(1 row)
+
+alter index molecules_index reset (threads);
+alter index molecules_index set (threads = 0);
+ERROR:  value 0 out of bounds for option "threads"
+DETAIL:  Valid values are between "1" and "1024".
+alter index molecules_index set (buffered_docs = 0, buffer_size = 0);
+ERROR:  buffered_docs and buffer_size cannot both be zero
+create index wrong on molecules using sachem (molfile) with (nonsense = 1);
+ERROR:  unrecognized parameter "nonsense"
+create index wrong on molecules using sachem (id);
+ERROR:  data type integer has no default operator class for access method "sachem"
+HINT:  You must specify an operator class for the index or define a default operator class for the data type.
+create index wrong on molecules using sachem (molfile, molfile);
+ERROR:  access method "sachem" does not support multicolumn indexes
+create index wrong on molecules using sachem (molfile) include (molfile);
+ERROR:  access method "sachem" supports one included column, of the type integer
+HINT:  The included column gives the identifiers that the search functions return for the found rows.
+create unique index wrong on molecules using sachem (molfile);
+ERROR:  access method "sachem" does not support unique indexes
+-- temporary and unlogged tables are not supported
+create temporary table temporary_molecules (molfile text);
+create index on temporary_molecules using sachem (molfile);
+ERROR:  access method "sachem" does not support temporary and unlogged tables
+create unlogged table unlogged_molecules (molfile text);
+create index on unlogged_molecules using sachem (molfile);
+ERROR:  access method "sachem" does not support temporary and unlogged tables
+drop table unlogged_molecules;

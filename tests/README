@@ -1,0 +1,20 @@
+Regression tests of the extension
+=================================
+
+The tests are SQL scripts (sql/) run by pg_regress of PostgreSQL, whose output is compared with the expected one
+(expected/). They search a sample of two thousand PubChem compounds (data/molecules.tsv.gz: identifier and molfile)
+with a set of SMILES queries (data/queries.tsv), through the search functions over both kinds of indexes and through
+the operators of the access method, and follow an index through changes of its table.
+
+    make install
+    make installcheck
+
+runs them against the server that the environment of the connection names (PGHOST, PGPORT, PGUSER); the extension has
+to be installed there. pg_regress creates the database sachem_regression for them, which takes a superuser. To run
+them as an ordinary role, create the database for the role, let the role create the extension in it, and use
+
+    make installcheck REGRESS_OPTS=--use-existing PGUSER=role
+
+What a test printed is left in tests/results/ of the build directory, the differences in tests/regression.diffs. The
+expected output of a test is replaced by copying its result over it, once the difference has been understood: the
+tests note what the searches return, so a change of a library that reads or compares molecules shows here.
