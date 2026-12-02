@@ -34,12 +34,14 @@ GRANT SELECT ON SEQUENCE configuration_id_seq TO PUBLIC;
 
 
 -- The functions reading an index are STABLE and those changing it VOLATILE, and cleanup fixes its search_path and runs
--- with the privileges of its owner, which let it lock the configuration of the index.
-ALTER FUNCTION "index_size"(varchar) STABLE STRICT;
-ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) STABLE;
-ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) STABLE;
+-- with the privileges of its owner, which let it lock the configuration of the index. The functions that change nothing
+-- are PARALLEL RESTRICTED, so that the queries calling them can use parallel workers for the rest of their work.
+ALTER FUNCTION "index_size"(varchar) STABLE STRICT PARALLEL RESTRICTED;
+ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) STABLE PARALLEL RESTRICTED;
+ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) STABLE PARALLEL RESTRICTED;
+ALTER FUNCTION "similarity"(varchar, varchar, int, aromaticity_mode) PARALLEL RESTRICTED;
 ALTER FUNCTION "cleanup"(varchar) VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp;
-ALTER FUNCTION "segments"(varchar) STABLE;
+ALTER FUNCTION "segments"(varchar) STABLE PARALLEL RESTRICTED;
 
 
 -- sync_data gets the argument that rebuilds an index. The function of the earlier arguments is dropped, as a call that
