@@ -11,11 +11,12 @@
  * search functions of the extension return for the rows they find in the index (INCLUDE (id)), and which a scan
  * returns by itself for a query that needs nothing else of the table (an index-only scan).
  *
- * The rows that a statement adds to the table are collected into a batch, and the batch is written into the Lucene
- * files and committed there before the statement ends, or sooner when it grows large or when the transaction searches
- * the index meanwhile. The files so hold the documents of all rows that any transaction can see; those of the rows of a
- * transaction that is rolled back stay until the rows themselves are removed. Before the files are committed, the log
- * of the database is flushed as far as the transaction has written it: no document so outlives a crash that would take
+ * The rows that a transaction adds to the table are collected into a batch, and the batch is written into the Lucene
+ * files and committed there before the transaction commits, or sooner when it grows large or when the transaction
+ * searches the index meanwhile: others do not see the rows before that, so they do not miss their documents. The files
+ * so hold the documents of all rows that any transaction can see; those of the rows of a transaction that is rolled
+ * back after they were written stay until the rows themselves are removed. Before the files are committed, the log of
+ * the database is flushed as far as the transaction has written it: no document so outlives a crash that would take
  * its row from the table and leave the address of the row to another one. One backend changes the files at a time, and
  * a counter in the meta page, the generation, is raised with every commit of theirs, which tells the backends having
  * the files open to take the changes over.
@@ -176,6 +177,7 @@ typedef struct
     int64 key;
     int64 id;
     SubTransactionId subtransaction;
+    bool validated;             /* added by the validation of an index built concurrently, not by the transaction */
     Size length;
     char *molfile;
 }
@@ -186,7 +188,7 @@ SachemRow;
 typedef struct SachemBatch
 {
     Oid index;
-    uint64 directory;       /* the directory of the files that the rows are for */
+    RelFileNumber storage;  /* the files of the relation of the index when the rows were added */
     MemoryContext context;  /* holds the molecules of the rows */
     SachemRow *rows;
     int count;
@@ -659,23 +661,30 @@ static void sachem_buildempty(Relation index)
 
 
 /*
- * The batch of the rows that the current transaction has added to the table of an index, if it has one.
+ * The batch of the rows that the current transaction has added to the table of an index and not yet written, if it
+ * has one.
+ *
+ * A batch is that of an index as its relation is stored: an index that the transaction builds anew meanwhile (REINDEX,
+ * TRUNCATE, a rewrite of its table) gets other files, which need none of the rows waiting for the previous ones, as
+ * the build has taken those that the table still has. So the rows wait on in a batch of their own; should the build be
+ * rolled back to a savepoint, the index has its previous files again, and the batch with them.
  */
-static SachemBatch *find_batch(Oid index)
+static SachemBatch *find_batch(Relation index)
 {
     for(SachemBatch *batch = batches; batch != NULL; batch = batch->next)
-        if(batch->index == index)
+        if(batch->index == RelationGetRelid(index) && batch->storage == index->rd_locator.relNumber)
             return batch;
 
     return NULL;
 }
 
 
-static SachemBatch *create_batch(Oid index)
+static SachemBatch *create_batch(Relation index)
 {
     SachemBatch *batch = (SachemBatch *) MemoryContextAllocZero(TopTransactionContext, sizeof(SachemBatch));
 
-    batch->index = index;
+    batch->index = RelationGetRelid(index);
+    batch->storage = index->rd_locator.relNumber;
     batch->context = AllocSetContextCreate(TopTransactionContext, "sachem index changes", ALLOCSET_DEFAULT_SIZES);
     batch->rows = (SachemRow *) MemoryContextAlloc(TopTransactionContext, BATCH_ROWS * sizeof(SachemRow));
     batch->next = batches;
@@ -802,9 +811,38 @@ static int commit_change(SachemChange *change)
 
 
 /*
+ * Tells whether the row of an address is one that the current transaction has added, whatever became of it later.
+ */
+static bool is_own_row(Relation table, TupleTableSlot *slot, int64 key)
+{
+    ItemPointerData tid;
+    bool isnull;
+
+    key_to_tid(key, &tid);
+
+    if(!table_tuple_fetch_row_version(table, &tid, SnapshotAny, slot))
+        return false;
+
+    Datum xmin = slot_getsysattr(slot, MinTransactionIdAttributeNumber, &isnull);
+
+    return !isnull && TransactionIdIsCurrentTransactionId(DatumGetTransactionId(xmin));
+}
+
+
+/*
  * Writes the rows of a batch into the files of their index and commits the files. A transaction that is rolled back
  * afterwards leaves the documents of its rows in the files, where they are found and left out as the rows of any
  * rolled back transaction are, by what the table says about them.
+ *
+ * A row gets its document only if the table still has it as a row of this transaction. A row that the table has given
+ * up while it waited here, like one that an INSERT ... ON CONFLICT added and took back, can be removed by a vacuum at
+ * once, which finds no document of it to remove; a document written afterwards would stay for the row that gets the
+ * address next.
+ *
+ * The validation of an index built concurrently (CREATE INDEX CONCURRENTLY, REINDEX CONCURRENTLY) adds the rows that
+ * other transactions have committed while the index was built, which are rows of no transaction of the backend: they
+ * get their documents as they are, as nothing removes them meanwhile. The validation adds only the rows that its
+ * snapshot sees, and no vacuum of the table runs until the build ends.
  */
 static void flush_batch(Relation index, SachemBatch *batch)
 {
@@ -814,24 +852,23 @@ static void flush_batch(Relation index, SachemBatch *batch)
     uint64 warnings = 0;
     uint64 errors = 0;
 
+    Relation table = table_open(index->rd_index->indrelid, AccessShareLock);
+    TupleTableSlot *slot = table_slot_create(table, NULL);
+
     SachemChange change;
     begin_change(&change, index);
 
     PG_TRY();
     {
-        /*
-         * An index built anew (REINDEX, TRUNCATE, a rewrite of its table) has other files, to which the addresses of
-         * the rows waiting for the previous ones do not belong. The end of every statement writes its rows, so none
-         * wait then.
-         */
-        if(unlikely(change.meta.directory != batch->directory))
-            elog(ERROR, "index \"%s\" was built anew while rows waited to be written into it", RelationGetRelationName(index));
-
         for(int i = 0; i < batch->count; i++)
         {
             CHECK_FOR_INTERRUPTS();
 
             SachemRow *row = &batch->rows[i];
+
+            if(unlikely(!row->validated && !is_own_row(table, slot, row->key)))
+                continue;
+
             VarChar *message = indexer_add(change.indexer, row->key, row->id, row->molfile, row->length);
 
             if(unlikely(message != NULL))
@@ -851,6 +888,9 @@ static void flush_batch(Relation index, SachemBatch *batch)
     }
     PG_END_TRY();
 
+    ExecDropSingleTupleTableSlot(slot);
+    table_close(table, AccessShareLock);
+
     clear_batch(batch);
     report_messages(index, warnings, errors);
 }
@@ -858,8 +898,9 @@ static void flush_batch(Relation index, SachemBatch *batch)
 
 /*
  * Takes a row added to the table: its molecule is copied into the batch of the index, which is written when it is
- * large enough, when the statement ends (sachem_insertcleanup), before the transaction searches the index, and at the
- * latest before the transaction commits.
+ * large enough, before the transaction searches the index, and at the latest before the transaction commits. The end
+ * of a statement does not write it: a transaction adding its rows by many statements would commit the files, which
+ * takes a tenth of a second, for every one of them.
  */
 static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPointer tid, Relation heap,
         IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo)
@@ -868,18 +909,14 @@ static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPoint
     if(isnull[0])
         return false;
 
-    SachemBatch *batch = find_batch(RelationGetRelid(index));
+    SachemBatch *batch = find_batch(index);
 
     if(batch == NULL)
-        batch = create_batch(RelationGetRelid(index));
+        batch = create_batch(index);
 
     /* a full batch stays only when its write has failed and the error was caught, so the write is tried again */
     if(unlikely(batch->count == BATCH_ROWS))
         flush_batch(index, batch);
-
-    /* the first row of a batch says which files the batch is for */
-    if(batch->count == 0)
-        batch->directory = read_meta_page(index, NULL).directory;
 
     struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
 
@@ -887,6 +924,7 @@ static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPoint
     row->key = tid_to_key(tid);
     row->id = RelationGetDescr(index)->natts == 2 && !isnull[1] ? DatumGetInt32(values[1]) : INDEXER_NO_ID;
     row->subtransaction = GetCurrentSubTransactionId();
+    row->validated = indexInfo != NULL && indexInfo->ii_Concurrent;
     row->length = VARSIZE_ANY_EXHDR(molfile);
     row->molfile = (char *) MemoryContextAlloc(batch->context, Max(row->length, 1));
 
@@ -903,18 +941,9 @@ static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPoint
 }
 
 
-static void sachem_insertcleanup(Relation index, IndexInfo *indexInfo)
-{
-    SachemBatch *batch = find_batch(RelationGetRelid(index));
-
-    if(batch != NULL)
-        flush_batch(index, batch);
-}
-
-
 /*
- * Before a transaction commits, or is prepared to, the rows that it has added and that no end of a statement has
- * written are written; the batches themselves go with the memory of the transaction, however it ends.
+ * Before a transaction commits, or is prepared to, the rows that it has added and not yet written are written; the
+ * batches themselves go with the memory of the transaction, however it ends.
  */
 static void finish_transaction(XactEvent event, void *arg)
 {
@@ -925,12 +954,14 @@ static void finish_transaction(XactEvent event, void *arg)
             if(batch->count == 0)
                 continue;
 
-            /* an index that the transaction has dropped meanwhile needs the rows no more */
+            /* an index that the transaction has dropped or built anew meanwhile needs the rows no more */
             Relation index = try_index_open(batch->index, RowExclusiveLock);
 
             if(index != NULL)
             {
-                flush_batch(index, batch);
+                if(index->rd_locator.relNumber == batch->storage)
+                    flush_batch(index, batch);
+
                 index_close(index, NoLock);
             }
         }
@@ -1739,7 +1770,7 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
         elog(ERROR, "access method \"sachem\" supports only searches by the snapshots of queries");
 
     /* the rows that the transaction has added and not yet written have to be found as well */
-    SachemBatch *batch = find_batch(RelationGetRelid(index));
+    SachemBatch *batch = find_batch(index);
 
     if(batch != NULL)
         flush_batch(index, batch);
@@ -2163,6 +2194,12 @@ char *sachem_index_path(VarChar *name)
 
     if(index == NULL)
         return NULL;
+
+    /* the rows that the transaction has added and not yet written are to be counted as well */
+    SachemBatch *batch = find_batch(index);
+
+    if(batch != NULL)
+        flush_batch(index, batch);
 
     SachemMetaPage meta = read_meta_page(index, NULL);
     char *path = get_directory_path(&meta);
@@ -2649,7 +2686,7 @@ static double estimate_substructure(Relation index, VarChar *query, Oid search, 
     }
     last = { .index = InvalidOid };
 
-    SachemBatch *batch = find_batch(RelationGetRelid(index));
+    SachemBatch *batch = find_batch(index);
     SachemMetaPage meta;
 
     if((batch != NULL && batch->count > 0) || !try_read_meta_page(index, &meta, NULL))
@@ -2881,7 +2918,7 @@ Datum sachem_index_handler(PG_FUNCTION_ARGS)
         .ambuild = sachem_build,
         .ambuildempty = sachem_buildempty,
         .aminsert = sachem_insert,
-        .aminsertcleanup = sachem_insertcleanup,
+        .aminsertcleanup = NULL,
         .ambulkdelete = sachem_bulkdelete,
         .amvacuumcleanup = sachem_vacuumcleanup,
         .amcanreturn = sachem_canreturn,
