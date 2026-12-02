@@ -10,6 +10,7 @@ import java.nio.file.Paths;
 import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -19,15 +20,24 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.PostingsEnum;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.Bits;
 import org.openscience.cdk.exception.CDKException;
 import org.openscience.cdk.interfaces.IAtomContainer;
 import cz.iocb.sachem.fingerprint.IOCBFingerprint;
@@ -276,6 +286,75 @@ public class Searcher
     }
 
 
+    /* what the indexer has said about the molecules of rows, with the addresses of the rows */
+    public static class Messages
+    {
+        public final long[] tids;
+        public final String[] messages;
+
+        private Messages(long[] tids, String[] messages)
+        {
+            this.tids = tids;
+            this.messages = messages;
+        }
+    }
+
+
+    /*
+     * Lists what the indexer has said about the molecules of the rows that an index of an access method has: the
+     * warnings about indexed molecules and the errors of the molecules that the index leaves out.
+     */
+    public Messages messages() throws IOException
+    {
+        lock.readLock().lock();
+
+        try
+        {
+            ArrayList<Long> tids = new ArrayList<Long>();
+            ArrayList<String> messages = new ArrayList<String>();
+
+            for(LeafReaderContext context : getSearcher().getIndexReader().leaves())
+            {
+                LeafReader reader = context.reader();
+                Terms kinds = reader.terms(Settings.messageKindFieldName);
+
+                if(kinds == null)
+                    continue;
+
+                Bits live = reader.getLiveDocs();
+                StoredFields stored = reader.storedFields();
+                TermsEnum kind = kinds.iterator();
+
+                while(kind.next() != null)
+                {
+                    NumericDocValues values = DocValues.getNumeric(reader, Settings.tidFieldName);
+                    PostingsEnum docs = kind.postings(null, PostingsEnum.NONE);
+
+                    for(int doc = docs.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docs.nextDoc())
+                    {
+                        if(live != null && !live.get(doc) || !values.advanceExact(doc))
+                            continue;
+
+                        tids.add(values.longValue());
+                        messages.add(stored.document(doc).get(Settings.messageFieldName));
+                    }
+                }
+            }
+
+            long[] array = new long[tids.size()];
+
+            for(int i = 0; i < array.length; i++)
+                array[i] = tids.get(i);
+
+            return new Messages(array, messages.toArray(new String[0]));
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
+    }
+
+
     public int indexSize() throws IOException
     {
         lock.readLock().lock();
@@ -291,27 +370,30 @@ public class Searcher
     }
 
 
-    public SearchResult subsearch(byte[] molecule, int n, boolean sort, SearchMode searchMode, ChargeMode chargeMode,
-            IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
-            TautomerMode tautomerMode, long matchingLimit) throws IOException, CDKException, TimeoutException
+    /*
+     * Runs a query and returns the n best hits, all hits ordered from the best one, or all hits as they are found.
+     * The hits have the keys of their documents. An index of an access method can be asked for rows instead: the hits
+     * then have the identifiers that the documents of the rows keep, by which hits of one score are ordered, like in
+     * the other indexes, together with the addresses of the rows.
+     */
+    private SearchResult search(Query query, String name, int n, boolean sort, boolean rows) throws IOException
     {
-        SubstructureQuery query = new SubstructureQuery(Settings.substructureFieldName, new String(molecule),
-                searchMode, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
-                matchingLimit);
-
         if(n == 0)
-            return new SearchResult(query.name);
+            return new SearchResult(name);
+
+        String key = rows ? Settings.idFieldName : keyField;
+        String tid = rows ? Settings.tidFieldName : null;
 
         lock.readLock().lock();
 
         try
         {
             if(n >= 0)
-                return getSearcher().search(query, new TopResultCollectorManager(query.name, keyField, n));
+                return getSearcher().search(query, new TopResultCollectorManager(name, key, tid, n));
             else if(sort)
-                return getSearcher().search(query, new SortedResultCollectorManager(query.name, keyField));
+                return getSearcher().search(query, new SortedResultCollectorManager(name, key, tid));
             else
-                return getSearcher().search(query, new ResultCollectorManager(query.name, keyField));
+                return getSearcher().search(query, new ResultCollectorManager(name, key, tid));
         }
         finally
         {
@@ -320,31 +402,27 @@ public class Searcher
     }
 
 
+    public SearchResult subsearch(byte[] molecule, int n, boolean sort, SearchMode searchMode, ChargeMode chargeMode,
+            IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
+            TautomerMode tautomerMode, long matchingLimit, boolean rows)
+            throws IOException, CDKException, TimeoutException
+    {
+        SubstructureQuery query = new SubstructureQuery(Settings.substructureFieldName, new String(molecule),
+                searchMode, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
+                matchingLimit);
+
+        return search(query, query.name, n, sort, rows);
+    }
+
+
     public SearchResult simsearch(byte[] molecule, int n, boolean sort, float threshold, int depth,
-            AromaticityMode aromaticityMode, TautomerMode tautomerMode)
+            AromaticityMode aromaticityMode, TautomerMode tautomerMode, boolean rows)
             throws IOException, CDKException, TimeoutException
     {
         SimilarStructureQuery query = new SimilarStructureQuery(Settings.similarityFieldName, new String(molecule),
                 threshold, depth, aromaticityMode, tautomerMode);
 
-        if(n == 0)
-            return new SearchResult(query.name);
-
-        lock.readLock().lock();
-
-        try
-        {
-            if(n >= 0)
-                return getSearcher().search(query, new TopResultCollectorManager(query.name, keyField, n));
-            else if(sort)
-                return getSearcher().search(query, new SortedResultCollectorManager(query.name, keyField));
-            else
-                return getSearcher().search(query, new ResultCollectorManager(query.name, keyField));
-        }
-        finally
-        {
-            lock.readLock().unlock();
-        }
+        return search(query, query.name, n, sort, rows);
     }
 
 
@@ -371,7 +449,7 @@ public class Searcher
 
             try(DirectoryReader reader = DirectoryReader.open(memory))
             {
-                return createSearcher(reader, null).search(query, new ResultCollectorManager(name, Settings.idFieldName));
+                return createSearcher(reader, null).search(query, new ResultCollectorManager(name, Settings.idFieldName, null));
             }
         }
     }

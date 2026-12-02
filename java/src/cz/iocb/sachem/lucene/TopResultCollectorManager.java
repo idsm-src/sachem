@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexReaderContext;
 import org.apache.lucene.index.LeafReaderContext;
@@ -21,16 +20,18 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
 {
     private final String name;
     private final String keyField;
+    private final String tidField;
     private int limit;
     private int hits = 0;
     private Hit[] heap;
-    private ArrayList<Long> timeouted = new ArrayList<Long>();
+    private ArrayList<Hit> timeouted = new ArrayList<Hit>();
 
 
-    TopResultCollectorManager(String name, String keyField, int limit)
+    TopResultCollectorManager(String name, String keyField, String tidField, int limit)
     {
         this.name = name;
         this.keyField = keyField;
+        this.tidField = tidField;
         this.limit = limit;
     }
 
@@ -64,6 +65,7 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
                 return new LeafCollector()
                 {
                     NumericDocValues idField = DocValues.getNumeric(context.reader(), keyField);
+                    NumericDocValues tids = tidField != null ? DocValues.getNumeric(context.reader(), tidField) : null;
                     Scorable scorer = null;
 
                     @Override
@@ -77,19 +79,27 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
                     {
                         float score = scorer.score();
 
-                        idField.advanceExact(doc);
-                        long id = idField.longValue();
-
                         synchronized(TopResultCollectorManager.this)
                         {
+                            /* the key and the address of a hit are read only when the hit may get among the best ones */
+                            if(score != 0.0f && hits == limit && score < heap[0].score)
+                                return;
+
+                            long id = Hit.read(idField, doc);
+
+                            if(score != 0.0f && hits == limit && score == heap[0].score && id >= heap[0].key)
+                                return;
+
+                            long tid = Hit.read(tids, doc);
+
                             /* a target whose matching exceeded the iteration limit is reported apart, not ranked */
                             if(score == 0.0f)
                             {
-                                timeouted.add(id);
+                                timeouted.add(new Hit(id, tid, score));
                             }
                             else if(hits < limit)
                             {
-                                heap[hits] = new Hit(id, score);
+                                heap[hits] = new Hit(id, tid, score);
 
                                 int j = hits++;
 
@@ -112,6 +122,7 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
                                 Hit node = heap[0];
 
                                 node.key = id;
+                                node.tid = tid;
                                 node.score = score;
 
                                 int i = 0;
@@ -153,25 +164,34 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
     public SearchResult reduce(Collection<Collector> collectors) throws IOException
     {
         long ids[] = new long[hits + timeouted.size()];
+        long tids[] = tidField != null ? new long[hits + timeouted.size()] : null;
         float scores[] = new float[hits + timeouted.size()];
 
         /* an index without segments (of no compound) gives no leaf to collect, so the heap was never created */
         if(heap != null)
             Arrays.sort(heap, 0, hits, Hit.comparator);
-        Collections.sort(timeouted);
+        timeouted.sort((x, y) -> Long.compare(x.key, y.key));
 
         for(int i = 0; i < hits; i++)
         {
             ids[i] = heap[i].key;
+
+            if(tids != null)
+                tids[i] = heap[i].tid;
+
             scores[i] = heap[i].score;
         }
 
         for(int i = 0; i < timeouted.size(); i++)
         {
-            ids[hits + i] = timeouted.get(i);
+            ids[hits + i] = timeouted.get(i).key;
+
+            if(tids != null)
+                tids[hits + i] = timeouted.get(i).tid;
+
             scores[hits + i] = 0.0f;
         }
 
-        return new SearchResult(name, hits + timeouted.size(), ids, scores);
+        return new SearchResult(name, hits + timeouted.size(), ids, tids, scores);
     }
 }

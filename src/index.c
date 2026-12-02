@@ -7,6 +7,9 @@
  * every version of a row, like the entries of any other index of the database: a scan returns the addresses of all
  * versions matching its query and the database itself decides which of them the snapshot of the scan sees.
  *
+ * An index may include one more column of the table, of the type integer: the identifiers of the rows, which the
+ * search functions of the extension return for the rows they find in the index (INCLUDE (id)).
+ *
  * The rows that a statement adds to the table are collected into a batch, and the batch is written into the Lucene
  * files and committed there before the statement ends, or sooner when it grows large or when the transaction searches
  * the index meanwhile. The files so hold the documents of all rows that any transaction can see; those of the rows of a
@@ -26,11 +29,14 @@
 #include <access/amapi.h>
 #include <access/generic_xlog.h>
 #include <access/genam.h>
+#include <access/relation.h>
 #include <access/reloptions.h>
 #include <access/relscan.h>
+#include <access/table.h>
 #include <access/tableam.h>
 #include <access/xact.h>
 #include <access/xlog.h>
+#include <catalog/pg_class.h>
 #include <catalog/namespace.h>
 #include <catalog/pg_type.h>
 #include <catalog/index.h>
@@ -38,6 +44,7 @@
 #include <executor/executor.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
+#include <nodes/miscnodes.h>
 #include <nodes/pathnodes.h>
 #include <nodes/supportnodes.h>
 #include <optimizer/optimizer.h>
@@ -47,6 +54,10 @@
 #include <storage/bufpage.h>
 #include <storage/fd.h>
 #include <storage/lmgr.h>
+#include <utils/acl.h>
+#include <utils/regproc.h>
+#include <utils/tuplestore.h>
+#include <utils/varlena.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
@@ -124,6 +135,7 @@ SachemOptions;
 typedef struct
 {
     jobject indexer;
+    bool identifiers;       /* the index includes the identifiers of the rows */
     MemoryContext context;  /* reset after every row */
     double indexed;
     uint64 warnings;
@@ -136,6 +148,7 @@ SachemBuild;
 typedef struct
 {
     int64 key;
+    int64 id;
     SubTransactionId subtransaction;
     Size length;
     char *molfile;
@@ -399,6 +412,25 @@ static void report_messages(Relation index, uint64 warnings, uint64 errors)
 }
 
 
+/*
+ * Tells whether an index includes the identifiers of its rows, and refuses what else an index could include.
+ */
+static bool has_identifiers(Relation index)
+{
+    TupleDesc desc = RelationGetDescr(index);
+
+    if(desc->natts == 1)
+        return false;
+
+    if(desc->natts > 2 || TupleDescAttr(desc, 1)->atttypid != INT4OID)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("access method \"sachem\" supports one included column, of the type integer"),
+                errhint("The included column gives the identifiers that the search functions return for the found rows.")));
+
+    return true;
+}
+
+
 static void build_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull, bool tupleIsAlive, void *data)
 {
     SachemBuild *state = (SachemBuild *) data;
@@ -410,7 +442,9 @@ static void build_callback(Relation index, ItemPointer tid, Datum *values, bool 
     MemoryContext old = MemoryContextSwitchTo(state->context);
 
     struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
-    VarChar *message = indexer_add(state->indexer, tid_to_key(tid), VARDATA_ANY(molfile), VARSIZE_ANY_EXHDR(molfile));
+    int64 id = state->identifiers && !isnull[1] ? DatumGetInt32(values[1]) : INDEXER_NO_ID;
+
+    VarChar *message = indexer_add(state->indexer, tid_to_key(tid), id, VARDATA_ANY(molfile), VARSIZE_ANY_EXHDR(molfile));
 
     state->indexed++;
 
@@ -441,7 +475,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
     uint64 directory = create_directory();
     char *path = get_directory_path(directory);
 
-    SachemBuild state = { .indexer = NULL, .indexed = 0, .warnings = 0, .errors = 0 };
+    SachemBuild state = { .indexer = NULL, .identifiers = has_identifiers(index), .indexed = 0, .warnings = 0, .errors = 0 };
     state.context = AllocSetContextCreate(CurrentMemoryContext, "sachem index build", ALLOCSET_DEFAULT_SIZES);
 
     jobject volatile indexer = NULL;
@@ -583,7 +617,7 @@ static void flush_batch(Relation index, SachemBatch *batch)
             CHECK_FOR_INTERRUPTS();
 
             SachemRow *row = &batch->rows[i];
-            VarChar *message = indexer_add(indexer, row->key, row->molfile, row->length);
+            VarChar *message = indexer_add(indexer, row->key, row->id, row->molfile, row->length);
 
             if(unlikely(message != NULL))
             {
@@ -650,6 +684,7 @@ static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPoint
 
     SachemRow *row = &batch->rows[batch->count++];
     row->key = tid_to_key(tid);
+    row->id = RelationGetDescr(index)->natts == 2 && !isnull[1] ? DatumGetInt32(values[1]) : INDEXER_NO_ID;
     row->subtransaction = GetCurrentSubTransactionId();
     row->length = VARSIZE_ANY_EXHDR(molfile);
     row->molfile = (char *) MemoryContextAlloc(batch->context, Max(row->length, 1));
@@ -969,7 +1004,7 @@ static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *co
                     DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
                     DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
                     DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
-                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)));
+                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), false);
         }
         else if(key->sk_strategy == SIMILARITY_STRATEGY)
         {
@@ -979,7 +1014,7 @@ static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *co
             check_similarity_arguments(threshold, radius);
 
             handler = lucene_simsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false, threshold, radius,
-                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)));
+                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)), false);
         }
         else
         {
@@ -1048,16 +1083,16 @@ static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uin
  * outlives the call, and it is returned in the order of the addresses, by which the rows lie in the table. A scan of
  * several conditions returns the rows that the searches of all of them find.
  */
-static void search(IndexScanDesc scan, SachemScan *state)
+/*
+ * Gives the searcher of an index for a search by the given snapshot, with the files as they are now.
+ *
+ * The files that the backend had open may hold the address of a row that was removed since, and that another row has
+ * got: such a row is one that a snapshot of a query does not see, whereas other snapshots might.
+ */
+static jobject open_searcher(Relation index, Snapshot snapshot)
 {
-    Relation index = scan->indexRelation;
-
-    /*
-     * The files that the backend has open may hold the address of a row that was removed since, and that another row
-     * has got: such a row is one that a snapshot of a query does not see, whereas other snapshots might.
-     */
-    if(unlikely(!IsMVCCSnapshot(scan->xs_snapshot)))
-        elog(ERROR, "access method \"sachem\" supports only scans by the snapshots of queries");
+    if(unlikely(!IsMVCCSnapshot(snapshot)))
+        elog(ERROR, "access method \"sachem\" supports only searches by the snapshots of queries");
 
     /* the rows that the transaction has added and not yet written have to be found as well */
     SachemBatch *batch = find_batch(RelationGetRelid(index));
@@ -1067,6 +1102,17 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     SachemMetaPage meta = read_meta_page(index);
     SachemOptions options = get_options(index);
+    char *path = get_directory_path(meta.directory);
+
+    check_files(index, path);
+
+    return lucene_open(get_directory_name(meta.directory), path, options.threads, true, meta.generation);
+}
+
+
+static void search(IndexScanDesc scan, SachemScan *state)
+{
+    Relation index = scan->indexRelation;
 
     pgstat_count_index_scan(index);
 
@@ -1076,10 +1122,6 @@ static void search(IndexScanDesc scan, SachemScan *state)
     #endif
 
     MemoryContext old = MemoryContextSwitchTo(state->context);
-
-    char *path = get_directory_path(meta.directory);
-
-    check_files(index, path);
 
     int64 *keys = NULL;
     uint64 count = 0;
@@ -1091,7 +1133,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     if(!empty)
     {
-        jobject lucene = lucene_open(get_directory_name(meta.directory), path, options.threads, true, meta.generation);
+        jobject lucene = open_searcher(index, scan->xs_snapshot);
 
         PG_TRY();
         {
@@ -1153,6 +1195,366 @@ static bool sachem_gettuple(IndexScanDesc scan, ScanDirection direction)
 }
 
 
+/*
+ * Opens the index of the access method that a name denotes, as the name can be written in a query: with a schema or
+ * found by the search_path. Returns NULL when the name denotes no such index. The functions that read an index by its
+ * name tell what its table holds, so their caller has to have the privilege to read the table.
+ */
+static Relation open_named_index(VarChar *name)
+{
+    ErrorSaveContext context = { T_ErrorSaveContext };
+    List *names = stringToQualifiedNameList(text_to_cstring(name), (Node *) &context);
+
+    if(names == NIL || list_length(names) > 2)
+        return NULL;
+
+    Oid oid = RangeVarGetRelid(makeRangeVarFromNameList(names), AccessShareLock, true);
+
+    if(!OidIsValid(oid))
+        return NULL;
+
+    Relation index = relation_open(oid, NoLock);
+
+    if(index->rd_rel->relkind != RELKIND_INDEX || index->rd_indam->ambuild != sachem_build)
+    {
+        relation_close(index, AccessShareLock);
+        return NULL;
+    }
+
+    Oid table = index->rd_index->indrelid;
+    AclResult result = pg_class_aclcheck(table, GetUserId(), ACL_SELECT);
+
+    if(result != ACLCHECK_OK)
+        aclcheck_error(result, OBJECT_TABLE, get_rel_name(table));
+
+    if(!index->rd_index->indisvalid)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("index \"%s\" is not valid", RelationGetRelationName(index))));
+
+    return index;
+}
+
+
+jobject sachem_index_searcher(VarChar *name)
+{
+    Relation index = open_named_index(name);
+
+    if(index == NULL)
+        return NULL;
+
+    jobject lucene = open_searcher(index, GetActiveSnapshot());
+
+    relation_close(index, NoLock);
+
+    return lucene;
+}
+
+
+char *sachem_index_path(VarChar *name)
+{
+    Relation index = open_named_index(name);
+
+    if(index == NULL)
+        return NULL;
+
+    char *path = get_directory_path(read_meta_page(index).directory);
+
+    check_files(index, path);
+    relation_close(index, NoLock);
+
+    return path;
+}
+
+
+/* a search of the searcher of an index, for the given number of the best rows or for all of them */
+typedef jobject (*SearchCall)(jobject lucene, int32 topn, bool sort, void *arguments);
+
+
+static SearchRow *call_search(jobject lucene, SearchCall call, void *arguments, int32 topn, bool sort, uint64 *count)
+{
+    jobject volatile handler = NULL;
+    SearchRow *volatile rows = NULL;
+
+    PG_TRY();
+    {
+        handler = call(lucene, topn, sort, arguments);
+        rows = lucene_result_rows(handler, count);
+
+        JavaDeleteRef(handler);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return rows;
+}
+
+
+/*
+ * Searches an index for a search function, which returns the identifiers of the found rows with the scores: all of
+ * them, in any order or ordered from the best one, or the given number of the best ones.
+ *
+ * The index has the documents of all versions of the rows, so the rows that the search finds are looked up in the
+ * table, which tells whether the snapshot of the query sees them, and the identifiers are taken from there. For the
+ * best rows the index is so asked for more of them than are to be returned, and for still more when too many of them
+ * turn out not to be seen. Rows of the same score are ordered by the identifiers that the index keeps for them.
+ */
+static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, int32 topn, bool sort, SearchCall call,
+        void *arguments)
+{
+    if(RelationGetDescr(index)->natts < 2)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                errmsg("index \"%s\" does not include the identifiers of its rows", RelationGetRelationName(index)),
+                errhint("The search functions return the values of the column that an index includes: "
+                        "CREATE INDEX ... USING sachem (molecules) INCLUDE (identifiers).")));
+
+    if(topn == 0)
+        return;
+
+    AttrNumber column = index->rd_index->indkey.values[1];
+    Snapshot snapshot = GetActiveSnapshot();
+    jobject lucene = open_searcher(index, snapshot);
+
+    Relation table = table_open(index->rd_index->indrelid, AccessShareLock);
+    TupleTableSlot *slot = table_slot_create(table, NULL);
+
+    #if PG_VERSION_NUM >= 190000
+    IndexFetchTableData *fetch = table_index_fetch_begin(table, SO_NONE);
+    #else
+    IndexFetchTableData *fetch = table_index_fetch_begin(table);
+    #endif
+
+    MemoryContext context = AllocSetContextCreate(CurrentMemoryContext, "sachem index search", ALLOCSET_DEFAULT_SIZES);
+    MemoryContext old = MemoryContextSwitchTo(context);
+
+    int64 limit = topn > 0 ? (int64) topn + Max(topn, 64) : -1;
+
+    PG_TRY();
+    {
+        while(true)
+        {
+            uint64 count;
+            SearchRow *rows = call_search(lucene, call, arguments, (int32) Min(limit, INT_MAX), sort, &count);
+            int64 ranked = 0;
+            int32 stored = 0;
+
+            for(uint64 i = 0; i < count && (topn < 0 || stored < topn); i++)
+            {
+                CHECK_FOR_INTERRUPTS();
+
+                ItemPointerData tid;
+                key_to_tid(rows[i].tid, &tid);
+
+                /* a zero score marks a target whose matching exceeded the iteration limit */
+                if(unlikely(rows[i].score == 0))
+                {
+                    elog(NOTICE, "isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'",
+                            ItemPointerGetBlockNumber(&tid), ItemPointerGetOffsetNumber(&tid), RelationGetRelationName(index));
+                    continue;
+                }
+
+                ranked++;
+
+                bool again = false;
+                bool dead = false;
+
+                if(!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
+                    continue;
+
+                bool isnull;
+                Datum id = slot_getattr(slot, column, &isnull);
+
+                if(isnull)
+                    continue;
+
+                tuplestore_putvalues(store, desc, (Datum[]) { id, Float4GetDatum(rows[i].score) }, (bool[]) { false, false });
+                stored++;
+            }
+
+            /* done with all rows, with enough of the best ones, or when the index has no more rows to give */
+            if(topn < 0 || stored == topn || ranked < limit || limit >= INT_MAX)
+                break;
+
+            tuplestore_clear(store);
+            MemoryContextReset(context);
+
+            limit *= 4;
+        }
+    }
+    PG_FINALLY();
+    {
+        lucene_free(lucene);
+    }
+    PG_END_TRY();
+
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(context);
+
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    table_close(table, NoLock);
+}
+
+
+typedef struct
+{
+    VarChar *query;
+    Oid search;
+    Oid charge;
+    Oid isotope;
+    Oid radical;
+    Oid stereo;
+    Oid aromaticity;
+    Oid tautomers;
+    int64 matchingLimit;
+}
+SubstructureArguments;
+
+
+typedef struct
+{
+    VarChar *query;
+    float4 threshold;
+    int32 radius;
+    Oid aromaticity;
+    Oid tautomers;
+}
+SimilarityArguments;
+
+
+static jobject call_subsearch(jobject lucene, int32 topn, bool sort, void *arguments)
+{
+    SubstructureArguments *args = (SubstructureArguments *) arguments;
+
+    return lucene_subsearch(lucene, args->query, topn, sort, args->search, args->charge, args->isotope, args->radical,
+            args->stereo, args->aromaticity, args->tautomers, args->matchingLimit, true);
+}
+
+
+static jobject call_simsearch(jobject lucene, int32 topn, bool sort, void *arguments)
+{
+    SimilarityArguments *args = (SimilarityArguments *) arguments;
+
+    return lucene_simsearch(lucene, args->query, topn, sort, args->threshold, args->radius, args->aromaticity,
+            args->tautomers, true);
+}
+
+
+bool sachem_index_subsearch(VarChar *name, Tuplestorestate *store, TupleDesc desc, VarChar *query, int32 topn, bool sort,
+        Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    Relation index = open_named_index(name);
+
+    if(index == NULL)
+        return false;
+
+    SubstructureArguments arguments = { query, search, charge, isotope, radical, stereo, aromaticity, tautomers, matchingLimit };
+
+    search_rows(index, store, desc, topn, sort, call_subsearch, &arguments);
+    relation_close(index, NoLock);
+
+    return true;
+}
+
+
+bool sachem_index_simsearch(VarChar *name, Tuplestorestate *store, TupleDesc desc, VarChar *query, int32 topn, bool sort,
+        float4 threshold, int32 radius, Oid aromaticity, Oid tautomers)
+{
+    Relation index = open_named_index(name);
+
+    if(index == NULL)
+        return false;
+
+    SimilarityArguments arguments = { query, threshold, radius, aromaticity, tautomers };
+
+    search_rows(index, store, desc, topn, sort, call_simsearch, &arguments);
+    relation_close(index, NoLock);
+
+    return true;
+}
+
+
+/*
+ * index_messages(index) lists what the indexer has said about the molecules of the rows that an index of the access
+ * method has and that the query sees: the warnings about indexed molecules and the reasons why the others are left out.
+ * A row comes with its identifier, when the index includes the identifiers, and with its address in the table.
+ */
+PG_FUNCTION_INFO_V1(sachem_index_messages);
+Datum sachem_index_messages(PG_FUNCTION_ARGS)
+{
+    VarChar *name = PG_GETARG_VARCHAR_P(0);
+
+    TupleDesc desc;
+    Tuplestorestate *store = init_result_store(fcinfo, &desc);
+
+    Relation index = open_named_index(name);
+
+    if(index == NULL)
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+                errmsg("\"%s\" is not an index of access method \"sachem\"", text_to_cstring(name))));
+
+    AttrNumber column = RelationGetDescr(index)->natts == 2 ? index->rd_index->indkey.values[1] : InvalidAttrNumber;
+    Snapshot snapshot = GetActiveSnapshot();
+    jobject lucene = open_searcher(index, snapshot);
+
+    IndexMessage *messages;
+    uint64 count;
+
+    PG_TRY();
+    {
+        messages = lucene_messages(lucene, &count);
+    }
+    PG_FINALLY();
+    {
+        lucene_free(lucene);
+    }
+    PG_END_TRY();
+
+    Relation table = table_open(index->rd_index->indrelid, AccessShareLock);
+    TupleTableSlot *slot = table_slot_create(table, NULL);
+
+    #if PG_VERSION_NUM >= 190000
+    IndexFetchTableData *fetch = table_index_fetch_begin(table, SO_NONE);
+    #else
+    IndexFetchTableData *fetch = table_index_fetch_begin(table);
+    #endif
+
+    for(uint64 i = 0; i < count; i++)
+    {
+        CHECK_FOR_INTERRUPTS();
+
+        ItemPointerData tid;
+        key_to_tid(messages[i].tid, &tid);
+
+        ItemPointerData address = tid;
+        bool again = false;
+        bool dead = false;
+
+        if(!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
+            continue;
+
+        Datum values[3] = { (Datum) 0, ItemPointerGetDatum(&address), CStringGetTextDatum(messages[i].message) };
+        bool nulls[3] = { true, false, false };
+
+        if(column != InvalidAttrNumber)
+            values[0] = slot_getattr(slot, column, &nulls[0]);
+
+        tuplestore_putvalues(store, desc, values, nulls);
+    }
+
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    table_close(table, NoLock);
+    relation_close(index, NoLock);
+
+    return (Datum) 0;
+}
+
+
 PG_FUNCTION_INFO_V1(sachem_index_handler);
 Datum sachem_index_handler(PG_FUNCTION_ARGS)
 {
@@ -1175,7 +1577,7 @@ Datum sachem_index_handler(PG_FUNCTION_ARGS)
         .ampredlocks = false,
         .amcanparallel = false,
         .amcanbuildparallel = false,
-        .amcaninclude = false,
+        .amcaninclude = true,
         .amusemaintenanceworkmem = false,
         .amsummarizing = false,
         .amparallelvacuumoptions = VACUUM_OPTION_NO_PARALLEL,

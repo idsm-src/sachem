@@ -42,3 +42,13 @@ CREATE FUNCTION "query_support"(internal) RETURNS internal AS 'MODULE_PATHNAME',
 
 CREATE FUNCTION "has_substructure"(molecule text, query varchar, search_mode search_mode = 'SUBSTRUCTURE', charge_mode charge_mode = 'DEFAULT_AS_ANY', isotope_mode isotope_mode = 'IGNORE', radical_mode radical_mode = 'IGNORE', stereo_mode stereo_mode = 'IGNORE', aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE', matching_limit bigint = 0) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_has_substructure' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000 SUPPORT "query_support";
 CREATE FUNCTION "is_similar"(molecule text, query varchar, threshold float4 = 0.85, radius int = 1, aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE') RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_is_similar' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000 SUPPORT "query_support";
+
+-- An index may include the column of the identifiers of its rows, CREATE INDEX ... USING sachem (molfile) INCLUDE (id).
+-- The functions substructure_search, similarity_search, index_size and segments then take its name as well, written as
+-- in a query (with a schema, or found by the search_path), unless an index of the configuration has that name: the
+-- search functions return the identifiers of the rows that the query sees.
+--
+-- index_messages(index) lists what the indexer has said about the molecules of the rows of such an index: the warnings
+-- about indexed molecules and the reasons why the others are left out, with the identifiers and the addresses of the
+-- rows. Like the search functions, it requires the privilege to read the table.
+CREATE FUNCTION "index_messages"(varchar) RETURNS TABLE (compound int, address tid, message varchar) AS 'MODULE_PATHNAME', 'sachem_index_messages' LANGUAGE C STABLE STRICT PARALLEL RESTRICTED;

@@ -5,6 +5,10 @@
 #include "java.h"
 
 
+/* the identifier of a row that has none, and of every compound of an index of the configuration (its key is one) */
+#define INDEXER_NO_ID   PG_INT64_MIN
+
+
 /* a molecule whose document could not be created, with what the indexer says about it */
 typedef struct
 {
@@ -22,7 +26,7 @@ jobject indexer_init(void);
 void indexer_terminate(jobject indexer);
 void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
 void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
-VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length);
+VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
 void indexer_commit(jobject indexer, bool optimize);

@@ -8,8 +8,14 @@ class Settings
     static final String idFieldName = "id";
     static final String tidFieldName = "tid";
 
-    /* what the indexer says about the molecule of a row, kept in the indexes of an access method */
+    /*
+     * What the indexer says about the molecule of a row, kept in the indexes of an access method, with the kind of the
+     * message, which is searched for: a warning about an indexed molecule, or an error of a molecule that is left out.
+     */
     static final String messageFieldName = "message";
+    static final String messageKindFieldName = "message_kind";
+    static final String warningKind = "warning";
+    static final String errorKind = "error";
 
     static final String substructureFieldName = "mol_sub";
     static final String similarityFieldName = "mol_sim";

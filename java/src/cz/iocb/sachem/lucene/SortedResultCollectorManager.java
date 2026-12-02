@@ -20,13 +20,15 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
 {
     private final String name;
     private final String keyField;
+    private final String tidField;
     private final List<Hit> results;
 
 
-    SortedResultCollectorManager(String name, String keyField)
+    SortedResultCollectorManager(String name, String keyField, String tidField)
     {
         this.name = name;
         this.keyField = keyField;
+        this.tidField = tidField;
         results = Collections.synchronizedList(new ArrayList<Hit>());
     }
 
@@ -42,6 +44,7 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
                 return new LeafCollector()
                 {
                     NumericDocValues idField = DocValues.getNumeric(context.reader(), keyField);
+                    NumericDocValues tids = tidField != null ? DocValues.getNumeric(context.reader(), tidField) : null;
                     Scorable scorer = null;
 
                     @Override
@@ -53,9 +56,7 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
                     @Override
                     public void collect(int doc) throws IOException
                     {
-                        idField.advanceExact(doc);
-
-                        results.add(new Hit(idField.longValue(), scorer.score()));
+                        results.add(new Hit(Hit.read(idField, doc), Hit.read(tids, doc), scorer.score()));
                     }
                 };
             }
@@ -73,6 +74,7 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
     public SearchResult reduce(Collection<Collector> collectors) throws IOException
     {
         long ids[] = new long[results.size()];
+        long tids[] = tidField != null ? new long[results.size()] : null;
         float scores[] = new float[results.size()];
 
         Collections.sort(results, Hit.comparator);
@@ -82,9 +84,13 @@ public class SortedResultCollectorManager implements CollectorManager<Collector,
             Hit node = results.get(i);
 
             ids[i] = node.key;
+
+            if(tids != null)
+                tids[i] = node.tid;
+
             scores[i] = node.score;
         }
 
-        return new SearchResult(name, results.size(), ids, scores);
+        return new SearchResult(name, results.size(), ids, tids, scores);
     }
 }

@@ -4,6 +4,7 @@
 #include <executor/spi.h>
 #include <utils/memutils.h>
 #include <funcapi.h>
+#include "index.h"
 #include "java.h"
 #include "sachem.h"
 
@@ -118,7 +119,14 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
     lucene_info_init();
 
 
-    int32 version = get_index_config(configQueryPlan, index).version;
+    /* a name that the configuration does not have is taken for the name of an index of the access method */
+    IndexConfig config;
+    char *path;
+
+    if(find_index_config(configQueryPlan, index, &config))
+        path = get_index_path(text_to_cstring(index), config.version);
+    else if((path = sachem_index_path(index)) == NULL)
+        raise_missing_index(index);
 
 
     jstring volatile folder = NULL;
@@ -130,7 +138,7 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
 
     PG_TRY();
     {
-        folder = (*env)->NewStringUTF(env, get_index_path(text_to_cstring(index), version));
+        folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
         infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getSegmentInfosMethod, folder);

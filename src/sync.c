@@ -361,7 +361,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
                 Datum molfile = SPI_get_value(tuptable->vals[i], tuptable->tupdesc, 2);
 
                 VarChar *data = DatumGetVarCharP(molfile);
-                VarChar *message = indexer_add(indexer, DatumGetInt32(id), VARDATA(data), VARSIZE(data) - VARHDRSZ);
+                VarChar *message = indexer_add(indexer, DatumGetInt32(id), INDEXER_NO_ID, VARDATA(data), VARSIZE(data) - VARHDRSZ);
 
                 if((Pointer) data != DatumGetPointer(molfile))
                     pfree(data);

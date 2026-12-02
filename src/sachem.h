@@ -73,7 +73,11 @@ typedef struct
 IndexConfig;
 
 
-static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
+/*
+ * Reads the configuration of the index of a name. Returns false when the configuration has no index of that name, which
+ * may then be the name of an index of the access method.
+ */
+static inline bool find_index_config(SPIPlanPtr plan, VarChar *index, IndexConfig *result)
 {
     if(unlikely(SPI_connect() != SPI_OK_CONNECT))
         elog(ERROR, "%s: SPI_connect() failed", __func__);
@@ -81,8 +85,11 @@ static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
     if(unlikely(SPI_execute_plan(plan, (Datum[]) { PointerGetDatum(index) }, NULL, true, 0) != SPI_OK_SELECT))
         elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
 
-    if(unlikely(SPI_processed == 0))
-        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("index \"%s\" does not exist", text_to_cstring(index))));
+    if(SPI_processed == 0)
+    {
+        SPI_finish();
+        return false;
+    }
 
     if(unlikely(SPI_processed != 1 || SPI_tuptable == NULL || SPI_tuptable->tupdesc->natts != 3))
         elog(ERROR, "%s: SPI_execute_plan() failed", __func__);
@@ -105,7 +112,15 @@ static inline IndexConfig get_index_config(SPIPlanPtr plan, VarChar *index)
                 errhint("A database restored from a dump has no files of its indexes, and sachem.cleanup removes the old versions "
                         "of an index that a long statement may still read; sachem.sync_data builds a missing index anew.")));
 
-    return config;
+    *result = config;
+
+    return true;
+}
+
+
+static inline void raise_missing_index(VarChar *index)
+{
+    ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("index \"%s\" does not exist", text_to_cstring(index))));
 }
 
 

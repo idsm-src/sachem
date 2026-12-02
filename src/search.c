@@ -7,6 +7,7 @@
 #include <funcapi.h>
 #include <math.h>
 #include "enum.h"
+#include "index.h"
 #include "java.h"
 #include "sachem.h"
 #include "search.h"
@@ -63,9 +64,13 @@ static jmethodID simsearchMethod;
 static jmethodID submatchMethod;
 static jmethodID simmatchMethod;
 static jmethodID similarityMethod;
+static jmethodID messagesMethod;
+static jfieldID messageTidsField;
+static jfieldID messageTextsField;
 static jfieldID nameField;
 static jfieldID lengthField;
 static jfieldID idsField;
+static jfieldID tidsField;
 static jfieldID scoresField;
 
 
@@ -171,10 +176,10 @@ void lucene_search_init(void)
     indexSizeMethod = (*env)->GetMethodID(env, searcherClass, "indexSize", "()I");
     java_check_exception(__func__);
 
-    subsearchMethod = (*env)->GetMethodID(env, searcherClass, "subsearch", "([BIZLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;J)Lcz/iocb/sachem/lucene/SearchResult;");
+    subsearchMethod = (*env)->GetMethodID(env, searcherClass, "subsearch", "([BIZLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;JZ)Lcz/iocb/sachem/lucene/SearchResult;");
     java_check_exception(__func__);
 
-    simsearchMethod = (*env)->GetMethodID(env, searcherClass, "simsearch", "([BIZFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;)Lcz/iocb/sachem/lucene/SearchResult;");
+    simsearchMethod = (*env)->GetMethodID(env, searcherClass, "simsearch", "([BIZFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;Z)Lcz/iocb/sachem/lucene/SearchResult;");
     java_check_exception(__func__);
 
     submatchMethod = (*env)->GetStaticMethodID(env, searcherClass, "submatch", "([B[BLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;J)Lcz/iocb/sachem/lucene/SearchResult;");
@@ -185,6 +190,20 @@ void lucene_search_init(void)
 
     similarityMethod = (*env)->GetStaticMethodID(env, searcherClass, "similarity", "([B[BILcz/iocb/sachem/molecule/AromaticityMode;)F");
     java_check_exception(__func__);
+
+    messagesMethod = (*env)->GetMethodID(env, searcherClass, "messages", "()Lcz/iocb/sachem/lucene/Searcher$Messages;");
+    java_check_exception(__func__);
+
+    jclass messagesClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Searcher$Messages");
+    java_check_exception(__func__);
+
+    messageTidsField = (*env)->GetFieldID(env, messagesClass, "tids", "[J");
+    java_check_exception(__func__);
+
+    messageTextsField = (*env)->GetFieldID(env, messagesClass, "messages", "[Ljava/lang/String;");
+    java_check_exception(__func__);
+
+    JavaDeleteRef(messagesClass);
 
     jclass settingsClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Settings");
     java_check_exception(__func__);
@@ -205,6 +224,9 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     idsField = (*env)->GetFieldID(env, resultClass, "ids", "[J");
+    java_check_exception(__func__);
+
+    tidsField = (*env)->GetFieldID(env, resultClass, "tids", "[J");
     java_check_exception(__func__);
 
     scoresField = (*env)->GetFieldID(env, resultClass, "scores", "[F");
@@ -257,11 +279,19 @@ jobject lucene_open(const char *indexName, const char *path, int32 threads, bool
 }
 
 
+/*
+ * The searcher of the index of the configuration that has the given name; NULL when there is none, as the name may be
+ * that of an index of the access method.
+ */
 static jobject lucene_get(VarChar *index)
 {
     lucene_search_init();
 
-    IndexConfig config = get_index_config(configQueryPlan, index);
+    IndexConfig config;
+
+    if(!find_index_config(configQueryPlan, index, &config))
+        return NULL;
+
     char *indexName = text_to_cstring(index);
 
     return lucene_open(indexName, get_index_path(indexName, config.version), config.threads, false, 0);
@@ -274,7 +304,7 @@ void lucene_free(jobject lucene)
 }
 
 
-static int32 lucene_index_size(jobject lucene)
+int32 lucene_index_size(jobject lucene)
 {
     int32 size = (*env)->CallIntMethod(env, lucene, indexSizeMethod);
     java_check_exception(__func__);
@@ -336,7 +366,7 @@ static char *take_exception_message(jclass exceptionClass)
  * holds outlives the call: a function returning a row per call would hold the arrays of the results until its last
  * row, which an executor stopping early (LIMIT, an error) never asks for.
  */
-static Tuplestorestate *init_result_store(FunctionCallInfo fcinfo, TupleDesc *desc)
+Tuplestorestate *init_result_store(FunctionCallInfo fcinfo, TupleDesc *desc)
 {
     ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
@@ -527,6 +557,150 @@ int64 *lucene_result_keys(jobject handler, const char *indexName, uint64 *count)
 
 
 /*
+ * Lists what the indexer has said about the molecules of the rows that an index of the access method has; the array
+ * and the messages are allocated in the current memory context.
+ */
+IndexMessage *lucene_messages(jobject lucene, uint64 *count)
+{
+    jobject volatile result = NULL;
+    jlongArray volatile tidsArray = NULL;
+    jobjectArray volatile textsArray = NULL;
+    jstring volatile text = NULL;
+    IndexMessage *volatile messages = NULL;
+
+    PG_TRY();
+    {
+        result = (*env)->CallObjectMethod(env, lucene, messagesMethod);
+        java_check_exception(__func__);
+
+        tidsArray = (jlongArray) (*env)->GetObjectField(env, result, messageTidsField);
+        textsArray = (jobjectArray) (*env)->GetObjectField(env, result, messageTextsField);
+
+        jsize length = (*env)->GetArrayLength(env, tidsArray);
+
+        messages = (IndexMessage *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(length, 1) * sizeof(IndexMessage));
+
+        for(jsize i = 0; i < length; i++)
+        {
+            jlong tid;
+            (*env)->GetLongArrayRegion(env, tidsArray, i, 1, &tid);
+
+            text = (jstring) (*env)->GetObjectArrayElement(env, textsArray, i);
+            java_check_exception(__func__);
+
+            const char *mstr = text != NULL ? (*env)->GetStringUTFChars(env, text, NULL) : NULL;
+
+            messages[i].tid = tid;
+            messages[i].message = pstrdup(mstr != NULL ? mstr : "unknown error");
+
+            if(mstr != NULL)
+                (*env)->ReleaseStringUTFChars(env, text, mstr);
+            else
+                (*env)->ExceptionClear(env);
+
+            JavaDeleteRef(text);
+        }
+
+        *count = length;
+
+        JavaDeleteRef(tidsArray);
+        JavaDeleteRef(textsArray);
+        JavaDeleteRef(result);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(text);
+        JavaDeleteRef(tidsArray);
+        JavaDeleteRef(textsArray);
+        JavaDeleteRef(result);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return messages;
+}
+
+
+/*
+ * Copies the rows that a search of an index of the access method has found, asked for rows, into an array of the
+ * current memory context, in the order of the result. A row has the identifier that the index keeps for it
+ * (PG_INT64_MIN when it keeps none), its address and the score, which is zero for a target whose matching exceeded
+ * the iteration limit.
+ */
+SearchRow *lucene_result_rows(jobject handler, uint64 *count)
+{
+    jlongArray volatile idsArray = NULL;
+    jlongArray volatile tidsArray = NULL;
+    jfloatArray volatile scoresArray = NULL;
+    SearchRow *volatile rows = NULL;
+
+    PG_TRY();
+    {
+        idsArray = (jlongArray) (*env)->GetObjectField(env, handler, idsField);
+        tidsArray = (jlongArray) (*env)->GetObjectField(env, handler, tidsField);
+        scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
+        jint length = (*env)->GetIntField(env, handler, lengthField);
+        java_check_exception(__func__);
+
+        if(unlikely(tidsArray == NULL || length > (*env)->GetArrayLength(env, idsArray) ||
+                length > (*env)->GetArrayLength(env, tidsArray) || length > (*env)->GetArrayLength(env, scoresArray)))
+            elog(ERROR, "%s: inconsistent search result", __func__);
+
+        rows = (SearchRow *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(length, 1) * sizeof(SearchRow));
+
+        jlong *ids = (*env)->GetLongArrayElements(env, idsArray, NULL);
+        jlong *tids = (*env)->GetLongArrayElements(env, tidsArray, NULL);
+        jfloat *scores = (*env)->GetFloatArrayElements(env, scoresArray, NULL);
+
+        if(likely(ids != NULL && tids != NULL && scores != NULL))
+        {
+            for(int i = 0; i < length; i++)
+            {
+                rows[i].id = ids[i];
+                rows[i].tid = tids[i];
+                rows[i].score = scores[i];
+            }
+        }
+
+        bool failed = ids == NULL || tids == NULL || scores == NULL;
+
+        if(ids != NULL)
+            (*env)->ReleaseLongArrayElements(env, idsArray, ids, JNI_ABORT);
+
+        if(tids != NULL)
+            (*env)->ReleaseLongArrayElements(env, tidsArray, tids, JNI_ABORT);
+
+        if(scores != NULL)
+            (*env)->ReleaseFloatArrayElements(env, scoresArray, scores, JNI_ABORT);
+
+        if(unlikely(failed))
+        {
+            java_check_exception(__func__);
+            elog(ERROR, "out of memory");
+        }
+
+        *count = length;
+
+        JavaDeleteRef(idsArray);
+        JavaDeleteRef(tidsArray);
+        JavaDeleteRef(scoresArray);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(idsArray);
+        JavaDeleteRef(tidsArray);
+        JavaDeleteRef(scoresArray);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return rows;
+}
+
+
+/*
  * The index keeps the similarity fingerprints of the radii up to maxSimilarityRadius only, and no threshold up to 0 or
  * over 1 selects anything meaningful (a zero score marks a target whose matching exceeded the iteration limit).
  */
@@ -558,7 +732,8 @@ static jbyteArray create_byte_array(const char *data, size_t length)
  * A search is that of an index, by its searcher, or of the single molecule of the target.
  */
 static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray queryArray, int32 topn, bool sort, Oid search,
-        Oid charge, Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit)
+        Oid charge, Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit,
+        bool rows)
 {
     if(target != NULL)
         return (*env)->CallStaticObjectMethod(env, searcherClass, submatchMethod, target, queryArray,
@@ -579,12 +754,14 @@ static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray quer
             stereoMode,
             ConvertEnumValue(aromaticityModeTable, aromaticity),
             tautomerMode,
-            matchingLimit);
+            matchingLimit,
+            (jboolean) rows);
 }
 
 
 static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLength, VarChar *query, int32 topn, bool sort,
-        Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+        Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit,
+        bool rows)
 {
     jbyteArray volatile target = NULL;
     jbyteArray volatile queryArray = NULL;
@@ -602,7 +779,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
         char *message;
 
         handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                aromaticity, tautomerMode, matchingLimit);
+                aromaticity, tautomerMode, matchingLimit, rows);
 
         if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
@@ -610,7 +787,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
 
             tautomerMode = tautomerModeTable[0].object;
             handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                    aromaticity, tautomerMode, matchingLimit);
+                    aromaticity, tautomerMode, matchingLimit, rows);
         }
 
         if(stereo == stereoModeTable[1].oid && (message = take_exception_message(inchiExceptionClass)) != NULL)
@@ -620,7 +797,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
             stereoMode = stereoModeTable[0].object;
             tautomerMode = tautomerModeTable[0].object;
             handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                    aromaticity, tautomerMode, matchingLimit);
+                    aromaticity, tautomerMode, matchingLimit, rows);
         }
 
         java_check_exception("lucene_subsearch");
@@ -642,11 +819,15 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
 }
 
 
+/*
+ * Searches an index. An index of the access method can be asked for rows: the result then has the identifiers that the
+ * index keeps for its rows, by which hits of the same score are ordered, together with the addresses of the rows.
+ */
 jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
-        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, bool rows)
 {
     return subsearch(lucene, NULL, 0, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity, tautomers,
-            matchingLimit);
+            matchingLimit, rows);
 }
 
 
@@ -659,24 +840,24 @@ jobject lucene_submatch(const char *molecule, size_t length, VarChar *query, Oid
     lucene_search_init();
 
     return subsearch(NULL, molecule, length, query, -1, false, search, charge, isotope, radical, stereo, aromaticity,
-            tautomers, matchingLimit);
+            tautomers, matchingLimit, false);
 }
 
 
 static jobject call_simsearch(jobject lucene, jbyteArray target, jbyteArray queryArray, int32 topn, bool sort,
-        float4 threshold, int32 radius, Oid aromaticity, jobject tautomerMode)
+        float4 threshold, int32 radius, Oid aromaticity, jobject tautomerMode, bool rows)
 {
     if(target != NULL)
         return (*env)->CallStaticObjectMethod(env, searcherClass, simmatchMethod, target, queryArray, threshold, radius,
                 ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode);
 
     return (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
-            ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode);
+            ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode, (jboolean) rows);
 }
 
 
 static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLength, VarChar *query, int32 topn, bool sort,
-        float4 threshold, int32 radius, Oid aromaticity, Oid tautomers)
+        float4 threshold, int32 radius, Oid aromaticity, Oid tautomers, bool rows)
 {
     jbyteArray volatile target = NULL;
     jbyteArray volatile queryArray = NULL;
@@ -692,14 +873,14 @@ static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLe
         char *message;
 
         handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
-                ConvertEnumValue(tautomerModeTable, tautomers));
+                ConvertEnumValue(tautomerModeTable, tautomers), rows);
 
         if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
             elog(WARNING, "tautomers cannot be generated: %s", message);
 
             handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
-                    tautomerModeTable[0].object);
+                    tautomerModeTable[0].object, rows);
         }
 
         java_check_exception("lucene_simsearch");
@@ -722,9 +903,9 @@ static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLe
 
 
 jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
-        Oid aromaticity, Oid tautomers)
+        Oid aromaticity, Oid tautomers, bool rows)
 {
-    return simsearch(lucene, NULL, 0, query, topn, sort, threshold, radius, aromaticity, tautomers);
+    return simsearch(lucene, NULL, 0, query, topn, sort, threshold, radius, aromaticity, tautomers, rows);
 }
 
 
@@ -737,7 +918,7 @@ jobject lucene_simmatch(const char *molecule, size_t length, VarChar *query, flo
     lucene_search_init();
     check_similarity_arguments(threshold, radius);
 
-    return simsearch(NULL, molecule, length, query, -1, false, threshold, radius, aromaticity, tautomers);
+    return simsearch(NULL, molecule, length, query, -1, false, threshold, radius, aromaticity, tautomers, false);
 }
 
 
@@ -778,6 +959,9 @@ Datum index_size(PG_FUNCTION_ARGS)
     jobject lucene = lucene_get(index);
     int32 size;
 
+    if(lucene == NULL && (lucene = sachem_index_searcher(index)) == NULL)
+        raise_missing_index(index);
+
     PG_TRY();
     {
         size = lucene_index_size(lucene);
@@ -817,10 +1001,20 @@ Datum substructure_search(PG_FUNCTION_ARGS)
     jobject lucene = lucene_get(index);
     jobject volatile handler = NULL;
 
+    /* a name that the configuration does not have is taken for the name of an index of the access method */
+    if(lucene == NULL)
+    {
+        if(!sachem_index_subsearch(index, store, desc, query, topn, sort, search, charge, isotope, radical, stereo,
+                aromaticity, tautomers, matchingLimit))
+            raise_missing_index(index);
+
+        return (Datum) 0;
+    }
+
     PG_TRY();
     {
         handler = lucene_subsearch(lucene, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity,
-                tautomers, matchingLimit);
+                tautomers, matchingLimit, false);
 
         store_search_result(store, desc, index, handler);
 
@@ -861,9 +1055,17 @@ Datum similarity_search(PG_FUNCTION_ARGS)
     jobject lucene = lucene_get(index);
     jobject volatile handler = NULL;
 
+    if(lucene == NULL)
+    {
+        if(!sachem_index_simsearch(index, store, desc, query, topn, sort, threshold, radius, aromaticity, tautomers))
+            raise_missing_index(index);
+
+        return (Datum) 0;
+    }
+
     PG_TRY();
     {
-        handler = lucene_simsearch(lucene, query, topn, sort, threshold, radius, aromaticity, tautomers);
+        handler = lucene_simsearch(lucene, query, topn, sort, threshold, radius, aromaticity, tautomers, false);
 
         store_search_result(store, desc, index, handler);
 

@@ -53,7 +53,7 @@ static void indexer_java_init()
     commitChangesMethod = (*env)->GetMethodID(env, indexerClass, "commitChanges", "()V");
     java_check_exception(__func__);
 
-    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(J[B)Ljava/lang/String;");
+    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(JJ[B)Ljava/lang/String;");
     java_check_exception(__func__);
 
     deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(J)V");
@@ -166,9 +166,10 @@ void indexer_begin_changes(jobject indexer, const char *path, int segments, int 
 
 /*
  * Gives the molecule of a key to the indexer and returns what the indexer says about it, if anything: a warning about
- * a molecule that is indexed all the same (it begins with "warning:"), or the reason why the molecule is left out.
+ * a molecule that is indexed all the same (it begins with "warning:"), or the reason why the molecule is left out. An
+ * index of the access method keeps besides the identifier that the row of the molecule has, unless it is INDEXER_NO_ID.
  */
-VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length)
+VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length)
 {
     jbyteArray volatile molfileArray = NULL;
     jstring volatile message = NULL;
@@ -182,7 +183,7 @@ VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t len
         (*env)->SetByteArrayRegion(env, molfileArray, 0, length, (jbyte*) molfile);
         java_check_exception(__func__);
 
-        message = (jstring)(*env)->CallObjectMethod(env, indexer, addMethod, (jlong) key, molfileArray);
+        message = (jstring)(*env)->CallObjectMethod(env, indexer, addMethod, (jlong) key, (jlong) id, molfileArray);
         java_check_exception(__func__);
 
         if(unlikely(message != NULL))

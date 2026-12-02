@@ -22,20 +22,28 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
 
     private final String name;
     private final String keyField;
+    private final String tidField;
 
 
     private static class ResultBuffer
     {
         long[] ids = new long[bufferSize];
+        long[] tids;
         float[] scores = new float[bufferSize];
         int possition = 0;
+
+        ResultBuffer(boolean tids)
+        {
+            this.tids = tids ? new long[bufferSize] : null;
+        }
     }
 
 
-    ResultCollectorManager(String name, String keyField)
+    ResultCollectorManager(String name, String keyField, String tidField)
     {
         this.name = name;
         this.keyField = keyField;
+        this.tidField = tidField;
     }
 
 
@@ -43,12 +51,14 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
     {
         public final List<ResultBuffer> results = new LinkedList<ResultBuffer>();
         private final String keyField;
+        private final String tidField;
         private ResultBuffer result = null;
 
 
-        ResultCollector(String keyField)
+        ResultCollector(String keyField, String tidField)
         {
             this.keyField = keyField;
+            this.tidField = tidField;
         }
 
 
@@ -58,6 +68,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
             return new LeafCollector()
             {
                 NumericDocValues idField = DocValues.getNumeric(context.reader(), keyField);
+                NumericDocValues tids = tidField != null ? DocValues.getNumeric(context.reader(), tidField) : null;
                 Scorable scorer = null;
 
                 @Override
@@ -65,13 +76,15 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
                 {
                     if(result == null)
                     {
-                        result = new ResultBuffer();
+                        result = new ResultBuffer(tidField != null);
                         results.add(result);
                     }
 
-                    idField.advanceExact(doc);
+                    result.ids[result.possition] = Hit.read(idField, doc);
 
-                    result.ids[result.possition] = idField.longValue();
+                    if(tids != null)
+                        result.tids[result.possition] = Hit.read(tids, doc);
+
                     result.scores[result.possition] = scorer.score();
                     result.possition++;
 
@@ -98,7 +111,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
     @Override
     public ResultCollector newCollector() throws IOException
     {
-        return new ResultCollector(keyField);
+        return new ResultCollector(keyField, tidField);
     }
 
 
@@ -112,6 +125,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
                 length += result.possition;
 
         long[] ids = new long[length];
+        long[] tids = tidField != null ? new long[length] : null;
         float[] scores = new float[length];
 
         int position = 0;
@@ -123,12 +137,16 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
                 for(int i = 0; i < result.possition; i++)
                 {
                     ids[position] = result.ids[i];
+
+                    if(tids != null)
+                        tids[position] = result.tids[i];
+
                     scores[position] = result.scores[i];
                     position++;
                 }
             }
         }
 
-        return new SearchResult(name, length, ids, scores);
+        return new SearchResult(name, length, ids, tids, scores);
     }
 }
