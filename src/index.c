@@ -8,7 +8,8 @@
  * versions matching its query and the database itself decides which of them the snapshot of the scan sees.
  *
  * An index may include one more column of the table, of the type integer: the identifiers of the rows, which the
- * search functions of the extension return for the rows they find in the index (INCLUDE (id)).
+ * search functions of the extension return for the rows they find in the index (INCLUDE (id)), and which a scan
+ * returns by itself for a query that needs nothing else of the table (an index-only scan).
  *
  * The rows that a statement adds to the table are collected into a batch, and the batch is written into the Lucene
  * files and committed there before the statement ends, or sooner when it grows large or when the transaction searches
@@ -24,6 +25,12 @@
  * before the vacuum lets the addresses be given to other rows. A backend that still has the files open as they were
  * may find such an address afterwards. That is safe for the scans of the access method, which the snapshots of the
  * queries decide the visibility of: a row that gets the address later is one that such a snapshot does not see.
+ *
+ * It is not safe where a row is taken for seen without being looked up in the table, because the visibility map says
+ * its page to be visible to all, as the search functions and the index-only scans do: the address of a removed row may
+ * lie on such a page by then. A vacuum notes the removal of the documents in the meta page before it lets the pages of
+ * the rows become visible to all, so the map is believed only when the generation of the meta page, read after the
+ * map, is still the one that the files were opened for (search_visible_table, check_hits).
  */
 #include <postgres.h>
 #include <access/amapi.h>
@@ -49,7 +56,9 @@
 #include <nodes/miscnodes.h>
 #include <nodes/pathnodes.h>
 #include <nodes/supportnodes.h>
+#include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
+#include <optimizer/paths.h>
 #include <parser/parse_func.h>
 #include <parser/parsetree.h>
 #include <pgstat.h>
@@ -100,6 +109,12 @@
 
 /* so many addresses of dead rows are collected before their documents are removed */
 #define VACUUM_DEAD_KEYS            1048576
+
+/* an index-only scan checks so many of its rows at a time for being seen by its query */
+#define CHECKED_ROWS                1024
+
+/* the visibility map is read whole for so many rows per page of it, as that costs what asking it about the rows does */
+#define ROWS_PER_MAP_PAGE           16
 
 /* the selectivity of the predicates, which is that the planner takes for the operators (contsel) */
 #define PREDICATE_SELECTIVITY       0.001
@@ -178,6 +193,15 @@ typedef struct SachemBatch
 SachemBatch;
 
 
+/* a row found by an index-only scan: its address and the identifier that the index keeps for it */
+typedef struct
+{
+    int64 key;
+    int64 id;
+}
+SachemHit;
+
+
 typedef struct
 {
     MemoryContext context;  /* holds the result of the search */
@@ -185,18 +209,44 @@ typedef struct
     uint64 count;
     uint64 position;
     int64 *keys;            /* the addresses of the found rows in their order */
+
+    /*
+     * An index-only scan has the found rows with their identifiers instead, in the order of their addresses. The rows
+     * are checked for being seen by the query, by parts as the scan goes on: the rows that are seen are moved to the
+     * start of the array, from where they are returned.
+     */
+    SachemHit *hits;
+    uint64 checked;         /* the number of the rows that were checked */
+    uint64 seen;            /* the number of those of them that the query sees */
+    uint64 generation;      /* of the files of the index when they were opened */
+    bool changed;           /* the files have changed since, so the visibility map vouches for nothing */
+
+    /* what an index-only scan needs to check its rows and to return them, made when it is needed first */
+    MemoryContext owner;    /* the memory context of the scan */
+    Buffer map;
+    IndexFetchTableData *fetch;
+    TupleTableSlot *slot;
+    IndexTuple tuple;       /* the columns of a row that has an identifier, which is set before it is returned */
+    IndexTuple empty;       /* the columns of a row without one */
 }
 SachemScan;
 
 
 static void finish_transaction(XactEvent event, void *arg);
 static void finish_subtransaction(SubXactEvent event, SubTransactionId subtransaction, SubTransactionId parent, void *arg);
+static void consider_index_only_scans(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte);
+static void sachem_costestimate(PlannerInfo *root, IndexPath *path, double loopCount, Cost *indexStartupCost,
+        Cost *indexTotalCost, Selectivity *indexSelectivity, double *indexCorrelation, double *indexPages);
+static bool is_all_visible(Relation table);
 
 
 static relopt_kind optionKind;
 
 /* the batches of the current transaction, which live in its memory context */
 static SachemBatch *batches = NULL;
+
+/* the hook of the planner that was set when this library was loaded */
+static set_rel_pathlist_hook_type previousPathlistHook = NULL;
 
 static const relopt_parse_elt optionTable[] =
 {
@@ -210,6 +260,13 @@ static const relopt_parse_elt optionTable[] =
 #define ST_SORT sort_keys
 #define ST_ELEMENT_TYPE int64
 #define ST_COMPARE(a, b) (*(a) < *(b) ? -1 : (*(a) > *(b) ? 1 : 0))
+#define ST_SCOPE static
+#define ST_DEFINE
+#include <lib/sort_template.h>
+
+#define ST_SORT sort_hits
+#define ST_ELEMENT_TYPE SachemHit
+#define ST_COMPARE(a, b) ((a)->key < (b)->key ? -1 : ((a)->key > (b)->key ? 1 : 0))
 #define ST_SCOPE static
 #define ST_DEFINE
 #include <lib/sort_template.h>
@@ -233,6 +290,9 @@ void sachem_index_init(void)
 
     RegisterXactCallback(finish_transaction, NULL);
     RegisterSubXactCallback(finish_subtransaction, NULL);
+
+    previousPathlistHook = set_rel_pathlist_hook;
+    set_rel_pathlist_hook = consider_index_only_scans;
 }
 
 
@@ -1212,6 +1272,11 @@ static IndexBulkDeleteResult *sachem_vacuumcleanup(IndexVacuumInfo *info, IndexB
  * The cost of a scan as the planner estimates it for any index: the relation of the index has one page and the
  * selectivity is that of the operators. The operators themselves are declared expensive, so that a plan evaluating
  * one for every row of a table never looks better than a scan of the index.
+ *
+ * An index-only scan looks up the rows on the pages that are not visible to all by itself, before the executor looks
+ * them up once more (check_hits), which is what it costs more than the planner counts for it: about the pages of those
+ * rows read in their order and the rows on them. So a table with few such pages is scanned index-only, and a table
+ * that was not vacuumed yet, where the rows would be looked up twice, by a plain scan.
  */
 static void sachem_costestimate(PlannerInfo *root, IndexPath *path, double loopCount, Cost *indexStartupCost,
         Cost *indexTotalCost, Selectivity *indexSelectivity, double *indexCorrelation, double *indexPages)
@@ -1220,11 +1285,112 @@ static void sachem_costestimate(PlannerInfo *root, IndexPath *path, double loopC
 
     genericcostestimate(root, path, loopCount, &costs);
 
+    if(path->path.pathtype == T_IndexOnlyScan)
+    {
+        RelOptInfo *rel = path->indexinfo->rel;
+
+        costs.indexTotalCost += (1 - rel->allvisfrac) *
+                (costs.indexSelectivity * rel->pages * seq_page_cost + costs.numIndexTuples * cpu_tuple_cost);
+    }
+
     *indexStartupCost = costs.indexStartupCost;
     *indexTotalCost = costs.indexTotalCost;
     *indexSelectivity = costs.indexSelectivity;
     *indexCorrelation = costs.indexCorrelation;
     *indexPages = costs.numIndexPages;
+}
+
+
+/*
+ * A scan can return the column that an index includes, the identifiers, which the documents of the rows keep. It
+ * cannot return the molecules, as an index has them only as they are searched.
+ */
+static bool sachem_canreturn(Relation index, int attno)
+{
+    return attno > IndexRelationGetNumberOfKeyAttributes(index);
+}
+
+
+/*
+ * Tells whether a query needs the molecules of the rows that a scan of an index returns, the first column of the
+ * index: for its output, for a join, or for a condition that the scan does not serve exactly. The conditions that the
+ * scan serves are those of the paths that the planner has made for the index.
+ */
+static bool needs_molecules(RelOptInfo *rel, IndexOptInfo *index)
+{
+    Bitmapset *used = NULL;
+    List *served = NIL;
+    ListCell *cell;
+
+    foreach(cell, rel->pathlist)
+    {
+        IndexPath *path = (IndexPath *) lfirst(cell);
+        ListCell *clause;
+
+        if(!IsA(path, IndexPath) || path->indexinfo != index)
+            continue;
+
+        foreach(clause, path->indexclauses)
+            if(!lfirst_node(IndexClause, clause)->lossy)
+                served = list_append_unique_ptr(served, lfirst_node(IndexClause, clause)->rinfo);
+    }
+
+    /* the planner has no path that scans the index */
+    if(served == NIL)
+        return true;
+
+    pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &used);
+
+    foreach(cell, index->indrestrictinfo)
+        if(!list_member_ptr(served, lfirst(cell)))
+            pull_varattnos((Node *) lfirst_node(RestrictInfo, cell)->clause, rel->relid, &used);
+
+    return bms_is_member(index->indexkeys[0] - FirstLowInvalidHeapAttributeNumber, used);
+}
+
+
+/*
+ * The planner scans an index without reading the table, where the visibility map allows, only when the index returns
+ * every column that the query uses of the table, among which it counts the columns of the conditions that the scan
+ * itself serves: for the planner, an index that serves a condition on the molecules would have to return them. Such
+ * a condition is served exactly, though, so nothing ever asks the scan for the molecules of the rows it returns. Hence
+ * this hook, which the planner calls when it has made the paths of a table: where the query needs the molecules for
+ * nothing else than such conditions, the index is declared to return them, and the planner is let make the paths of
+ * the indexes of the table once more, which adds the index-only scans. The scans return no molecule then (a null).
+ */
+static void consider_index_only_scans(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
+{
+    if(previousPathlistHook != NULL)
+        previousPathlistHook(root, rel, rti, rte);
+
+    if(rte->rtekind != RTE_RELATION || rte->inh || rte->tablesample != NULL || IS_DUMMY_REL(rel))
+        return;
+
+    #if PG_VERSION_NUM >= 190000
+    if((rel->pgs_mask & PGS_CONSIDER_INDEXONLY) == 0)
+        return;
+    #else
+    if(!enable_indexonlyscan)
+        return;
+    #endif
+
+    bool declared = false;
+    ListCell *cell;
+
+    foreach(cell, rel->indexlist)
+    {
+        IndexOptInfo *index = (IndexOptInfo *) lfirst(cell);
+
+        if(index->amcostestimate != sachem_costestimate || index->hypothetical || index->indexkeys[0] == 0 ||
+                index->canreturn[0] || needs_molecules(rel, index))
+            continue;
+
+        index->canreturn[0] = true;
+        declared = true;
+    }
+
+    if(declared)
+        create_index_paths(root, rel);
 }
 
 
@@ -1239,8 +1405,11 @@ static IndexScanDesc sachem_beginscan(Relation index, int nkeys, int norderbys)
     IndexScanDesc scan = RelationGetIndexScan(index, nkeys, norderbys);
 
     SachemScan *state = (SachemScan *) palloc0(sizeof(SachemScan));
+    state->owner = CurrentMemoryContext;
     state->context = AllocSetContextCreate(CurrentMemoryContext, "sachem index scan", ALLOCSET_DEFAULT_SIZES);
+    state->map = InvalidBuffer;
 
+    scan->xs_itupdesc = RelationGetDescr(index);
     scan->opaque = state;
 
     return scan;
@@ -1257,6 +1426,10 @@ static void sachem_rescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey o
     state->count = 0;
     state->position = 0;
     state->keys = NULL;
+    state->hits = NULL;
+    state->checked = 0;
+    state->seen = 0;
+    state->changed = false;
 
     if(keys != NULL && scan->numberOfKeys > 0)
         memcpy(scan->keyData, keys, scan->numberOfKeys * sizeof(ScanKeyData));
@@ -1267,7 +1440,23 @@ static void sachem_endscan(IndexScanDesc scan)
 {
     SachemScan *state = (SachemScan *) scan->opaque;
 
+    if(state->map != InvalidBuffer)
+        ReleaseBuffer(state->map);
+
+    if(state->fetch != NULL)
+        table_index_fetch_end(state->fetch);
+
+    if(state->slot != NULL)
+        ExecDropSingleTupleTableSlot(state->slot);
+
+    if(state->tuple != NULL)
+        pfree(state->tuple);
+
+    if(state->empty != NULL)
+        pfree(state->empty);
+
     MemoryContextDelete(state->context);
+    pfree(state);
 }
 
 
@@ -1284,40 +1473,45 @@ static Datum get_query_field(HeapTupleHeader query, AttrNumber number)
 
 
 /*
- * Searches the index for one condition of a scan, whose argument is a query of the type of its operator, and returns
- * the addresses of the found rows.
+ * Searches the index for one condition of a scan, whose argument is a query of the type of its operator.
  */
-static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *count)
+static jobject search_key(jobject lucene, ScanKey key, SearchOutput output)
 {
     HeapTupleHeader query = DatumGetHeapTupleHeader(key->sk_argument);
+
+    if(key->sk_strategy == SUBSTRUCTURE_STRATEGY)
+        return lucene_subsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false,
+                DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
+                DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
+                DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
+                DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), output);
+
+    if(key->sk_strategy == SIMILARITY_STRATEGY)
+    {
+        float4 threshold = DatumGetFloat4(get_query_field(query, 2));
+        int32 radius = DatumGetInt32(get_query_field(query, 3));
+
+        check_similarity_arguments(threshold, radius);
+
+        return lucene_simsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false, threshold, radius,
+                DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)), output);
+    }
+
+    elog(ERROR, "%s: unknown strategy %d", __func__, key->sk_strategy);
+}
+
+
+/*
+ * Searches the index for one condition of a scan and returns the addresses of the found rows.
+ */
+static int64 *search_keys(Relation index, jobject lucene, ScanKey key, uint64 *count)
+{
     jobject volatile handler = NULL;
     int64 *keys = NULL;
 
     PG_TRY();
     {
-        if(key->sk_strategy == SUBSTRUCTURE_STRATEGY)
-        {
-            handler = lucene_subsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false,
-                    DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
-                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
-                    DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
-                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), SEARCH_KEYS);
-        }
-        else if(key->sk_strategy == SIMILARITY_STRATEGY)
-        {
-            float4 threshold = DatumGetFloat4(get_query_field(query, 2));
-            int32 radius = DatumGetInt32(get_query_field(query, 3));
-
-            check_similarity_arguments(threshold, radius);
-
-            handler = lucene_simsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false, threshold, radius,
-                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)), SEARCH_KEYS);
-        }
-        else
-        {
-            elog(ERROR, "%s: unknown strategy %d", __func__, key->sk_strategy);
-        }
-
+        handler = search_key(lucene, key, SEARCH_KEYS);
         keys = lucene_result_keys(handler, RelationGetRelationName(index), count);
 
         JavaDeleteRef(handler);
@@ -1331,6 +1525,74 @@ static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *co
     PG_END_TRY();
 
     return keys;
+}
+
+
+/*
+ * Searches the index for one condition of an index-only scan and returns the found rows: their addresses with the
+ * identifiers that the index keeps for them, when it keeps any.
+ */
+static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, uint64 *count)
+{
+    bool identifiers = RelationGetDescr(index)->natts == 2;
+    jobject volatile handler = NULL;
+    SachemHit *hits = NULL;
+    uint64 found = 0;
+
+    PG_TRY();
+    {
+        handler = search_key(lucene, key, identifiers ? SEARCH_ROWS : SEARCH_KEYS);
+
+        if(identifiers)
+        {
+            char *queryName;
+            uint64 length;
+            SearchRow *rows = lucene_result_rows(handler, &length, &queryName);
+
+            hits = (SachemHit *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(length, 1) * sizeof(SachemHit));
+
+            for(uint64 i = 0; i < length; i++)
+            {
+                /* a zero score marks a target whose matching exceeded the iteration limit */
+                if(unlikely(rows[i].score == 0))
+                {
+                    CHECK_FOR_INTERRUPTS();
+
+                    elog(NOTICE, "%s: isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'", queryName,
+                            (uint32) (rows[i].tid >> 16), (uint32) (rows[i].tid & 0xffff), RelationGetRelationName(index));
+                    continue;
+                }
+
+                hits[found++] = (SachemHit) { .key = rows[i].tid, .id = rows[i].id };
+            }
+
+            pfree(rows);
+        }
+        else
+        {
+            int64 *keys = lucene_result_keys(handler, RelationGetRelationName(index), &found);
+
+            hits = (SachemHit *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(found, 1) * sizeof(SachemHit));
+
+            for(uint64 i = 0; i < found; i++)
+                hits[i] = (SachemHit) { .key = keys[i], .id = INDEXER_NO_ID };
+
+            pfree(keys);
+        }
+
+        JavaDeleteRef(handler);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    *count = found;
+
+    return hits;
 }
 
 
@@ -1376,10 +1638,46 @@ static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uin
 
 
 /*
- * Runs the search of a scan. The whole result is taken over from the Java side at once, so that nothing the JVM holds
- * outlives the call, and it is returned in the order of the addresses, by which the rows lie in the table. A scan of
- * several conditions returns the rows that the searches of all of them find.
+ * Orders the rows by their addresses and leaves out those whose address repeats; returns their number.
  */
+static uint64 order_hits(SachemHit *hits, uint64 count)
+{
+    if(count == 0)
+        return 0;
+
+    sort_hits(hits, count);
+
+    uint64 last = 0;
+
+    for(uint64 i = 1; i < count; i++)
+        if(hits[i].key != hits[last].key)
+            hits[++last] = hits[i];
+
+    return last + 1;
+}
+
+
+/*
+ * Keeps in the first of two ordered arrays the rows whose addresses the second one has as well; returns their number.
+ */
+static uint64 intersect_hits(SachemHit *hits, uint64 count, const SachemHit *others, uint64 otherCount)
+{
+    uint64 kept = 0;
+    uint64 j = 0;
+
+    for(uint64 i = 0; i < count; i++)
+    {
+        while(j < otherCount && others[j].key < hits[i].key)
+            j++;
+
+        if(j < otherCount && others[j].key == hits[i].key)
+            hits[kept++] = hits[i];
+    }
+
+    return kept;
+}
+
+
 /*
  * Gives the searcher of an index for a search by the given snapshot, with the files as they are now: at least as
  * the generation says that the meta page had before they were opened, which is returned when asked for.
@@ -1439,6 +1737,16 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
 }
 
 
+/*
+ * Runs the search of a scan. The whole result is taken over from the Java side at once, so that nothing the JVM holds
+ * outlives the call, and it is returned in the order of the addresses, by which the rows lie in the table. A scan of
+ * several conditions returns the rows that the searches of all of them find.
+ *
+ * The rows of an index-only scan are returned with what the index keeps of them, and the executor looks a row up in
+ * the table only when the visibility map does not say its page to be visible to all, so the scan itself has to know
+ * that the query sees the rows it returns (check_hits). They are all seen when the whole table is visible to all and
+ * the files have not changed since they were opened; the map is read whole for that when the rows are many enough.
+ */
 static void search(IndexScanDesc scan, SachemScan *state)
 {
     Relation index = scan->indexRelation;
@@ -1453,6 +1761,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
     MemoryContext old = MemoryContextSwitchTo(state->context);
 
     int64 *keys = NULL;
+    SachemHit *hits = NULL;
     uint64 count = 0;
     bool empty = false;
 
@@ -1462,26 +1771,47 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     if(!empty)
     {
-        jobject lucene = open_searcher(index, scan->xs_snapshot, NULL);
+        jobject lucene = open_searcher(index, scan->xs_snapshot, &state->generation);
 
         PG_TRY();
         {
             for(int i = 0; i < scan->numberOfKeys; i++)
             {
                 uint64 found;
-                int64 *result = search_key(index, lucene, &scan->keyData[i], &found);
 
-                found = order_keys(result, found);
-
-                if(i == 0)
+                if(scan->xs_want_itup)
                 {
-                    keys = result;
-                    count = found;
+                    SachemHit *result = search_hits(index, lucene, &scan->keyData[i], &found);
+
+                    found = order_hits(result, found);
+
+                    if(i == 0)
+                    {
+                        hits = result;
+                        count = found;
+                    }
+                    else
+                    {
+                        count = intersect_hits(hits, count, result, found);
+                        pfree(result);
+                    }
                 }
                 else
                 {
-                    count = intersect_keys(keys, count, result, found);
-                    pfree(result);
+                    int64 *result = search_keys(index, lucene, &scan->keyData[i], &found);
+
+                    found = order_keys(result, found);
+
+                    if(i == 0)
+                    {
+                        keys = result;
+                        count = found;
+                    }
+                    else
+                    {
+                        count = intersect_keys(keys, count, result, found);
+                        pfree(result);
+                    }
                 }
             }
 
@@ -1499,9 +1829,138 @@ static void search(IndexScanDesc scan, SachemScan *state)
     MemoryContextSwitchTo(old);
 
     state->keys = keys;
+    state->hits = hits;
     state->count = count;
     state->position = 0;
+    state->checked = 0;
+    state->seen = 0;
+    state->changed = false;
     state->searched = true;
+
+    if(hits != NULL && count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
+            is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
+    {
+        state->checked = count;
+        state->seen = count;
+    }
+}
+
+
+/*
+ * Tells whether the query of a scan sees the row of an address, by looking the row up in the table.
+ */
+static bool is_seen(IndexScanDesc scan, SachemScan *state, int64 key)
+{
+    ItemPointerData tid;
+    bool again = false;
+    bool dead = false;
+
+    key_to_tid(key, &tid);
+
+    return table_index_fetch_tuple(state->fetch, &tid, scan->xs_snapshot, state->slot, &again, &dead);
+}
+
+
+/*
+ * Checks the next rows of an index-only scan for being seen by its query and moves those that are seen behind the rows
+ * that were found so before.
+ *
+ * A row on a page that the visibility map says to be visible to all is seen: the executor would take it so as well.
+ * That holds only while the files are as the backend has them open, so the generation of the meta page is read after
+ * the map; when it is another one than the files were opened for, the map vouches for nothing, now and for the rest of
+ * the scan. Any other row is looked up in the table. The executor looks such a row up once more, unless a vacuum makes
+ * its page visible to all meanwhile, which is why the scan cannot leave the rows to it: the executor would then take
+ * the address of a row removed by that vacuum for a row that is seen. A row that the query sees is not removed while
+ * the query runs, so what is found out here holds until the row is returned.
+ */
+static void check_hits(IndexScanDesc scan, SachemScan *state)
+{
+    enum { UNSEEN, SEEN, MAPPED } results[CHECKED_ROWS];
+
+    Relation table = scan->heapRelation;
+    uint64 start = state->checked;
+    uint64 end = Min(start + CHECKED_ROWS, state->count);
+    bool mapped = false;
+
+    if(state->fetch == NULL)
+    {
+        MemoryContext old = MemoryContextSwitchTo(state->owner);
+
+        state->slot = table_slot_create(table, NULL);
+
+        #if PG_VERSION_NUM >= 190000
+        state->fetch = table_index_fetch_begin(table, SO_NONE);
+        #else
+        state->fetch = table_index_fetch_begin(table);
+        #endif
+
+        MemoryContextSwitchTo(old);
+    }
+
+    for(uint64 i = start; i < end; i++)
+    {
+        if(!state->changed && VM_ALL_VISIBLE(table, (BlockNumber) (state->hits[i].key >> 16), &state->map))
+        {
+            results[i - start] = MAPPED;
+            mapped = true;
+        }
+        else
+        {
+            results[i - start] = is_seen(scan, state, state->hits[i].key) ? SEEN : UNSEEN;
+        }
+    }
+
+    if(mapped && read_meta_page(scan->indexRelation, NULL).generation != state->generation)
+    {
+        state->changed = true;
+
+        for(uint64 i = start; i < end; i++)
+            if(results[i - start] == MAPPED)
+                results[i - start] = is_seen(scan, state, state->hits[i].key) ? SEEN : UNSEEN;
+    }
+
+    for(uint64 i = start; i < end; i++)
+        if(results[i - start] != UNSEEN)
+            state->hits[state->seen++] = state->hits[i];
+
+    state->checked = end;
+
+    /* no page of the table is kept from being cleaned up while the executor works on the rows */
+    ExecClearTuple(state->slot);
+    table_index_fetch_reset(state->fetch);
+}
+
+
+/*
+ * Sets the columns of the index that an index-only scan returns for a row: the identifier, when the index keeps one
+ * for the row, and never the molecule, which nothing asks for (consider_index_only_scans).
+ */
+static void set_columns(IndexScanDesc scan, SachemScan *state, int64 id)
+{
+    if(state->empty == NULL)
+    {
+        TupleDesc desc = RelationGetDescr(scan->indexRelation);
+        MemoryContext old = MemoryContextSwitchTo(state->owner);
+
+        state->empty = index_form_tuple(desc, (Datum[]) { (Datum) 0, (Datum) 0 }, (bool[]) { true, true });
+
+        if(desc->natts == 2)
+            state->tuple = index_form_tuple(desc, (Datum[]) { (Datum) 0, Int32GetDatum(0) }, (bool[]) { true, false });
+
+        MemoryContextSwitchTo(old);
+    }
+
+    if(id == INDEXER_NO_ID || state->tuple == NULL)
+    {
+        scan->xs_itup = state->empty;
+    }
+    else
+    {
+        /* the identifier is the only value of the tuple, so it lies at the start of the data */
+        *(int32 *) ((char *) state->tuple + IndexInfoFindDataOffset(state->tuple->t_info)) = (int32) id;
+
+        scan->xs_itup = state->tuple;
+    }
 }
 
 
@@ -1512,13 +1971,31 @@ static bool sachem_gettuple(IndexScanDesc scan, ScanDirection direction)
     if(!state->searched)
         search(scan, state);
 
-    if(state->position >= state->count)
-        return false;
-
-    key_to_tid(state->keys[state->position++], &scan->xs_heaptid);
-
     /* the searches verify every molecule they return, so the rows need no recheck of the conditions */
     scan->xs_recheck = false;
+
+    if(state->hits == NULL)
+    {
+        if(state->position >= state->count)
+            return false;
+
+        key_to_tid(state->keys[state->position++], &scan->xs_heaptid);
+
+        return true;
+    }
+
+    while(state->position >= state->seen)
+    {
+        if(state->checked >= state->count)
+            return false;
+
+        check_hits(scan, state);
+    }
+
+    SachemHit *hit = &state->hits[state->position++];
+
+    key_to_tid(hit->key, &scan->xs_heaptid);
+    set_columns(scan, state, hit->id);
 
     return true;
 }
@@ -2299,7 +2776,7 @@ Datum sachem_index_handler(PG_FUNCTION_ARGS)
         .aminsertcleanup = sachem_insertcleanup,
         .ambulkdelete = sachem_bulkdelete,
         .amvacuumcleanup = sachem_vacuumcleanup,
-        .amcanreturn = NULL,
+        .amcanreturn = sachem_canreturn,
         .amcostestimate = sachem_costestimate,
         .amoptions = sachem_options,
         .amproperty = NULL,
