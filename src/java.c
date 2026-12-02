@@ -85,7 +85,7 @@ void java_init(void)
                         JARDIR "/log4j-1.2-api-2.26.1.jar:"
                         JARDIR "/log4j-api-2.26.1.jar:"
                         JARDIR "/log4j-core-2.26.1.jar:"
-                        JARDIR "/lucene-core-10.5.1.jar:"
+                        JARDIR "/lucene-core-10.6.0.jar:"
                         JARDIR "/vecmath-1.5.2.jar" }},
             .ignoreUnrecognized = JNI_FALSE
         };
