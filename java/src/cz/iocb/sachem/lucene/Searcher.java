@@ -67,6 +67,14 @@ public class Searcher
         }
     };
 
+    /*
+     * What a search returns of the documents that it finds: their keys, or, of an index of an access method, the
+     * identifiers that the documents of the rows keep, alone or together with the addresses of the rows.
+     */
+    public static final int KEYS = 0;
+    public static final int IDENTIFIERS = 1;
+    public static final int ROWS = 2;
+
     private static HashMap<String, Searcher> instances = new HashMap<String, Searcher>();
 
     private static String lastSubstructureKey = null;
@@ -396,17 +404,17 @@ public class Searcher
 
     /*
      * Runs a query and returns the n best hits, all hits ordered from the best one, or all hits as they are found.
-     * The hits have the keys of their documents. An index of an access method can be asked for rows instead: the hits
-     * then have the identifiers that the documents of the rows keep, by which hits of one score are ordered, like in
-     * the other indexes, together with the addresses of the rows.
+     * The hits have the keys of their documents. An index of an access method can be asked for the identifiers that
+     * the documents of its rows keep instead, by which hits of one score are ordered then, like in the other indexes,
+     * and for the addresses of the rows together with them.
      */
-    private SearchResult search(Query query, String name, int n, boolean sort, boolean rows) throws IOException
+    private SearchResult search(Query query, String name, int n, boolean sort, int output) throws IOException
     {
         if(n == 0)
             return new SearchResult(name);
 
-        String key = rows ? Settings.idFieldName : keyField;
-        String tid = rows ? Settings.tidFieldName : null;
+        String key = output == KEYS ? keyField : Settings.idFieldName;
+        String tid = output == ROWS ? Settings.tidFieldName : null;
 
         lock.readLock().lock();
 
@@ -454,13 +462,13 @@ public class Searcher
 
     public SearchResult subsearch(byte[] molecule, int n, boolean sort, SearchMode searchMode, ChargeMode chargeMode,
             IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
-            TautomerMode tautomerMode, long matchingLimit, boolean rows)
+            TautomerMode tautomerMode, long matchingLimit, int output)
             throws IOException, CDKException, TimeoutException
     {
         SubstructureQuery query = getSubstructureQuery(molecule, searchMode, chargeMode, isotopeMode, radicalMode,
                 stereoMode, aromaticityMode, tautomerMode, matchingLimit);
 
-        return search(query, query.name, n, sort, rows);
+        return search(query, query.name, n, sort, output);
     }
 
 
@@ -499,13 +507,13 @@ public class Searcher
 
 
     public SearchResult simsearch(byte[] molecule, int n, boolean sort, float threshold, int depth,
-            AromaticityMode aromaticityMode, TautomerMode tautomerMode, boolean rows)
+            AromaticityMode aromaticityMode, TautomerMode tautomerMode, int output)
             throws IOException, CDKException, TimeoutException
     {
         SimilarStructureQuery query = new SimilarStructureQuery(Settings.similarityFieldName, new String(molecule),
                 threshold, depth, aromaticityMode, tautomerMode);
 
-        return search(query, query.name, n, sort, rows);
+        return search(query, query.name, n, sort, output);
     }
 
 

@@ -1301,7 +1301,7 @@ static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *co
                     DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
                     DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
                     DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
-                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), false);
+                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), SEARCH_KEYS);
         }
         else if(key->sk_strategy == SIMILARITY_STRATEGY)
         {
@@ -1311,7 +1311,7 @@ static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *co
             check_similarity_arguments(threshold, radius);
 
             handler = lucene_simsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false, threshold, radius,
-                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)), false);
+                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)), SEARCH_KEYS);
         }
         else
         {
@@ -1610,18 +1610,19 @@ char *sachem_index_path(VarChar *name)
 
 
 /* a search of the searcher of an index, for the given number of the best rows or for all of them */
-typedef jobject (*SearchCall)(jobject lucene, int32 topn, bool sort, void *arguments);
+typedef jobject (*SearchCall)(jobject lucene, int32 topn, bool sort, SearchOutput output, void *arguments);
 
 
-static SearchRow *call_search(jobject lucene, SearchCall call, void *arguments, int32 topn, bool sort, uint64 *count)
+static SearchRow *call_search(jobject lucene, SearchCall call, void *arguments, int32 topn, bool sort, SearchOutput output,
+        uint64 *count, char **queryName)
 {
     jobject volatile handler = NULL;
     SearchRow *volatile rows = NULL;
 
     PG_TRY();
     {
-        handler = call(lucene, topn, sort, arguments);
-        rows = lucene_result_rows(handler, count);
+        handler = call(lucene, topn, sort, output, arguments);
+        rows = lucene_result_rows(handler, count, queryName);
 
         JavaDeleteRef(handler);
     }
@@ -1638,20 +1639,167 @@ static SearchRow *call_search(jobject lucene, SearchCall call, void *arguments, 
 
 
 /*
+ * Tells whether the visibility map says every page of a table to be visible to all. The map is read before the size of
+ * the table: a page that the table gets in between is not counted then, which makes the answer "no", whereas the other
+ * order could count the bit of such a page for that of an older one.
+ */
+static bool is_all_visible(Relation table)
+{
+    BlockNumber visible;
+
+    visibilitymap_count(table, &visible, NULL);
+
+    return visible == RelationGetNumberOfBlocks(table);
+}
+
+
+/*
+ * Stores the rows of a search result that a search function returns: those that have an identifier, of which the rows
+ * that the query does not see were deprived, up to the given number of them. Returns their number.
+ */
+static int32 store_rows(Tuplestorestate *store, TupleDesc desc, const SearchRow *rows, uint64 count, int32 topn)
+{
+    int32 stored = 0;
+
+    for(uint64 i = 0; i < count && (topn < 0 || stored < topn); i++)
+    {
+        CHECK_FOR_INTERRUPTS();
+
+        /* a zero score marks a target whose matching exceeded the iteration limit */
+        if(rows[i].id == INDEXER_NO_ID || unlikely(rows[i].score == 0))
+            continue;
+
+        tuplestore_putvalues(store, desc, (Datum[]) { Int32GetDatum((int32) rows[i].id), Float4GetDatum(rows[i].score) },
+                (bool[]) { false, false });
+
+        stored++;
+    }
+
+    return stored;
+}
+
+
+/*
+ * Reports the rows of a search result whose matching exceeded the iteration limit, by their identifiers, as the search
+ * functions report them for the indexes of the configuration.
+ */
+static void report_unmatched_rows(Relation index, const char *queryName, const SearchRow *rows, uint64 count)
+{
+    for(uint64 i = 0; i < count; i++)
+        if(unlikely(rows[i].score == 0) && rows[i].id != INDEXER_NO_ID)
+            elog(NOTICE, "%s: isomorphism: iteration limit exceeded for target %i in index '%s'", queryName,
+                    (int32) rows[i].id, RelationGetRelationName(index));
+}
+
+
+/*
+ * The number of the rows of a search result that the index has ranked: all but those whose matching exceeded the
+ * iteration limit, which a search for the best rows returns besides the number of rows that it was asked for.
+ */
+static int64 count_ranked_rows(const SearchRow *rows, uint64 count)
+{
+    int64 ranked = 0;
+
+    for(uint64 i = 0; i < count; i++)
+        if(likely(rows[i].score != 0))
+            ranked++;
+
+    return ranked;
+}
+
+
+/*
+ * Searches an index for a search function from the index alone, without looking any row up in the table, which is
+ * what the searches of the indexes of the configuration do. Returns false when that is not possible, having stored
+ * nothing.
+ *
+ * It is possible when every page of the table is visible to all, by the visibility map: every row is then one that the
+ * query sees, with the identifier that the index keeps for it. That is asked before the search, to know whether it is
+ * worth trying, and it has to hold after it: the document of a row that the query does not see got into the files
+ * after the row got into the table, which the map tells at once. It also holds only while the files are as the backend
+ * has them open. A vacuum removes the documents of dead rows from the files, notes that in the meta page, and only
+ * then lets the pages of the rows become visible to all, so a document of a dead row that the backend still has would
+ * pass for a row to return. Hence the generation of the meta page is read once more after the map: when it is the one
+ * that the files were opened for, no vacuum has got as far as the map meanwhile.
+ */
+static bool search_visible_table(Relation index, Relation table, jobject lucene, uint64 generation, Tuplestorestate *store,
+        TupleDesc desc, bool sort, SearchCall call, void *arguments)
+{
+    if(!is_all_visible(table))
+        return false;
+
+    uint64 count;
+    char *queryName;
+    SearchRow *rows = call_search(lucene, call, arguments, -1, sort, SEARCH_IDENTIFIERS, &count, &queryName);
+
+    if(!is_all_visible(table) || read_meta_page(index, NULL).generation != generation)
+    {
+        pfree(rows);
+        return false;
+    }
+
+    store_rows(store, desc, rows, count, -1);
+    report_unmatched_rows(index, queryName, rows, count);
+    pfree(rows);
+
+    return true;
+}
+
+
+/*
+ * Tells which rows of a search result the query sees, by looking them up in the table: a row that it sees gets the
+ * identifier that the table has for it, and a row that it does not see is left without one. Given a buffer for the
+ * visibility map, a row on a page that the map says to be visible to all is not looked up and keeps the identifier
+ * that the index has for it. Returns whether there is such a row.
+ */
+static bool check_rows(Relation table, IndexFetchTableData *fetch, TupleTableSlot *slot, Snapshot snapshot,
+        AttrNumber column, SearchRow *rows, uint64 count, Buffer *map)
+{
+    bool mapped = false;
+
+    for(uint64 i = 0; i < count; i++)
+    {
+        CHECK_FOR_INTERRUPTS();
+
+        ItemPointerData tid;
+        key_to_tid(rows[i].tid, &tid);
+
+        if(map != NULL && VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(&tid), map))
+        {
+            mapped = true;
+            continue;
+        }
+
+        bool again = false;
+        bool dead = false;
+        bool isnull = true;
+        Datum id = (Datum) 0;
+
+        if(table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
+            id = slot_getattr(slot, column, &isnull);
+
+        rows[i].id = isnull ? INDEXER_NO_ID : DatumGetInt32(id);
+    }
+
+    return mapped;
+}
+
+
+/*
  * Searches an index for a search function, which returns the identifiers of the found rows with the scores: all of
  * them, in any order or ordered from the best one, or the given number of the best ones.
  *
- * The index has the documents of all versions of the rows, so the rows that the search finds are looked up in the
- * table, which tells whether the snapshot of the query sees them, and the identifiers are taken from there. For the
- * best rows the index is so asked for more of them than are to be returned, and for still more when too many of them
- * turn out not to be seen. Rows of the same score are ordered by the identifiers that the index keeps for them.
+ * The index has the documents of all versions of the rows, whereas the function returns the rows that the query sees.
+ * All rows are asked for from the index alone when the whole table is visible to all (search_visible_table). Otherwise
+ * the found rows are looked up in the table, which tells whether the snapshot of the query sees them, and their
+ * identifiers are taken from there. For the best rows the index is so asked for more of them than are to be returned,
+ * and for still more when too many of them turn out not to be seen. Rows of the same score are ordered by the
+ * identifiers that the index keeps for them.
  *
- * A row on a page that the visibility map says to be visible to all is not looked up: the identifier that the index
- * keeps for it is returned. That holds only while the files are as the backend has them open. A vacuum removes the
- * documents of dead rows from the files, notes that in the meta page, and only then lets the pages of the rows become
- * visible to all, so a document of a dead row that the backend still has would pass for a row to return. Hence the
- * generation of the meta page is read once more after the map was asked: when it is the one that the files were
- * opened for, no vacuum has got as far as the map meanwhile; otherwise the rows are looked up in the table after all.
+ * A row on a page that the visibility map says to be visible to all is not looked up either: the identifier that the
+ * index keeps for it is returned. As for the whole table, that holds only while the files are as the backend has them
+ * open, so the generation of the meta page is read once more after the map was asked; when it is another one than the
+ * files were opened for, the rows are looked up in the table after all.
  */
 static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, int32 topn, bool sort, SearchCall call,
         void *arguments)
@@ -1669,11 +1817,10 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
     Snapshot snapshot = GetActiveSnapshot();
     uint64 generation;
     jobject lucene = open_searcher(index, snapshot, &generation);
-    Buffer map = InvalidBuffer;
-    bool trust = true;
 
     Relation table = table_open(index->rd_index->indrelid, AccessShareLock);
     TupleTableSlot *slot = table_slot_create(table, NULL);
+    Buffer map = InvalidBuffer;
 
     #if PG_VERSION_NUM >= 190000
     IndexFetchTableData *fetch = table_index_fetch_begin(table, SO_NONE);
@@ -1681,96 +1828,46 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
     IndexFetchTableData *fetch = table_index_fetch_begin(table);
     #endif
 
+    /* holds the rows of a search, and is emptied before the index is asked for more of them */
     MemoryContext context = AllocSetContextCreate(CurrentMemoryContext, "sachem index search", ALLOCSET_DEFAULT_SIZES);
     MemoryContext old = MemoryContextSwitchTo(context);
 
-    int64 limit = topn > 0 ? (int64) topn + Max(topn, 64) : -1;
-
     PG_TRY();
     {
-        while(true)
+        if(topn > 0 || !search_visible_table(index, table, lucene, generation, store, desc, sort, call, arguments))
         {
-            uint64 count;
-            SearchRow *rows = call_search(lucene, call, arguments, (int32) Min(limit, INT_MAX), sort, &count);
-            int64 ranked;
-            int32 stored;
-            bool trusted;
+            int64 limit = topn > 0 ? (int64) topn + Max(topn, 64) : -1;
+            bool trust = true;
 
-            do
+            while(true)
             {
-                ranked = 0;
-                stored = 0;
-                trusted = false;
-
-                for(uint64 i = 0; i < count && (topn < 0 || stored < topn); i++)
-                {
-                    CHECK_FOR_INTERRUPTS();
-
-                    ItemPointerData tid;
-                    key_to_tid(rows[i].tid, &tid);
-
-                    /* a zero score marks a target whose matching exceeded the iteration limit */
-                    if(unlikely(rows[i].score == 0))
-                    {
-                        if(trust)
-                            elog(NOTICE, "isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'",
-                                    ItemPointerGetBlockNumber(&tid), ItemPointerGetOffsetNumber(&tid),
-                                    RelationGetRelationName(index));
-                        continue;
-                    }
-
-                    ranked++;
-
-                    Datum id;
-
-                    if(trust && VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(&tid), &map))
-                    {
-                        if(rows[i].id == INDEXER_NO_ID)
-                            continue;
-
-                        id = Int32GetDatum((int32) rows[i].id);
-                        trusted = true;
-                    }
-                    else
-                    {
-                        bool again = false;
-                        bool dead = false;
-                        bool isnull;
-
-                        if(!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
-                            continue;
-
-                        id = slot_getattr(slot, column, &isnull);
-
-                        if(isnull)
-                            continue;
-                    }
-
-                    tuplestore_putvalues(store, desc, (Datum[]) { id, Float4GetDatum(rows[i].score) }, (bool[]) { false, false });
-                    stored++;
-                }
+                uint64 count;
+                char *queryName;
+                SearchRow *rows = call_search(lucene, call, arguments, (int32) Min(limit, INT_MAX), sort, SEARCH_ROWS,
+                        &count, &queryName);
 
                 /* the visibility map was to be trusted only if the files have not changed meanwhile */
-                if(trusted && read_meta_page(index, NULL).generation != generation)
-                {
-                    tuplestore_clear(store);
+                if(trust && check_rows(table, fetch, slot, snapshot, column, rows, count, &map) &&
+                        read_meta_page(index, NULL).generation != generation)
                     trust = false;
-                }
-                else
+
+                if(!trust)
+                    check_rows(table, fetch, slot, snapshot, column, rows, count, NULL);
+
+                int32 stored = store_rows(store, desc, rows, count, topn);
+
+                /* done with all rows, with enough of the best ones, or when the index has no more rows to give */
+                if(topn < 0 || stored == topn || limit >= INT_MAX || count_ranked_rows(rows, count) < limit)
                 {
-                    trusted = false;
+                    report_unmatched_rows(index, queryName, rows, count);
+                    break;
                 }
+
+                tuplestore_clear(store);
+                MemoryContextReset(context);
+
+                limit *= 4;
             }
-            while(trusted);
-
-            /* done with all rows, with enough of the best ones, or when the index has no more rows to give */
-            if(topn < 0 || stored == topn || ranked < limit || limit >= INT_MAX)
-                break;
-
-            tuplestore_clear(store);
-            MemoryContextReset(context);
-
-            limit *= 4;
         }
     }
     PG_FINALLY();
@@ -1817,21 +1914,21 @@ typedef struct
 SimilarityArguments;
 
 
-static jobject call_subsearch(jobject lucene, int32 topn, bool sort, void *arguments)
+static jobject call_subsearch(jobject lucene, int32 topn, bool sort, SearchOutput output, void *arguments)
 {
     SubstructureArguments *args = (SubstructureArguments *) arguments;
 
     return lucene_subsearch(lucene, args->query, topn, sort, args->search, args->charge, args->isotope, args->radical,
-            args->stereo, args->aromaticity, args->tautomers, args->matchingLimit, true);
+            args->stereo, args->aromaticity, args->tautomers, args->matchingLimit, output);
 }
 
 
-static jobject call_simsearch(jobject lucene, int32 topn, bool sort, void *arguments)
+static jobject call_simsearch(jobject lucene, int32 topn, bool sort, SearchOutput output, void *arguments)
 {
     SimilarityArguments *args = (SimilarityArguments *) arguments;
 
     return lucene_simsearch(lucene, args->query, topn, sort, args->threshold, args->radius, args->aromaticity,
-            args->tautomers, true);
+            args->tautomers, output);
 }
 
 

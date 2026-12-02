@@ -18,7 +18,7 @@ public class SearchResult
 
 
     /*
-     * The addresses of the rows (tids) come only from an index of an access method searched for the identifiers.
+     * The addresses of the rows (tids) come only from an index of an access method that is asked for them.
      */
     public SearchResult(String name, int length, long[] ids, long[] tids, float[] scores)
     {
