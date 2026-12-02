@@ -1,16 +1,16 @@
 jar_DATA = \
     sachem.jar \
-    lib/beam-core-1.3.10.jar \
-    lib/cdk-atomtype-2.13.jar \
-    lib/cdk-core-2.13.jar \
-    lib/cdk-ctab-2.13.jar \
-    lib/cdk-interfaces-2.13.jar \
-    lib/cdk-ioformats-2.13.jar \
-    lib/cdk-isomorphism-2.13.jar \
-    lib/cdk-silent-2.13.jar \
-    lib/cdk-smiles-2.13.jar \
-    lib/cdk-standard-2.13.jar \
-    lib/cdk-valencycheck-2.13.jar \
+    lib/beam-core-1.4.jar \
+    lib/cdk-atomtype-2.14.1.jar \
+    lib/cdk-core-2.14.1.jar \
+    lib/cdk-ctab-2.14.1.jar \
+    lib/cdk-interfaces-2.14.1.jar \
+    lib/cdk-ioformats-2.14.1.jar \
+    lib/cdk-isomorphism-2.14.1.jar \
+    lib/cdk-silent-2.14.1.jar \
+    lib/cdk-smiles-2.14.1.jar \
+    lib/cdk-standard-2.14.1.jar \
+    lib/cdk-valencycheck-2.14.1.jar \
     lib/guava-33.7.1-jre.jar \
     lib/log4j-1.2-api-2.26.1.jar \
     lib/log4j-api-2.26.1.jar \
@@ -31,17 +31,17 @@ clean-local:
 EXTRA_DIST = \
     build.xml \
     patterns.bin \
-    lib/beam-core-1.3.10.jar \
-    lib/cdk-atomtype-2.13.jar \
-    lib/cdk-core-2.13.jar \
-    lib/cdk-ctab-2.13.jar \
-    lib/cdk-interfaces-2.13.jar \
-    lib/cdk-ioformats-2.13.jar \
-    lib/cdk-isomorphism-2.13.jar \
-    lib/cdk-silent-2.13.jar \
-    lib/cdk-smiles-2.13.jar \
-    lib/cdk-standard-2.13.jar \
-    lib/cdk-valencycheck-2.13.jar \
+    lib/beam-core-1.4.jar \
+    lib/cdk-atomtype-2.14.1.jar \
+    lib/cdk-core-2.14.1.jar \
+    lib/cdk-ctab-2.14.1.jar \
+    lib/cdk-interfaces-2.14.1.jar \
+    lib/cdk-ioformats-2.14.1.jar \
+    lib/cdk-isomorphism-2.14.1.jar \
+    lib/cdk-silent-2.14.1.jar \
+    lib/cdk-smiles-2.14.1.jar \
+    lib/cdk-standard-2.14.1.jar \
+    lib/cdk-valencycheck-2.14.1.jar \
     lib/guava-33.7.1-jre.jar \
     lib/log4j-1.2-api-2.26.1.jar \
     lib/log4j-api-2.26.1.jar \
