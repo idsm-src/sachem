@@ -74,6 +74,7 @@ static jfieldID lengthField;
 static jfieldID idsField;
 static jfieldID tidsField;
 static jfieldID scoresField;
+static jfieldID coveredField;
 
 
 static void load_enum_objects(void)
@@ -178,7 +179,7 @@ void lucene_search_init(void)
     indexSizeMethod = (*env)->GetMethodID(env, searcherClass, "indexSize", "()I");
     java_check_exception(__func__);
 
-    subsearchMethod = (*env)->GetMethodID(env, searcherClass, "subsearch", "([BIZLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;JI)Lcz/iocb/sachem/lucene/SearchResult;");
+    subsearchMethod = (*env)->GetMethodID(env, searcherClass, "subsearch", "([BIZLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;JIJJ)Lcz/iocb/sachem/lucene/SearchResult;");
     java_check_exception(__func__);
 
     simsearchMethod = (*env)->GetMethodID(env, searcherClass, "simsearch", "([BIZFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;I)Lcz/iocb/sachem/lucene/SearchResult;");
@@ -238,6 +239,9 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     scoresField = (*env)->GetFieldID(env, resultClass, "scores", "[F");
+    java_check_exception(__func__);
+
+    coveredField = (*env)->GetFieldID(env, resultClass, "covered", "J");
     java_check_exception(__func__);
 
 
@@ -774,7 +778,7 @@ static jbyteArray create_byte_array(const char *data, size_t length)
  */
 static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray queryArray, int32 topn, bool sort, Oid search,
         Oid charge, Oid isotope, Oid radical, jobject stereoMode, Oid aromaticity, jobject tautomerMode, int64 matchingLimit,
-        SearchOutput output)
+        SearchOutput output, int64 probe, int64 pages)
 {
     if(target != NULL)
         return (*env)->CallStaticObjectMethod(env, searcherClass, submatchMethod, target, queryArray,
@@ -796,13 +800,15 @@ static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray quer
             ConvertEnumValue(aromaticityModeTable, aromaticity),
             tautomerMode,
             matchingLimit,
-            (jint) output);
+            (jint) output,
+            (jlong) probe,
+            (jlong) pages);
 }
 
 
 static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLength, VarChar *query, int32 topn, bool sort,
         Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit,
-        SearchOutput output)
+        SearchOutput output, int64 probe, int64 pages)
 {
     jbyteArray volatile target = NULL;
     jbyteArray volatile queryArray = NULL;
@@ -820,7 +826,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
         char *message;
 
         handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                aromaticity, tautomerMode, matchingLimit, output);
+                aromaticity, tautomerMode, matchingLimit, output, probe, pages);
 
         if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
@@ -828,7 +834,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
 
             tautomerMode = tautomerModeTable[0].object;
             handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                    aromaticity, tautomerMode, matchingLimit, output);
+                    aromaticity, tautomerMode, matchingLimit, output, probe, pages);
         }
 
         if(stereo == stereoModeTable[1].oid && (message = take_exception_message(inchiExceptionClass)) != NULL)
@@ -838,7 +844,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
             stereoMode = stereoModeTable[0].object;
             tautomerMode = tautomerModeTable[0].object;
             handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
-                    aromaticity, tautomerMode, matchingLimit, output);
+                    aromaticity, tautomerMode, matchingLimit, output, probe, pages);
         }
 
         java_check_exception("lucene_subsearch");
@@ -864,12 +870,27 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
  * Searches an index for the keys of its documents. An index of the access method can be asked instead for the
  * identifiers that it keeps for its rows, by which hits of the same score are ordered then, and for the addresses of
  * the rows together with them.
+ *
+ * A search of an index of the access method may be let only probe the index, when its first rows may be enough: given
+ * the number of rows to probe for and the number of the pages of the table, a query that is estimated to find many
+ * times more rows is searched only among the rows at the start of the table (lucene_result_covered).
  */
 jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
-        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, SearchOutput output)
+        Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, SearchOutput output,
+        int64 probe, int64 pages)
 {
     return subsearch(lucene, NULL, 0, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity, tautomers,
-            matchingLimit, output);
+            matchingLimit, output, probe, pages);
+}
+
+
+/*
+ * The bound of the addresses that a search has covered: a search that only probed its index has found the rows of the
+ * addresses below the bound, any other search the rows of all addresses (the bound is PG_INT64_MAX).
+ */
+int64 lucene_result_covered(jobject handler)
+{
+    return (*env)->GetLongField(env, handler, coveredField);
 }
 
 
@@ -922,7 +943,7 @@ jobject lucene_submatch(const char *molecule, size_t length, VarChar *query, Oid
     lucene_search_init();
 
     return subsearch(NULL, molecule, length, query, -1, false, search, charge, isotope, radical, stereo, aromaticity,
-            tautomers, matchingLimit, SEARCH_KEYS);
+            tautomers, matchingLimit, SEARCH_KEYS, 0, 0);
 }
 
 
@@ -1096,7 +1117,7 @@ Datum substructure_search(PG_FUNCTION_ARGS)
     PG_TRY();
     {
         handler = lucene_subsearch(lucene, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity,
-                tautomers, matchingLimit, SEARCH_KEYS);
+                tautomers, matchingLimit, SEARCH_KEYS, 0, 0);
 
         store_search_result(store, desc, index, handler);
 

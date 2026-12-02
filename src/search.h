@@ -56,7 +56,8 @@ int32 lucene_index_size(jobject lucene);
 bool lucene_commit_marks(jobject lucene, int64 *generation, int64 *token);
 
 jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge, Oid isotope,
-        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, SearchOutput output);
+        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit, SearchOutput output, int64 probe,
+        int64 pages);
 jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
         Oid aromaticity, Oid tautomers, SearchOutput output);
 void check_similarity_arguments(float4 threshold, int32 radius);
@@ -70,6 +71,7 @@ bool lucene_result_matched(jobject handler);
 double lucene_subestimate(jobject lucene, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo,
         Oid aromaticity, Oid tautomers, int64 matchingLimit);
 
+int64 lucene_result_covered(jobject handler);
 int64 *lucene_result_keys(jobject handler, const char *indexName, uint64 *count);
 SearchRow *lucene_result_rows(jobject handler, uint64 *count, char **queryName);
 IndexMessage *lucene_messages(jobject lucene, uint64 *count);

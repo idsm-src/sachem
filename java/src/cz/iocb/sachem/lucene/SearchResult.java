@@ -10,6 +10,12 @@ public class SearchResult
     public final long[] tids;
     public final float[] scores;
 
+    /*
+     * A search that only probed an index of an access method covers the rows of the addresses below this bound; any
+     * other search covers all rows.
+     */
+    public long covered = Long.MAX_VALUE;
+
 
     public SearchResult(String name)
     {

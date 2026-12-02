@@ -19,6 +19,8 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.lucene.document.Document;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexWriter;
@@ -30,7 +32,10 @@ import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
@@ -74,6 +79,14 @@ public class Searcher
     public static final int KEYS = 0;
     public static final int IDENTIFIERS = 1;
     public static final int ROWS = 2;
+
+    /*
+     * A search is worth probing when the query is estimated to find at least so many times more rows than the probe is
+     * to find, and a probe searches at least and at most such parts of the table.
+     */
+    private static final double probeFactor = 4;
+    private static final double minProbePart = 1.0 / 1024;
+    private static final double maxProbePart = 1.0 / 32;
 
     private static HashMap<String, Searcher> instances = new HashMap<String, Searcher>();
 
@@ -460,15 +473,57 @@ public class Searcher
     }
 
 
+    /*
+     * Searches the index for the molecules that have the given substructure.
+     *
+     * A search of an index of an access method may be asked to probe first: who reads the result may be content with
+     * its first rows, like a query with a limit, and searching the whole index for them would be a waste. Given the
+     * number of rows to probe for and the number of the pages of the table, a query that is estimated to find many
+     * times more rows is searched only at the start of the table, in such a part of its pages in which it is
+     * estimated to find that number of rows. The result says which addresses it covers; the rows of the others are
+     * found by a search that does not probe.
+     */
     public SearchResult subsearch(byte[] molecule, int n, boolean sort, SearchMode searchMode, ChargeMode chargeMode,
             IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode,
-            TautomerMode tautomerMode, long matchingLimit, int output)
+            TautomerMode tautomerMode, long matchingLimit, int output, long probe, long pages)
             throws IOException, CDKException, TimeoutException
     {
         SubstructureQuery query = getSubstructureQuery(molecule, searchMode, chargeMode, isotopeMode, radicalMode,
                 stereoMode, aromaticityMode, tautomerMode, matchingLimit);
 
-        return search(query, query.name, n, sort, output);
+        if(probe <= 0 || pages <= 0)
+            return search(query, query.name, n, sort, output);
+
+        lock.readLock().lock();
+
+        try
+        {
+            IndexSearcher index = getSearcher();
+            double found = query.estimate(index) * index.getIndexReader().numDocs();
+
+            if(found < probeFactor * probe)
+                return search(query, query.name, n, sort, output);
+
+            double part = Math.min(Math.max(probe / found, minProbePart), maxProbePart);
+            long bound = ((long) (pages * part) + 1) << 16;
+
+            Query range = new IndexOrDocValuesQuery(
+                    LongPoint.newRangeQuery(Settings.tidFieldName, Long.MIN_VALUE, bound - 1),
+                    NumericDocValuesField.newSlowRangeQuery(Settings.tidFieldName, Long.MIN_VALUE, bound - 1));
+
+            BooleanQuery.Builder builder = new BooleanQuery.Builder();
+            builder.add(query, BooleanClause.Occur.MUST);
+            builder.add(range, BooleanClause.Occur.FILTER);
+
+            SearchResult result = search(builder.build(), query.name, n, sort, output);
+            result.covered = bound;
+
+            return result;
+        }
+        finally
+        {
+            lock.readLock().unlock();
+        }
     }
 
 
@@ -540,7 +595,8 @@ public class Searcher
 
             try(DirectoryReader reader = DirectoryReader.open(memory))
             {
-                return createSearcher(reader, null).search(query, new ResultCollectorManager(name, Settings.idFieldName, null));
+                return createSearcher(reader, null).search(query,
+                        new ResultCollectorManager(name, Settings.idFieldName, null));
             }
         }
     }

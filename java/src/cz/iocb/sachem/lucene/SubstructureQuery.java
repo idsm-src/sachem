@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Terms;
@@ -109,16 +110,11 @@ public class SubstructureQuery extends Query
      */
     public double estimate(IndexSearcher searcher) throws IOException
     {
-        LeafReaderContext sample = null;
-
-        for(LeafReaderContext context : searcher.getIndexReader().leaves())
-            if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
-                sample = context;
+        LeafReaderContext sample = getSample(searcher);
 
         if(sample == null)
             return 0;
 
-        Terms terms = sample.reader().terms(field);
         double fraction = 0;
 
         for(SingleSubstructureQuery single : singles)
@@ -126,20 +122,31 @@ public class SubstructureQuery extends Query
             if(single.fp.isEmpty())
                 return 1;
 
-            if(terms == null)
-                continue;
-
-            FingerprintBitMapping mapping = new FingerprintBitMapping();
-            TermsEnum termsEnum = terms.iterator();
             int least = Integer.MAX_VALUE;
 
-            for(int bit : single.fp)
-                least = Math.min(least, termsEnum.seekExact(new BytesRef(mapping.bitAsString(bit))) ? termsEnum.docFreq() : 0);
+            for(int frequency : single.getSampleFrequencies(sample))
+                least = Math.min(least, frequency);
 
             fraction += least / (double) sample.reader().maxDoc();
         }
 
         return Math.min(fraction, 1);
+    }
+
+
+    /*
+     * The largest segment of an index, which is taken as a sample of the index: looking every bit of a fingerprint up
+     * in every segment for its frequency in the whole index took most of the time of a query that has few candidates.
+     */
+    private static LeafReaderContext getSample(IndexSearcher searcher)
+    {
+        LeafReaderContext sample = null;
+
+        for(LeafReaderContext context : searcher.getIndexReader().leaves())
+            if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
+                sample = context;
+
+        return sample;
     }
 
 
@@ -203,6 +210,10 @@ public class SubstructureQuery extends Query
         private final byte[] moleculeData;
         private final boolean[] restH;
 
+        /* the frequencies of the bits of the fingerprint in the last sample segment that was asked about */
+        private Object sampleKey = null;
+        private int[] sampleFrequencies = null;
+
 
         SingleSubstructureQuery(IAtomContainer tautomer) throws CDKException, IOException
         {
@@ -239,6 +250,43 @@ public class SubstructureQuery extends Query
             this.molecule = new BinaryMolecule(moleculeData);
             this.info = new HashMap<Integer, Set<Integer>>();
             this.fp = IOCBFingerprint.getSubstructureFingerprint(molecule, info);
+        }
+
+
+        /*
+         * The frequencies of the bits of the fingerprint in a sample segment, in the order in which the fingerprint
+         * gives its bits. The last ones are kept: a query is estimated for the planner of the database, then perhaps
+         * probed, and then searched, all in the same segments mostly.
+         */
+        synchronized int[] getSampleFrequencies(LeafReaderContext sample) throws IOException
+        {
+            IndexReader.CacheHelper helper = sample.reader().getCoreCacheHelper();
+            Object key = helper != null ? helper.getKey() : null;
+
+            if(sampleFrequencies != null && key != null && key == sampleKey)
+                return sampleFrequencies;
+
+            int[] frequencies = new int[fp.size()];
+            Terms terms = sample.reader().terms(field);
+
+            if(terms != null)
+            {
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                TermsEnum termsEnum = terms.iterator();
+                int index = 0;
+
+                for(int bit : fp)
+                {
+                    BytesRef term = new BytesRef(mapping.bitAsString(bit));
+
+                    frequencies[index++] = termsEnum.seekExact(term) ? termsEnum.docFreq() : 0;
+                }
+            }
+
+            sampleKey = key;
+            sampleFrequencies = frequencies;
+
+            return frequencies;
         }
 
 
@@ -308,11 +356,14 @@ public class SubstructureQuery extends Query
                 int size = fp.size();
                 BytesRef[] bitTerms = new BytesRef[size];
                 int[][] bitAtoms = new int[size][];
-                int[] frequencies = new int[size];
                 Integer[] order = new Integer[size];
 
+                /* the bits are ordered by their frequencies in the sample segment, which decides only how well the
+                   selected bits screen, not what is found */
+                LeafReaderContext sample = getSample(searcher);
+                int[] frequencies = sample != null ? getSampleFrequencies(sample) : new int[size];
+
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
-                TermsEnum termsEnum = getSampleTerms(searcher);
                 int index = 0;
 
                 for(int bit : fp)
@@ -326,8 +377,6 @@ public class SubstructureQuery extends Query
                     for(int atom : covered)
                         bitAtoms[index][position++] = atom;
 
-                    frequencies[index] = termsEnum != null && termsEnum.seekExact(bitTerms[index]) ? termsEnum.docFreq()
-                            : 0;
                     order[index] = index;
                     index++;
                 }
@@ -342,25 +391,6 @@ public class SubstructureQuery extends Query
                     this.terms[i] = bitTerms[order[i]];
                     this.atoms[i] = bitAtoms[order[i]];
                 }
-            }
-
-
-            /*
-             * The bits are ordered by their frequencies in the largest segment, as a sample of the index: looking
-             * every bit up in every segment for its frequency in the whole index took most of the time of a query
-             * that has few candidates. The order decides only how well the selected bits screen, not what is found.
-             */
-            private TermsEnum getSampleTerms(IndexSearcher searcher) throws IOException
-            {
-                LeafReaderContext sample = null;
-
-                for(LeafReaderContext context : searcher.getIndexReader().leaves())
-                    if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
-                        sample = context;
-
-                Terms sampleTerms = sample != null ? sample.reader().terms(field) : null;
-
-                return sampleTerms != null ? sampleTerms.iterator() : null;
             }
 
 

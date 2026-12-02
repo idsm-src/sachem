@@ -116,6 +116,9 @@
 /* the visibility map is read whole for so many rows per page of it, as that costs what asking it about the rows does */
 #define ROWS_PER_MAP_PAGE           16
 
+/* a scan of a substructure condition first probes its index for so many rows, which may be all that is read of it */
+#define PROBED_ROWS                 4096
+
 /* the selectivity of the predicates, which is that the planner takes for the operators (contsel) */
 #define PREDICATE_SELECTIVITY       0.001
 
@@ -209,6 +212,12 @@ typedef struct
     uint64 count;
     uint64 position;
     int64 *keys;            /* the addresses of the found rows in their order */
+
+    /*
+     * A scan may only probe its index at first: the rows of the addresses below the bound were found then, and the
+     * index is searched for the others once those are returned. A search that does not probe covers all addresses.
+     */
+    int64 covered;
 
     /*
      * An index-only scan has the found rows with their identifiers instead, in the order of their addresses. The rows
@@ -1426,6 +1435,7 @@ static void sachem_rescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey o
     state->count = 0;
     state->position = 0;
     state->keys = NULL;
+    state->covered = 0;
     state->hits = NULL;
     state->checked = 0;
     state->seen = 0;
@@ -1473,9 +1483,10 @@ static Datum get_query_field(HeapTupleHeader query, AttrNumber number)
 
 
 /*
- * Searches the index for one condition of a scan, whose argument is a query of the type of its operator.
+ * Searches the index for one condition of a scan, whose argument is a query of the type of its operator. A search of
+ * a substructure may be let only probe the index, for the given number of rows in a table of the given number of pages.
  */
-static jobject search_key(jobject lucene, ScanKey key, SearchOutput output)
+static jobject search_key(jobject lucene, ScanKey key, SearchOutput output, int64 probe, int64 pages)
 {
     HeapTupleHeader query = DatumGetHeapTupleHeader(key->sk_argument);
 
@@ -1484,7 +1495,8 @@ static jobject search_key(jobject lucene, ScanKey key, SearchOutput output)
                 DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
                 DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
                 DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
-                DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), output);
+                DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)), output, probe,
+                pages);
 
     if(key->sk_strategy == SIMILARITY_STRATEGY)
     {
@@ -1502,17 +1514,34 @@ static jobject search_key(jobject lucene, ScanKey key, SearchOutput output)
 
 
 /*
+ * What a search of one condition of a scan is asked for besides the condition: the addresses from which on the rows are
+ * wanted, as those below were found by a probe before, and what it may probe for itself (search_key). The search says
+ * which addresses it has covered.
+ */
+typedef struct
+{
+    int64 from;
+    int64 probe;
+    int64 pages;
+    int64 covered;
+}
+SachemPart;
+
+
+/*
  * Searches the index for one condition of a scan and returns the addresses of the found rows.
  */
-static int64 *search_keys(Relation index, jobject lucene, ScanKey key, uint64 *count)
+static int64 *search_keys(Relation index, jobject lucene, ScanKey key, SachemPart *part, uint64 *count)
 {
     jobject volatile handler = NULL;
     int64 *keys = NULL;
+    uint64 found = 0;
 
     PG_TRY();
     {
-        handler = search_key(lucene, key, SEARCH_KEYS);
-        keys = lucene_result_keys(handler, RelationGetRelationName(index), count);
+        handler = search_key(lucene, key, SEARCH_KEYS, part->probe, part->pages);
+        keys = lucene_result_keys(handler, RelationGetRelationName(index), &found);
+        part->covered = lucene_result_covered(handler);
 
         JavaDeleteRef(handler);
     }
@@ -1524,6 +1553,19 @@ static int64 *search_keys(Relation index, jobject lucene, ScanKey key, uint64 *c
     }
     PG_END_TRY();
 
+    if(part->from > 0)
+    {
+        uint64 kept = 0;
+
+        for(uint64 i = 0; i < found; i++)
+            if(keys[i] >= part->from)
+                keys[kept++] = keys[i];
+
+        found = kept;
+    }
+
+    *count = found;
+
     return keys;
 }
 
@@ -1532,7 +1574,7 @@ static int64 *search_keys(Relation index, jobject lucene, ScanKey key, uint64 *c
  * Searches the index for one condition of an index-only scan and returns the found rows: their addresses with the
  * identifiers that the index keeps for them, when it keeps any.
  */
-static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, uint64 *count)
+static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, SachemPart *part, uint64 *count)
 {
     bool identifiers = RelationGetDescr(index)->natts == 2;
     jobject volatile handler = NULL;
@@ -1541,7 +1583,8 @@ static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, uint6
 
     PG_TRY();
     {
-        handler = search_key(lucene, key, identifiers ? SEARCH_ROWS : SEARCH_KEYS);
+        handler = search_key(lucene, key, identifiers ? SEARCH_ROWS : SEARCH_KEYS, part->probe, part->pages);
+        part->covered = lucene_result_covered(handler);
 
         if(identifiers)
         {
@@ -1553,6 +1596,9 @@ static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, uint6
 
             for(uint64 i = 0; i < length; i++)
             {
+                if(rows[i].tid < part->from)
+                    continue;
+
                 /* a zero score marks a target whose matching exceeded the iteration limit */
                 if(unlikely(rows[i].score == 0))
                 {
@@ -1570,12 +1616,14 @@ static SachemHit *search_hits(Relation index, jobject lucene, ScanKey key, uint6
         }
         else
         {
-            int64 *keys = lucene_result_keys(handler, RelationGetRelationName(index), &found);
+            uint64 length;
+            int64 *keys = lucene_result_keys(handler, RelationGetRelationName(index), &length);
 
-            hits = (SachemHit *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(found, 1) * sizeof(SachemHit));
+            hits = (SachemHit *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(length, 1) * sizeof(SachemHit));
 
-            for(uint64 i = 0; i < found; i++)
-                hits[i] = (SachemHit) { .key = keys[i], .id = INDEXER_NO_ID };
+            for(uint64 i = 0; i < length; i++)
+                if(keys[i] >= part->from)
+                    hits[found++] = (SachemHit) { .key = keys[i], .id = INDEXER_NO_ID };
 
             pfree(keys);
         }
@@ -1742,6 +1790,11 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
  * outlives the call, and it is returned in the order of the addresses, by which the rows lie in the table. A scan of
  * several conditions returns the rows that the searches of all of them find.
  *
+ * Who reads a scan may be content with its first rows, like a query with a limit, which nothing tells the scan. So a
+ * scan of a single substructure condition that is estimated to find many rows only probes the index at first: it
+ * searches the rows at the start of the table. When those are returned and more are asked for, the index is searched
+ * as a whole, which costs what it costs without the probe, and the rows that the probe has covered are left out.
+ *
  * The rows of an index-only scan are returned with what the index keeps of them, and the executor looks a row up in
  * the table only when the visibility map does not say its page to be visible to all, so the scan itself has to know
  * that the query sees the rows it returns (check_hits). They are all seen when the whole table is visible to all and
@@ -1752,14 +1805,25 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
 static void search(IndexScanDesc scan, SachemScan *state)
 {
     Relation index = scan->indexRelation;
+    SachemPart part = { .from = state->covered, .probe = 0, .pages = 0, .covered = PG_INT64_MAX };
 
-    pgstat_count_index_scan(index);
+    if(part.from == 0)
+    {
+        pgstat_count_index_scan(index);
+
+        if(scan->numberOfKeys == 1 && scan->keyData[0].sk_strategy == SUBSTRUCTURE_STRATEGY && scan->heapRelation != NULL)
+        {
+            part.probe = PROBED_ROWS;
+            part.pages = RelationGetNumberOfBlocks(scan->heapRelation);
+        }
+    }
 
     #if PG_VERSION_NUM >= 180000
     if(scan->instrument != NULL)
         scan->instrument->nsearches++;
     #endif
 
+    MemoryContextReset(state->context);
     MemoryContext old = MemoryContextSwitchTo(state->context);
 
     int64 *keys = NULL;
@@ -1783,7 +1847,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
                 if(scan->xs_want_itup)
                 {
-                    SachemHit *result = search_hits(index, lucene, &scan->keyData[i], &found);
+                    SachemHit *result = search_hits(index, lucene, &scan->keyData[i], &part, &found);
 
                     /* the rows are ordered only to tell which of them all conditions have found */
                     if(scan->numberOfKeys > 1)
@@ -1802,7 +1866,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
                 }
                 else
                 {
-                    int64 *result = search_keys(index, lucene, &scan->keyData[i], &found);
+                    int64 *result = search_keys(index, lucene, &scan->keyData[i], &part, &found);
 
                     found = order_keys(result, found);
 
@@ -1834,13 +1898,13 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     state->keys = keys;
     state->hits = hits;
+    state->count = count;
     state->position = 0;
+    state->covered = part.covered;
     state->checked = 0;
     state->seen = 0;
     state->changed = false;
     state->searched = true;
-
-    state->count = count;
 
     if(hits != NULL && count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
             is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
@@ -1983,36 +2047,45 @@ static bool sachem_gettuple(IndexScanDesc scan, ScanDirection direction)
 {
     SachemScan *state = (SachemScan *) scan->opaque;
 
-    if(!state->searched)
-        search(scan, state);
-
     /* the searches verify every molecule they return, so the rows need no recheck of the conditions */
     scan->xs_recheck = false;
 
-    if(state->hits == NULL)
+    while(true)
     {
-        if(state->position >= state->count)
+        if(!state->searched)
+            search(scan, state);
+
+        if(state->hits == NULL)
+        {
+            if(state->position < state->count)
+            {
+                key_to_tid(state->keys[state->position++], &scan->xs_heaptid);
+
+                return true;
+            }
+        }
+        else
+        {
+            while(state->position >= state->seen && state->checked < state->count)
+                check_hits(scan, state);
+
+            if(state->position < state->seen)
+            {
+                SachemHit *hit = &state->hits[state->position++];
+
+                key_to_tid(hit->key, &scan->xs_heaptid);
+                set_columns(scan, state, hit->id);
+
+                return true;
+            }
+        }
+
+        /* the rows that a probe has found are returned, so the index is searched for the others */
+        if(state->covered == PG_INT64_MAX)
             return false;
 
-        key_to_tid(state->keys[state->position++], &scan->xs_heaptid);
-
-        return true;
+        state->searched = false;
     }
-
-    while(state->position >= state->seen)
-    {
-        if(state->checked >= state->count)
-            return false;
-
-        check_hits(scan, state);
-    }
-
-    SachemHit *hit = &state->hits[state->position++];
-
-    key_to_tid(hit->key, &scan->xs_heaptid);
-    set_columns(scan, state, hit->id);
-
-    return true;
 }
 
 
@@ -2420,7 +2493,7 @@ static jobject call_subsearch(jobject lucene, int32 topn, bool sort, SearchOutpu
     SubstructureArguments *args = (SubstructureArguments *) arguments;
 
     return lucene_subsearch(lucene, args->query, topn, sort, args->search, args->charge, args->isotope, args->radical,
-            args->stereo, args->aromaticity, args->tautomers, args->matchingLimit, output);
+            args->stereo, args->aromaticity, args->tautomers, args->matchingLimit, output, 0, 0);
 }
 
 

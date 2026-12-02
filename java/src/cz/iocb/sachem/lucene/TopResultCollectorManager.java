@@ -81,7 +81,7 @@ public class TopResultCollectorManager implements CollectorManager<Collector, Se
 
                         synchronized(TopResultCollectorManager.this)
                         {
-                            /* the key and the address of a hit are read only when the hit may get among the best ones */
+                            /* the key and the address of a hit are read only when it may get among the best ones */
                             if(score != 0.0f && hits == limit && score < heap[0].score)
                                 return;
 
