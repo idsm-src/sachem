@@ -2303,6 +2303,8 @@ static bool search_visible_table(Relation index, Relation table, jobject lucene,
         return false;
     }
 
+    pgstat_count_index_tuples(index, count);
+
     store_rows(store, desc, rows, count, -1);
     report_unmatched_rows(index, queryName, rows, count);
     pfree(rows);
@@ -2317,7 +2319,7 @@ static bool search_visible_table(Relation index, Relation table, jobject lucene,
  * visibility map, a row on a page that the map says to be visible to all is not looked up and keeps the identifier
  * that the index has for it. Returns whether there is such a row.
  */
-static bool check_rows(Relation table, IndexFetchTableData *fetch, TupleTableSlot *slot, Snapshot snapshot,
+static bool check_rows(Relation index, Relation table, IndexFetchTableData *fetch, TupleTableSlot *slot, Snapshot snapshot,
         AttrNumber column, SearchRow *rows, uint64 count, Buffer *map)
 {
     BlockNumber page = InvalidBlockNumber;
@@ -2350,7 +2352,11 @@ static bool check_rows(Relation table, IndexFetchTableData *fetch, TupleTableSlo
         Datum id = (Datum) 0;
 
         if(table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
+        {
+            pgstat_count_heap_fetch(index);
+
             id = slot_getattr(slot, column, &isnull);
+        }
 
         rows[i].id = isnull ? INDEXER_NO_ID : DatumGetInt32(id);
     }
@@ -2387,6 +2393,9 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
     if(topn == 0)
         return;
 
+    /* the statistics of the index count a search of a function as they count a scan */
+    pgstat_count_index_scan(index);
+
     AttrNumber column = index->rd_index->indkey.values[1];
     Snapshot snapshot = GetActiveSnapshot();
     uint64 generation;
@@ -2421,12 +2430,14 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
                         &count, &queryName);
 
                 /* the visibility map was to be trusted only if the files have not changed meanwhile */
-                if(trust && check_rows(table, fetch, slot, snapshot, column, rows, count, &map) &&
+                pgstat_count_index_tuples(index, count);
+
+                if(trust && check_rows(index, table, fetch, slot, snapshot, column, rows, count, &map) &&
                         read_meta_page(index, NULL).generation != generation)
                     trust = false;
 
                 if(!trust)
-                    check_rows(table, fetch, slot, snapshot, column, rows, count, NULL);
+                    check_rows(index, table, fetch, slot, snapshot, column, rows, count, NULL);
 
                 int32 stored = store_rows(store, desc, rows, count, topn);
 
