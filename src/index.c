@@ -34,6 +34,7 @@
 #include <access/relscan.h>
 #include <access/table.h>
 #include <access/tableam.h>
+#include <access/visibilitymap.h>
 #include <access/transam.h>
 #include <access/xact.h>
 #include <access/xlog.h>
@@ -1380,12 +1381,13 @@ static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uin
  * several conditions returns the rows that the searches of all of them find.
  */
 /*
- * Gives the searcher of an index for a search by the given snapshot, with the files as they are now.
+ * Gives the searcher of an index for a search by the given snapshot, with the files as they are now: at least as
+ * the generation says that the meta page had before they were opened, which is returned when asked for.
  *
  * The files that the backend had open may hold the address of a row that was removed since, and that another row has
  * got: such a row is one that a snapshot of a query does not see, whereas other snapshots might.
  */
-static jobject open_searcher(Relation index, Snapshot snapshot)
+static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generation)
 {
     if(unlikely(!IsMVCCSnapshot(snapshot)))
         elog(ERROR, "access method \"sachem\" supports only searches by the snapshots of queries");
@@ -1401,6 +1403,9 @@ static jobject open_searcher(Relation index, Snapshot snapshot)
     char *path = get_directory_path(&meta);
 
     check_files(index, path);
+
+    if(generation != NULL)
+        *generation = meta.generation;
 
     jobject lucene = lucene_open(get_directory_name(&meta), path, options.threads, true, meta.generation);
 
@@ -1457,7 +1462,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     if(!empty)
     {
-        jobject lucene = open_searcher(index, scan->xs_snapshot);
+        jobject lucene = open_searcher(index, scan->xs_snapshot, NULL);
 
         PG_TRY();
         {
@@ -1579,7 +1584,7 @@ jobject sachem_index_searcher(VarChar *name)
     if(index == NULL)
         return NULL;
 
-    jobject lucene = open_searcher(index, GetActiveSnapshot());
+    jobject lucene = open_searcher(index, GetActiveSnapshot(), NULL);
 
     relation_close(index, NoLock);
 
@@ -1640,6 +1645,13 @@ static SearchRow *call_search(jobject lucene, SearchCall call, void *arguments, 
  * table, which tells whether the snapshot of the query sees them, and the identifiers are taken from there. For the
  * best rows the index is so asked for more of them than are to be returned, and for still more when too many of them
  * turn out not to be seen. Rows of the same score are ordered by the identifiers that the index keeps for them.
+ *
+ * A row on a page that the visibility map says to be visible to all is not looked up: the identifier that the index
+ * keeps for it is returned. That holds only while the files are as the backend has them open. A vacuum removes the
+ * documents of dead rows from the files, notes that in the meta page, and only then lets the pages of the rows become
+ * visible to all, so a document of a dead row that the backend still has would pass for a row to return. Hence the
+ * generation of the meta page is read once more after the map was asked: when it is the one that the files were
+ * opened for, no vacuum has got as far as the map meanwhile; otherwise the rows are looked up in the table after all.
  */
 static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, int32 topn, bool sort, SearchCall call,
         void *arguments)
@@ -1655,7 +1667,10 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
 
     AttrNumber column = index->rd_index->indkey.values[1];
     Snapshot snapshot = GetActiveSnapshot();
-    jobject lucene = open_searcher(index, snapshot);
+    uint64 generation;
+    jobject lucene = open_searcher(index, snapshot, &generation);
+    Buffer map = InvalidBuffer;
+    bool trust = true;
 
     Relation table = table_open(index->rd_index->indrelid, AccessShareLock);
     TupleTableSlot *slot = table_slot_create(table, NULL);
@@ -1677,41 +1692,76 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
         {
             uint64 count;
             SearchRow *rows = call_search(lucene, call, arguments, (int32) Min(limit, INT_MAX), sort, &count);
-            int64 ranked = 0;
-            int32 stored = 0;
+            int64 ranked;
+            int32 stored;
+            bool trusted;
 
-            for(uint64 i = 0; i < count && (topn < 0 || stored < topn); i++)
+            do
             {
-                CHECK_FOR_INTERRUPTS();
+                ranked = 0;
+                stored = 0;
+                trusted = false;
 
-                ItemPointerData tid;
-                key_to_tid(rows[i].tid, &tid);
-
-                /* a zero score marks a target whose matching exceeded the iteration limit */
-                if(unlikely(rows[i].score == 0))
+                for(uint64 i = 0; i < count && (topn < 0 || stored < topn); i++)
                 {
-                    elog(NOTICE, "isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'",
-                            ItemPointerGetBlockNumber(&tid), ItemPointerGetOffsetNumber(&tid), RelationGetRelationName(index));
-                    continue;
+                    CHECK_FOR_INTERRUPTS();
+
+                    ItemPointerData tid;
+                    key_to_tid(rows[i].tid, &tid);
+
+                    /* a zero score marks a target whose matching exceeded the iteration limit */
+                    if(unlikely(rows[i].score == 0))
+                    {
+                        if(trust)
+                            elog(NOTICE, "isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'",
+                                    ItemPointerGetBlockNumber(&tid), ItemPointerGetOffsetNumber(&tid),
+                                    RelationGetRelationName(index));
+                        continue;
+                    }
+
+                    ranked++;
+
+                    Datum id;
+
+                    if(trust && VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(&tid), &map))
+                    {
+                        if(rows[i].id == INDEXER_NO_ID)
+                            continue;
+
+                        id = Int32GetDatum((int32) rows[i].id);
+                        trusted = true;
+                    }
+                    else
+                    {
+                        bool again = false;
+                        bool dead = false;
+                        bool isnull;
+
+                        if(!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
+                            continue;
+
+                        id = slot_getattr(slot, column, &isnull);
+
+                        if(isnull)
+                            continue;
+                    }
+
+                    tuplestore_putvalues(store, desc, (Datum[]) { id, Float4GetDatum(rows[i].score) }, (bool[]) { false, false });
+                    stored++;
                 }
 
-                ranked++;
-
-                bool again = false;
-                bool dead = false;
-
-                if(!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &again, &dead))
-                    continue;
-
-                bool isnull;
-                Datum id = slot_getattr(slot, column, &isnull);
-
-                if(isnull)
-                    continue;
-
-                tuplestore_putvalues(store, desc, (Datum[]) { id, Float4GetDatum(rows[i].score) }, (bool[]) { false, false });
-                stored++;
+                /* the visibility map was to be trusted only if the files have not changed meanwhile */
+                if(trusted && read_meta_page(index, NULL).generation != generation)
+                {
+                    tuplestore_clear(store);
+                    trust = false;
+                }
+                else
+                {
+                    trusted = false;
+                }
             }
+            while(trusted);
 
             /* done with all rows, with enough of the best ones, or when the index has no more rows to give */
             if(topn < 0 || stored == topn || ranked < limit || limit >= INT_MAX)
@@ -1731,6 +1781,9 @@ static void search_rows(Relation index, Tuplestorestate *store, TupleDesc desc, 
 
     MemoryContextSwitchTo(old);
     MemoryContextDelete(context);
+
+    if(map != InvalidBuffer)
+        ReleaseBuffer(map);
 
     table_index_fetch_end(fetch);
     ExecDropSingleTupleTableSlot(slot);
@@ -1837,7 +1890,7 @@ Datum sachem_index_messages(PG_FUNCTION_ARGS)
 
     AttrNumber column = RelationGetDescr(index)->natts == 2 ? index->rd_index->indkey.values[1] : InvalidAttrNumber;
     Snapshot snapshot = GetActiveSnapshot();
-    jobject lucene = open_searcher(index, snapshot);
+    jobject lucene = open_searcher(index, snapshot, NULL);
 
     IndexMessage *messages;
     uint64 count;
