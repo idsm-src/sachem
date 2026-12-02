@@ -39,7 +39,7 @@ public class CRNGFingerprint extends Fingerprint
     private static final int[][] needs;
     private static final int needCount;
 
-    /* the numbers of the elements, by their atomic numbers, and of the kinds of the bonds, in a hash table of their keys */
+    /* the numbers of the elements, by their atomic numbers, and of the kinds of the bonds, in a hash table of keys */
     private static final int[] elementNeeds = new int[256];
     private static final int[] bondKeys;
     private static final int[] bondNeeds;

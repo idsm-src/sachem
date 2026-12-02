@@ -105,6 +105,10 @@ public class SGFingerprint extends Fingerprint
     /*
      * Hashes the subgraphs of a molecule.
      *
+     * The subgraphs are found by adding a bond to a subgraph found before, so the hasher keeps one subgraph, to which
+     * a bond is added and from which the bond added last is taken away: the subgraph is not described anew for every
+     * hash, which would cost as much as hashing it.
+     *
      * The hash of a subgraph does not depend on how its atoms and bonds are numbered. The leaves of the subgraph are
      * removed, layer by layer: a leaf is hashed from its atom, its bond and the hashes of the leaves that were removed
      * from it before, and the hash is given to the atom that the leaf hangs on. A tree so ends at its centre: an atom,
@@ -117,15 +121,25 @@ public class SGFingerprint extends Fingerprint
     {
         private final Molecule molecule;
 
-        /* the atoms of the subgraph, by which the other arrays are indexed, and their number */
+        /* the atoms of the subgraph, by which the other arrays are indexed, in the order in which they came */
         private final int[] atoms;
         private int count;
 
+        /* where the atoms of the molecule are among the atoms of the subgraph, -1 for those that are not there */
+        private final int[] positions;
+
+        /* the bonds of the subgraph in the order in which they were added: their atoms, and how many of them came */
+        private final int[] ends;
+        private final int[] brought;
+        private int size;
+
         private final int[] hashes;         /* the hashes of the atoms themselves */
         private final int[] sizes;          /* the numbers of the neighbours of the atoms in the subgraph */
-        private final int[] degrees;        /* the numbers of the neighbours that are not removed */
         private final int[][] neighbors;
         private final int[][] bonds;        /* the hashes of the bonds to the neighbours */
+
+        /* what the removal of the leaves works with */
+        private final int[] degrees;        /* the numbers of the neighbours that are not removed */
         private final int[][] covers;       /* the hashes of the leaves that were removed from the atoms */
         private final int[] coverSizes;
         private final boolean[] removed;
@@ -142,35 +156,73 @@ public class SGFingerprint extends Fingerprint
 
             this.molecule = molecule;
             this.atoms = new int[maxAtoms];
+            this.positions = new int[molecule.getAtomCount()];
+            this.ends = new int[2 * maxBonds];
+            this.brought = new int[maxBonds];
             this.hashes = new int[maxAtoms];
             this.sizes = new int[maxAtoms];
-            this.degrees = new int[maxAtoms];
             this.neighbors = new int[maxAtoms][maxBonds];
             this.bonds = new int[maxAtoms][maxBonds];
+            this.degrees = new int[maxAtoms];
             this.covers = new int[maxAtoms][maxBonds];
             this.coverSizes = new int[maxAtoms];
             this.removed = new boolean[maxAtoms];
             this.leaf = new boolean[maxAtoms];
             this.layer = new int[maxAtoms];
             this.cycle = new int[2 * maxAtoms];
+
+            Arrays.fill(positions, -1);
         }
 
 
-        /* the index of an atom of the subgraph, which the atom gets when it is met first */
+        /* the index of an atom in the subgraph, which the atom gets when a bond brings it */
         private int index(int atom)
         {
-            for(int i = 0; i < count; i++)
-                if(atoms[i] == atom)
-                    return i;
+            int index = positions[atom];
 
-            atoms[count] = atom;
-            hashes[count] = hashAtom(molecule, atom);
-            sizes[count] = 0;
-            degrees[count] = 0;
-            coverSizes[count] = 0;
-            removed[count] = false;
+            if(index == -1)
+            {
+                index = positions[atom] = count++;
 
-            return count++;
+                atoms[index] = atom;
+                hashes[index] = hashAtom(molecule, atom);
+                sizes[index] = 0;
+            }
+
+            return index;
+        }
+
+
+        /* adds a bond of the molecule to the subgraph */
+        private void push(int bond)
+        {
+            int before = count;
+            int type = hashBond(molecule, bond);
+            int a0 = index(molecule.getBondAtom(bond, 0));
+            int a1 = index(molecule.getBondAtom(bond, 1));
+
+            neighbors[a0][sizes[a0]] = a1;
+            bonds[a0][sizes[a0]++] = type;
+
+            neighbors[a1][sizes[a1]] = a0;
+            bonds[a1][sizes[a1]++] = type;
+
+            ends[2 * size] = a0;
+            ends[2 * size + 1] = a1;
+            brought[size++] = count - before;
+        }
+
+
+        /* takes the bond that was added last away from the subgraph, with the atoms that it has brought */
+        private void pop()
+        {
+            size--;
+
+            sizes[ends[2 * size]]--;
+            sizes[ends[2 * size + 1]]--;
+
+            for(int i = 0; i < brought[size]; i++)
+                positions[atoms[--count]] = -1;
         }
 
 
@@ -200,26 +252,19 @@ public class SGFingerprint extends Fingerprint
 
 
         /*
-         * Hashes the subgraph of the given bonds of the molecule; returns NONE for a subgraph that is not hashed.
+         * Hashes the subgraph; returns NONE for a subgraph that is not hashed.
          */
-        private long hash(int[] path, int length)
+        private long hash()
         {
-            count = 0;
+            /* a connected subgraph that has more bonds than atoms has more cycles than one */
+            if(size > count)
+                return NONE;
 
-            for(int p = 0; p < length; p++)
+            for(int a = 0; a < count; a++)
             {
-                int bond = path[p];
-                int type = hashBond(molecule, bond);
-                int a0 = index(molecule.getBondAtom(bond, 0));
-                int a1 = index(molecule.getBondAtom(bond, 1));
-
-                neighbors[a0][sizes[a0]] = a1;
-                bonds[a0][sizes[a0]++] = type;
-                degrees[a0]++;
-
-                neighbors[a1][sizes[a1]] = a0;
-                bonds[a1][sizes[a1]++] = type;
-                degrees[a1]++;
+                degrees[a] = sizes[a];
+                coverSizes[a] = 0;
+                removed[a] = false;
             }
 
 
@@ -437,10 +482,10 @@ public class SGFingerprint extends Fingerprint
         }
 
 
-        /* counts the subgraph of the first bonds of the path */
+        /* counts the subgraph of the first bonds of the path, which is the one that the hasher has */
         private void add(int length)
         {
-            long hash = hasher.hash(path, length);
+            long hash = hasher.hash();
 
             if(hash == NONE)
                 return;
@@ -495,9 +540,12 @@ public class SGFingerprint extends Fingerprint
                             stack[stackCount++] = bid;
 
                     path[length] = next;
+                    hasher.push(next);
 
                     System.arraycopy(forbidden, 0, this.forbidden[length], 0, forbidden.length);
                     walk(length + 1, stack, stackCount, this.forbidden[length]);
+
+                    hasher.pop();
                 }
             }
         }
@@ -527,6 +575,7 @@ public class SGFingerprint extends Fingerprint
 
                 // start the recursive path building with the current bond
                 path[0] = i;
+                hasher.push(i);
 
                 // neighbors of this bond are the next candidates
                 int[] stack = stacks[0];
@@ -538,6 +587,8 @@ public class SGFingerprint extends Fingerprint
                 System.arraycopy(started, 0, forbidden[0], 0, started.length);
 
                 walk(1, stack, nbrs[i].length, forbidden[0]);
+
+                hasher.pop();
             }
         }
     }
