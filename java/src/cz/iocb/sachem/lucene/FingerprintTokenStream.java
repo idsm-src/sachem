@@ -1,35 +1,44 @@
 package cz.iocb.sachem.lucene;
 
-import java.io.IOException;
-import java.util.Collection;
-import java.util.Iterator;
 import org.apache.lucene.analysis.TokenStream;
-import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.analysis.tokenattributes.BytesTermAttribute;
+import org.apache.lucene.util.BytesRef;
 
 
 
+/*
+ * The bits of a fingerprint as the terms of a field of a document. A molecule has about a thousand of them, so a term
+ * is given as its bytes, written into one buffer for all the terms, and no text is made of a bit.
+ */
 public class FingerprintTokenStream extends TokenStream
 {
-    private final CharTermAttribute charTermAttribute = addAttribute(CharTermAttribute.class);
-    private final FingerprintBitMapping mapping = new FingerprintBitMapping();
-    private Iterator<Integer> iterator;
+    private final BytesTermAttribute attribute = addAttribute(BytesTermAttribute.class);
+    private final BytesRef term = new BytesRef(new byte[FingerprintBitMapping.length]);
+    private final int[] bits;
+    private int position = 0;
 
 
-    public FingerprintTokenStream(Collection<Integer> fp)
+    public FingerprintTokenStream(int[] bits)
     {
-        iterator = fp.iterator();
+        this.bits = bits;
     }
 
 
     @Override
-    public boolean incrementToken() throws IOException
+    public void reset()
     {
-        charTermAttribute.setEmpty();
+        position = 0;
+    }
 
-        if(!iterator.hasNext())
+
+    @Override
+    public boolean incrementToken()
+    {
+        if(position == bits.length)
             return false;
 
-        charTermAttribute.append(mapping.bitAsString(iterator.next()));
+        FingerprintBitMapping.write(bits[position++], term.bytes);
+        attribute.setBytesRef(term);
 
         return true;
     }

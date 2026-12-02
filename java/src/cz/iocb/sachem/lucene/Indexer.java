@@ -646,10 +646,10 @@ public class Indexer
 
 
         /* substructure index */
-        Set<Integer> subFp = IOCBFingerprint.getSubstructureFingerprint(molecule);
+        int[] subFp = IOCBFingerprint.getSubstructureFingerprint(molecule);
 
         document.add(new BinaryDocValuesField(Settings.substructureFieldName, new BytesRef(binary)));
-        document.add(new IntPoint(Settings.substructureFieldName, subFp.size()));
+        document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
         document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
 
 
@@ -674,8 +674,14 @@ public class Indexer
         for(List<Integer> seg : simFp)
             bits.addAll(seg);
 
+        int[] simBits = new int[bits.size()];
+        int count = 0;
 
-        document.add(new Field(Settings.similarityFieldName, new FingerprintTokenStream(bits), similarityType));
+        for(int bit : bits)
+            simBits[count++] = bit;
+
+
+        document.add(new Field(Settings.similarityFieldName, new FingerprintTokenStream(simBits), similarityType));
         document.add(new BinaryDocValuesField(Settings.similarityFieldName, new BytesRef(array)));
 
         for(int size = 0, i = 0; i < simFp.size(); i++)
