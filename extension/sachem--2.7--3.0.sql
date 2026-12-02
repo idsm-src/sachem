@@ -1,2 +1,34 @@
 -- complain if script is sourced in psql, rather than via ALTER EXTENSION
 \echo Use "ALTER EXTENSION sachem UPDATE TO '3.0'" to load this file. \quit
+
+
+-- The index access method "sachem" lets the database maintain and search an index of the molecules of a column like any
+-- other index of its own, CREATE INDEX ... USING sachem (molfile). A query is a value of one of the types below, made
+-- by the function of the same name, whose arguments default as those of the search functions do. The operators @> and
+-- % select the rows whose molecules match a query, a substructure query and a similarity query respectively.
+CREATE FUNCTION "index_handler"(internal) RETURNS index_am_handler AS 'MODULE_PATHNAME', 'sachem_index_handler' LANGUAGE C;
+CREATE ACCESS METHOD sachem TYPE INDEX HANDLER "index_handler";
+
+CREATE TYPE substructure_query AS (query varchar, search_mode search_mode, charge_mode charge_mode, isotope_mode isotope_mode, radical_mode radical_mode, stereo_mode stereo_mode, aromaticity_mode aromaticity_mode, tautomer_mode tautomer_mode, matching_limit bigint);
+CREATE TYPE similarity_query AS (query varchar, threshold float4, radius int, aromaticity_mode aromaticity_mode, tautomer_mode tautomer_mode);
+
+CREATE FUNCTION "substructure_query"(query varchar, search_mode search_mode = 'SUBSTRUCTURE', charge_mode charge_mode = 'DEFAULT_AS_ANY', isotope_mode isotope_mode = 'IGNORE', radical_mode radical_mode = 'IGNORE', stereo_mode stereo_mode = 'IGNORE', aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE', matching_limit bigint = 0) RETURNS substructure_query AS $$
+    SELECT ROW($1, $2, $3, $4, $5, $6, $7, $8, $9)::sachem.substructure_query
+$$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION "similarity_query"(query varchar, threshold float4 = 0.85, radius int = 1, aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE') RETURNS similarity_query AS $$
+    SELECT ROW($1, $2, $3, $4, $5)::sachem.similarity_query
+$$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
+
+-- The functions of the operators are declared expensive, as they are: a scan of an index does not call them, and no
+-- plan that would call one for every row of a table should look better than a scan. They are PARALLEL RESTRICTED like
+-- the search functions, so a scan of an index runs in the leader of a parallel query, where the JVM is.
+CREATE FUNCTION "has_substructure"(text, substructure_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_has_substructure' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
+CREATE FUNCTION "is_similar"(text, similarity_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_is_similar' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
+
+CREATE OPERATOR @> (LEFTARG = text, RIGHTARG = substructure_query, FUNCTION = "has_substructure", RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR % (LEFTARG = text, RIGHTARG = similarity_query, FUNCTION = "is_similar", RESTRICT = contsel, JOIN = contjoinsel);
+
+CREATE OPERATOR CLASS molfile_ops DEFAULT FOR TYPE text USING sachem AS
+    OPERATOR 1 @> (text, substructure_query),
+    OPERATOR 2 % (text, similarity_query);

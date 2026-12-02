@@ -9,6 +9,7 @@
 #include "enum.h"
 #include "java.h"
 #include "sachem.h"
+#include "search.h"
 
 
 static bool initialized = false;
@@ -106,7 +107,7 @@ static void load_enum_oids(void)
 }
 
 
-static void lucene_search_init(void)
+void lucene_search_init(void)
 {
     if(likely(initialized))
     {
@@ -162,7 +163,7 @@ static void lucene_search_init(void)
     getMessageMethod = (*env)->GetMethodID(env, cdkExceptionClass, "getMessage", "()Ljava/lang/String;");
     java_check_exception(__func__);
 
-    getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;I)Lcz/iocb/sachem/lucene/Searcher;");
+    getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;IZ)Lcz/iocb/sachem/lucene/Searcher;");
     java_check_exception(__func__);
 
     indexSizeMethod = (*env)->GetMethodID(env, searcherClass, "indexSize", "()I");
@@ -195,7 +196,7 @@ static void lucene_search_init(void)
     lengthField = (*env)->GetFieldID(env, resultClass, "length", "I");
     java_check_exception(__func__);
 
-    idsField = (*env)->GetFieldID(env, resultClass, "ids", "[I");
+    idsField = (*env)->GetFieldID(env, resultClass, "ids", "[J");
     java_check_exception(__func__);
 
     scoresField = (*env)->GetFieldID(env, resultClass, "scores", "[F");
@@ -206,15 +207,13 @@ static void lucene_search_init(void)
 }
 
 
-static jobject lucene_get(VarChar *index)
+/*
+ * Gives the searcher of the index in the directory of the path, which the Java side keeps under the name. The searches
+ * of an index of the access method return the addresses of rows (tids), the others the identifiers of compounds.
+ */
+jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids)
 {
     lucene_search_init();
-
-
-    IndexConfig config = get_index_config(configQueryPlan, index);
-    int32 version = config.version;
-    int32 threads = config.threads;
-
 
     jstring volatile name = NULL;
     jstring volatile folder = NULL;
@@ -222,13 +221,13 @@ static jobject lucene_get(VarChar *index)
 
     PG_TRY();
     {
-        name = (*env)->NewStringUTF(env, text_to_cstring(index));
+        name = (*env)->NewStringUTF(env, indexName);
         java_check_exception(__func__);
 
-        folder = (*env)->NewStringUTF(env, get_index_path(text_to_cstring(index), version));
+        folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getMethod, name, folder, threads);
+        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getMethod, name, folder, threads, (jboolean) tids);
         java_check_exception(__func__);
 
         JavaDeleteRef(name);
@@ -247,7 +246,18 @@ static jobject lucene_get(VarChar *index)
 }
 
 
-static void lucene_free(jobject lucene)
+static jobject lucene_get(VarChar *index)
+{
+    lucene_search_init();
+
+    IndexConfig config = get_index_config(configQueryPlan, index);
+    char *indexName = text_to_cstring(index);
+
+    return lucene_open(indexName, get_index_path(indexName, config.version), config.threads, false);
+}
+
+
+void lucene_free(jobject lucene)
 {
     JavaDeleteRef(lucene);
 }
@@ -340,18 +350,38 @@ static Tuplestorestate *init_result_store(FunctionCallInfo fcinfo, TupleDesc *de
 }
 
 
+/*
+ * The name of the query of a search result as the notices about its targets present it.
+ */
+static char *get_query_name(jstring name)
+{
+    const char *mstr = name != NULL ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
+
+    if(mstr == NULL)
+    {
+        (*env)->ExceptionClear(env);
+        return "<unknown>";
+    }
+
+    char *queryName = mstr[0] == '\0' ? "<unnamed>" : psprintf("'%s'", mstr);
+    (*env)->ReleaseStringUTFChars(env, name, mstr);
+
+    return queryName;
+}
+
+
 static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar *index, jobject handler)
 {
     jstring volatile name = NULL;
-    jintArray volatile idsArray = NULL;
+    jlongArray volatile idsArray = NULL;
     jfloatArray volatile scoresArray = NULL;
-    jint *volatile ids = NULL;
+    jlong *volatile ids = NULL;
     jfloat *volatile scores = NULL;
 
     PG_TRY();
     {
         name = (jstring) (*env)->GetObjectField(env, handler, nameField);
-        idsArray = (jintArray) (*env)->GetObjectField(env, handler, idsField);
+        idsArray = (jlongArray) (*env)->GetObjectField(env, handler, idsField);
         scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
         jint length = (*env)->GetIntField(env, handler, lengthField);
         java_check_exception(__func__);
@@ -359,7 +389,7 @@ static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar 
         if(unlikely(length > (*env)->GetArrayLength(env, idsArray) || length > (*env)->GetArrayLength(env, scoresArray)))
             elog(ERROR, "%s: inconsistent search result", __func__);
 
-        ids = (*env)->GetIntArrayElements(env, idsArray, NULL);
+        ids = (*env)->GetLongArrayElements(env, idsArray, NULL);
         scores = (*env)->GetFloatArrayElements(env, scoresArray, NULL);
 
         if(unlikely(ids == NULL || scores == NULL))
@@ -381,37 +411,26 @@ static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar 
                 if(queryName == NULL)
                 {
                     indexName = text_to_cstring(index);
-                    const char *mstr = name != NULL ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
-
-                    if(mstr == NULL)
-                    {
-                        (*env)->ExceptionClear(env);
-                        queryName = "<unknown>";
-                    }
-                    else
-                    {
-                        queryName = mstr[0] == '\0' ? "<unnamed>" : psprintf("'%s'", mstr);
-                        (*env)->ReleaseStringUTFChars(env, name, mstr);
-                    }
+                    queryName = get_query_name(name);
                 }
 
-                elog(NOTICE, "%s: isomorphism: iteration limit exceeded for target %i in index '%s'", queryName, ids[i], indexName);
+                elog(NOTICE, "%s: isomorphism: iteration limit exceeded for target %i in index '%s'", queryName, (int32) ids[i], indexName);
                 continue;
             }
 
-            Datum values[2] = { Int32GetDatum(ids[i]), Float4GetDatum(scores[i]) };
+            Datum values[2] = { Int32GetDatum((int32) ids[i]), Float4GetDatum(scores[i]) };
             bool nulls[2] = { false, false };
 
             tuplestore_putvalues(store, desc, values, nulls);
         }
 
-        JavaDeleteIntegerArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
         JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
         JavaDeleteRef(name);
     }
     PG_CATCH();
     {
-        JavaDeleteIntegerArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
         JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
         JavaDeleteRef(name);
 
@@ -422,10 +441,85 @@ static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar 
 
 
 /*
+ * Copies the keys of the documents that a search has found into an array of the current memory context. A zero score
+ * marks a target whose matching exceeded the iteration limit, which is reported and left out, as the search functions
+ * do. The keys are those of an index of the access method, the addresses of rows.
+ */
+int64 *lucene_result_keys(jobject handler, const char *indexName, uint64 *count)
+{
+    jstring volatile name = NULL;
+    jlongArray volatile idsArray = NULL;
+    jfloatArray volatile scoresArray = NULL;
+    jlong *volatile ids = NULL;
+    jfloat *volatile scores = NULL;
+    int64 *volatile keys = NULL;
+    uint64 volatile found = 0;
+
+    PG_TRY();
+    {
+        name = (jstring) (*env)->GetObjectField(env, handler, nameField);
+        idsArray = (jlongArray) (*env)->GetObjectField(env, handler, idsField);
+        scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
+        jint length = (*env)->GetIntField(env, handler, lengthField);
+        java_check_exception(__func__);
+
+        if(unlikely(length > (*env)->GetArrayLength(env, idsArray) || length > (*env)->GetArrayLength(env, scoresArray)))
+            elog(ERROR, "%s: inconsistent search result", __func__);
+
+        ids = (*env)->GetLongArrayElements(env, idsArray, NULL);
+        scores = (*env)->GetFloatArrayElements(env, scoresArray, NULL);
+
+        if(unlikely(ids == NULL || scores == NULL))
+        {
+            java_check_exception(__func__);
+            elog(ERROR, "out of memory");
+        }
+
+        keys = (int64 *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(length, 1) * sizeof(int64));
+        char *queryName = NULL;
+
+        for(int i = 0; i < length; i++)
+        {
+            if(unlikely(scores[i] == 0))
+            {
+                CHECK_FOR_INTERRUPTS();
+
+                if(queryName == NULL)
+                    queryName = get_query_name(name);
+
+                elog(NOTICE, "%s: isomorphism: iteration limit exceeded for the row (%u,%u) of index '%s'", queryName,
+                        (uint32) (ids[i] >> 16), (uint32) (ids[i] & 0xffff), indexName);
+                continue;
+            }
+
+            keys[found++] = ids[i];
+        }
+
+        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
+        JavaDeleteRef(name);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
+        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
+        JavaDeleteRef(name);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    *count = found;
+
+    return keys;
+}
+
+
+/*
  * The index keeps the similarity fingerprints of the radii up to maxSimilarityRadius only, and no threshold up to 0 or
  * over 1 selects anything meaningful (a zero score marks a target whose matching exceeded the iteration limit).
  */
-static void check_similarity_arguments(float4 threshold, int32 radius)
+void check_similarity_arguments(float4 threshold, int32 radius)
 {
     if(!(threshold > 0 && threshold <= 1))
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -452,7 +546,7 @@ static jobject call_subsearch(jobject lucene, jbyteArray queryArray, int32 topn,
 }
 
 
-static jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
+jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge,
         Oid isotope, Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
 {
     jbyteArray volatile queryArray = NULL;
@@ -511,7 +605,7 @@ static jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool
 }
 
 
-static jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
+jobject lucene_simsearch(jobject lucene, VarChar *query, int32 topn, bool sort, float4 threshold, int32 radius,
         Oid aromaticity, Oid tautomers)
 {
     jbyteArray volatile queryArray = NULL;

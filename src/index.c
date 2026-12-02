@@ -1,0 +1,759 @@
+/*
+ * The index access method "sachem": an index of the molecules of a column, which the database creates, searches and
+ * drops like any other index, whereas the molecules are indexed and searched by the Lucene indexes of the Java side.
+ *
+ * The relation of an index holds a single page, the meta page, which names the directory holding the Lucene files of
+ * the index. The documents of the Lucene index are keyed by the addresses of the rows (tids) and there is one for
+ * every version of a row, like the entries of any other index of the database: a scan returns the addresses of all
+ * versions matching its query and the database itself decides which of them the snapshot of the scan sees.
+ */
+#include <postgres.h>
+#include <access/amapi.h>
+#include <access/generic_xlog.h>
+#include <access/genam.h>
+#include <access/reloptions.h>
+#include <access/relscan.h>
+#include <access/tableam.h>
+#include <catalog/index.h>
+#include <commands/vacuum.h>
+#include <executor/executor.h>
+#include <miscadmin.h>
+#include <nodes/pathnodes.h>
+#include <pgstat.h>
+#include <storage/bufmgr.h>
+#include <storage/bufpage.h>
+#include <storage/fd.h>
+#include <utils/memutils.h>
+#include <utils/rel.h>
+#include <utils/selfuncs.h>
+#include <limits.h>
+#include "index.h"
+#include "indexer.h"
+#include "java.h"
+#include "sachem.h"
+#include "search.h"
+
+
+#if PG_VERSION_NUM < 170000
+#error "the access method of sachem requires PostgreSQL 17 or newer"
+#endif
+
+
+#define META_BLOCK                  0
+#define META_MAGIC                  0x53414348
+#define META_VERSION                1
+
+/* the strategies of the operator class: the numbers of its operators */
+#define SUBSTRUCTURE_STRATEGY       1
+#define SIMILARITY_STRATEGY         2
+
+#define DEFAULT_THREADS             4
+#define DEFAULT_SEGMENTS            4
+#define DEFAULT_BUFFERED_DOCS       1000
+#define DEFAULT_BUFFER_SIZE         64.0
+
+
+/*
+ * The meta page of an index. The directory of the Lucene files is named by a random number and not by the relation,
+ * as the database gives a relation other files without telling the access method (ALTER INDEX ... SET TABLESPACE
+ * copies the pages into them), whereas an index built anew (REINDEX, TRUNCATE) gets a new meta page and so a directory
+ * of its own.
+ */
+typedef struct
+{
+    uint32 magic;
+    uint32 version;
+    uint64 directory;
+    uint64 generation;      /* the number of the commits of the Lucene files */
+}
+SachemMetaPage;
+
+
+/* the options of an index (WITH (...)), as the database parses them */
+typedef struct
+{
+    int32 vl_len_;          /* varlena header (do not touch directly!) */
+    int threads;
+    int segments;
+    int bufferedDocs;
+    double bufferSize;
+}
+SachemOptions;
+
+
+typedef struct
+{
+    jobject indexer;
+    MemoryContext context;  /* reset after every row */
+    double indexed;
+    uint64 warnings;
+    uint64 errors;
+}
+SachemBuild;
+
+
+typedef struct
+{
+    MemoryContext context;  /* holds the result of the search */
+    bool searched;
+    uint64 count;
+    uint64 position;
+    int64 *keys;            /* the addresses of the found rows in their order */
+}
+SachemScan;
+
+
+static relopt_kind optionKind;
+
+static const relopt_parse_elt optionTable[] =
+{
+    { .optname = "threads", .opttype = RELOPT_TYPE_INT, .offset = offsetof(SachemOptions, threads) },
+    { .optname = "segments", .opttype = RELOPT_TYPE_INT, .offset = offsetof(SachemOptions, segments) },
+    { .optname = "buffered_docs", .opttype = RELOPT_TYPE_INT, .offset = offsetof(SachemOptions, bufferedDocs) },
+    { .optname = "buffer_size", .opttype = RELOPT_TYPE_REAL, .offset = offsetof(SachemOptions, bufferSize) }
+};
+
+
+#define ST_SORT sort_keys
+#define ST_ELEMENT_TYPE int64
+#define ST_COMPARE(a, b) (*(a) < *(b) ? -1 : (*(a) > *(b) ? 1 : 0))
+#define ST_SCOPE static
+#define ST_DEFINE
+#include <lib/sort_template.h>
+
+
+void sachem_index_init(void)
+{
+    optionKind = add_reloption_kind();
+
+    add_int_reloption(optionKind, "threads", "Number of threads searching the index",
+            DEFAULT_THREADS, 1, 1024, ShareUpdateExclusiveLock);
+
+    add_int_reloption(optionKind, "segments", "Number of segments the index is merged into",
+            DEFAULT_SEGMENTS, 1, 1024, ShareUpdateExclusiveLock);
+
+    add_int_reloption(optionKind, "buffered_docs", "Number of molecules buffered before they are written, zero for no limit",
+            DEFAULT_BUFFERED_DOCS, 0, INT_MAX, ShareUpdateExclusiveLock);
+
+    add_real_reloption(optionKind, "buffer_size", "Megabytes of molecules buffered before they are written, zero for no limit",
+            DEFAULT_BUFFER_SIZE, 0, 65536, ShareUpdateExclusiveLock);
+}
+
+
+static bytea *sachem_options(Datum reloptions, bool validate)
+{
+    SachemOptions *options = (SachemOptions *) build_reloptions(reloptions, validate, optionKind, sizeof(SachemOptions),
+            optionTable, lengthof(optionTable));
+
+    /* the indexer has to be told by one of the limits when to write what it buffers */
+    if(validate && options != NULL && options->bufferedDocs == 0 && options->bufferSize == 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                errmsg("buffered_docs and buffer_size cannot both be zero")));
+
+    return (bytea *) options;
+}
+
+
+static SachemOptions get_options(Relation index)
+{
+    if(index->rd_options != NULL)
+        return *(SachemOptions *) index->rd_options;
+
+    return (SachemOptions) { .threads = DEFAULT_THREADS, .segments = DEFAULT_SEGMENTS,
+        .bufferedDocs = DEFAULT_BUFFERED_DOCS, .bufferSize = DEFAULT_BUFFER_SIZE };
+}
+
+
+static inline int64 tid_to_key(ItemPointer tid)
+{
+    return ((int64) ItemPointerGetBlockNumber(tid) << 16) | ItemPointerGetOffsetNumber(tid);
+}
+
+
+static inline void key_to_tid(int64 key, ItemPointer tid)
+{
+    ItemPointerSet(tid, (BlockNumber) (key >> 16), (OffsetNumber) (key & 0xffff));
+}
+
+
+/*
+ * The directories of the indexes of the access method lie next to those of the indexes of the configuration, which
+ * are named by the names of their indexes: a hyphen, which no such name can have, keeps the two kinds apart.
+ */
+static char *get_directory_name(uint64 directory)
+{
+    return psprintf("index-%016" PRIx64, directory);
+}
+
+
+static char *get_directory_path(uint64 directory)
+{
+    return psprintf("%s/%s", get_database_path(), get_directory_name(directory));
+}
+
+
+static uint64 create_directory(void)
+{
+    make_directory(psprintf("%s/sachem_indexes", DataDir));
+    make_directory(get_database_path());
+
+    for(int attempt = 0; attempt < 16; attempt++)
+    {
+        uint64 directory;
+
+        if(unlikely(!pg_strong_random(&directory, sizeof(directory))))
+            elog(ERROR, "%s: pg_strong_random() failed", __func__);
+
+        char *path = get_directory_path(directory);
+
+        if(likely(mkdir(path, S_IRUSR | S_IWUSR | S_IXUSR) == 0))
+            return directory;
+
+        if(unlikely(errno != EEXIST))
+            ereport(ERROR, (errcode_for_file_access(), errmsg("could not create directory \"%s\": %m", path)));
+    }
+
+    elog(ERROR, "%s: no unused name of a directory was found", __func__);
+}
+
+
+/*
+ * Writes the meta page of a new index, which becomes the first page of its relation.
+ */
+static void write_meta_page(Relation index, uint64 directory, uint64 generation)
+{
+    Buffer buffer = ExtendBufferedRel(BMR_REL(index), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+
+    if(unlikely(BufferGetBlockNumber(buffer) != META_BLOCK))
+        elog(ERROR, "index \"%s\" already contains data", RelationGetRelationName(index));
+
+    GenericXLogState *state = GenericXLogStart(index);
+    Page page = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
+
+    PageInit(page, BLCKSZ, 0);
+
+    SachemMetaPage *meta = (SachemMetaPage *) PageGetContents(page);
+    meta->magic = META_MAGIC;
+    meta->version = META_VERSION;
+    meta->directory = directory;
+    meta->generation = generation;
+
+    /* what lies between pd_lower and pd_upper is taken for unused and is not written to the log */
+    ((PageHeader) page)->pd_lower = (char *) meta + sizeof(SachemMetaPage) - (char *) page;
+
+    GenericXLogFinish(state);
+    UnlockReleaseBuffer(buffer);
+}
+
+
+static SachemMetaPage read_meta_page(Relation index)
+{
+    Buffer buffer = ReadBuffer(index, META_BLOCK);
+    LockBuffer(buffer, BUFFER_LOCK_SHARE);
+
+    SachemMetaPage meta = *(SachemMetaPage *) PageGetContents(BufferGetPage(buffer));
+
+    UnlockReleaseBuffer(buffer);
+
+    if(unlikely(meta.magic != META_MAGIC || meta.version != META_VERSION))
+        ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED), errmsg("index \"%s\" has no meta page that this version "
+                "of the access method \"sachem\" reads", RelationGetRelationName(index))));
+
+    return meta;
+}
+
+
+static void build_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull, bool tupleIsAlive, void *data)
+{
+    SachemBuild *state = (SachemBuild *) data;
+
+    /* a row without a molecule matches no query, so it has no document */
+    if(isnull[0])
+        return;
+
+    MemoryContext old = MemoryContextSwitchTo(state->context);
+
+    struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
+    VarChar *message = indexer_add(state->indexer, tid_to_key(tid), VARDATA_ANY(molfile), VARSIZE_ANY_EXHDR(molfile));
+
+    state->indexed++;
+
+    if(unlikely(message != NULL))
+    {
+        char *text = text_to_cstring(message);
+
+        if(strncmp(text, "warning:", 8) == 0)
+            state->warnings++;
+        else
+            state->errors++;
+
+        elog(DEBUG1, "index \"%s\", row (%u,%u): %s", RelationGetRelationName(index),
+                ItemPointerGetBlockNumber(tid), ItemPointerGetOffsetNumber(tid), text);
+    }
+
+    MemoryContextSwitchTo(old);
+    MemoryContextReset(state->context);
+}
+
+
+/*
+ * Builds an index from the rows of its table: the Lucene files in a new directory, then the meta page naming it. The
+ * files are complete and synchronized to the disk before the meta page is written, so the page never names files that
+ * a crash could leave incomplete. A build that fails removes its directory; one whose transaction is rolled back
+ * later leaves it behind.
+ */
+static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *indexInfo)
+{
+    if(index->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                errmsg("access method \"sachem\" does not support temporary and unlogged tables")));
+
+    if(unlikely(RelationGetNumberOfBlocks(index) != 0))
+        elog(ERROR, "index \"%s\" already contains data", RelationGetRelationName(index));
+
+    SachemOptions options = get_options(index);
+    uint64 directory = create_directory();
+    char *path = get_directory_path(directory);
+
+    SachemBuild state = { .indexer = NULL, .indexed = 0, .warnings = 0, .errors = 0 };
+    state.context = AllocSetContextCreate(CurrentMemoryContext, "sachem index build", ALLOCSET_DEFAULT_SIZES);
+
+    jobject volatile indexer = NULL;
+    double volatile tuples = 0;
+
+    PG_TRY();
+    {
+        indexer = indexer_init();
+        state.indexer = indexer;
+
+        indexer_begin(indexer, path, options.segments, options.bufferedDocs, options.bufferSize, true);
+
+        tuples = table_index_build_scan(heap, index, indexInfo, true, true, build_callback, &state, NULL);
+
+        indexer_commit(indexer, true);
+        state.errors += indexer_error_count(indexer);
+
+        indexer_terminate(indexer);
+    }
+    PG_CATCH();
+    {
+        if(indexer != NULL)
+        {
+            indexer_rollback(indexer);
+            indexer_terminate(indexer);
+        }
+
+        rmtree(path, true);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    MemoryContextDelete(state.context);
+
+    /* the files are synchronized by the indexer, the entries of their directory and of those above it here */
+    fsync_fname(get_database_path(), true);
+    fsync_fname(psprintf("%s/sachem_indexes", DataDir), true);
+    fsync_fname(DataDir, true);
+
+    write_meta_page(index, directory, 1);
+
+    if(state.errors > 0)
+        ereport(NOTICE, (errmsg_plural("index \"%s\" leaves out %lu molecule that cannot be indexed",
+                "index \"%s\" leaves out %lu molecules that cannot be indexed", state.errors,
+                RelationGetRelationName(index), (unsigned long) state.errors)));
+
+    if(state.warnings > 0)
+        ereport(NOTICE, (errmsg_plural("index \"%s\" has %lu molecule indexed with a warning",
+                "index \"%s\" has %lu molecules indexed with a warning", state.warnings,
+                RelationGetRelationName(index), (unsigned long) state.warnings)));
+
+    IndexBuildResult *result = (IndexBuildResult *) palloc(sizeof(IndexBuildResult));
+    result->heap_tuples = tuples;
+    result->index_tuples = state.indexed;
+
+    return result;
+}
+
+
+static void sachem_buildempty(Relation index)
+{
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("access method \"sachem\" does not support temporary and unlogged tables")));
+}
+
+
+static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPointer tid, Relation heap,
+        IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo)
+{
+    if(isnull[0])
+        return false;
+
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("access method \"sachem\" does not support changes of indexed molecules yet")));
+}
+
+
+static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
+        IndexBulkDeleteCallback callback, void *callbackState)
+{
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("access method \"sachem\" does not support the removal of dead rows yet")));
+}
+
+
+static IndexBulkDeleteResult *sachem_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
+{
+    return stats;
+}
+
+
+/*
+ * The cost of a scan as the planner estimates it for any index: the relation of the index has one page and the
+ * selectivity is that of the operators. The operators themselves are declared expensive, so that a plan evaluating
+ * one for every row of a table never looks better than a scan of the index.
+ */
+static void sachem_costestimate(PlannerInfo *root, IndexPath *path, double loopCount, Cost *indexStartupCost,
+        Cost *indexTotalCost, Selectivity *indexSelectivity, double *indexCorrelation, double *indexPages)
+{
+    GenericCosts costs = { 0 };
+
+    genericcostestimate(root, path, loopCount, &costs);
+
+    *indexStartupCost = costs.indexStartupCost;
+    *indexTotalCost = costs.indexTotalCost;
+    *indexSelectivity = costs.indexSelectivity;
+    *indexCorrelation = costs.indexCorrelation;
+    *indexPages = costs.numIndexPages;
+}
+
+
+static bool sachem_validate(Oid opclass)
+{
+    return true;
+}
+
+
+static IndexScanDesc sachem_beginscan(Relation index, int nkeys, int norderbys)
+{
+    IndexScanDesc scan = RelationGetIndexScan(index, nkeys, norderbys);
+
+    SachemScan *state = (SachemScan *) palloc0(sizeof(SachemScan));
+    state->context = AllocSetContextCreate(CurrentMemoryContext, "sachem index scan", ALLOCSET_DEFAULT_SIZES);
+
+    scan->opaque = state;
+
+    return scan;
+}
+
+
+static void sachem_rescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int norderbys)
+{
+    SachemScan *state = (SachemScan *) scan->opaque;
+
+    MemoryContextReset(state->context);
+
+    state->searched = false;
+    state->count = 0;
+    state->position = 0;
+    state->keys = NULL;
+
+    if(keys != NULL && scan->numberOfKeys > 0)
+        memcpy(scan->keyData, keys, scan->numberOfKeys * sizeof(ScanKeyData));
+}
+
+
+static void sachem_endscan(IndexScanDesc scan)
+{
+    SachemScan *state = (SachemScan *) scan->opaque;
+
+    MemoryContextDelete(state->context);
+}
+
+
+static Datum get_query_field(HeapTupleHeader query, AttrNumber number)
+{
+    bool isnull;
+    Datum value = GetAttributeByNum(query, number, &isnull);
+
+    if(unlikely(isnull))
+        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("a field of a sachem query must not be null")));
+
+    return value;
+}
+
+
+/*
+ * Searches the index for one condition of a scan, whose argument is a query of the type of its operator, and returns
+ * the addresses of the found rows.
+ */
+static int64 *search_key(Relation index, jobject lucene, ScanKey key, uint64 *count)
+{
+    HeapTupleHeader query = DatumGetHeapTupleHeader(key->sk_argument);
+    jobject volatile handler = NULL;
+    int64 *keys = NULL;
+
+    PG_TRY();
+    {
+        if(key->sk_strategy == SUBSTRUCTURE_STRATEGY)
+        {
+            handler = lucene_subsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false,
+                    DatumGetObjectId(get_query_field(query, 2)), DatumGetObjectId(get_query_field(query, 3)),
+                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)),
+                    DatumGetObjectId(get_query_field(query, 6)), DatumGetObjectId(get_query_field(query, 7)),
+                    DatumGetObjectId(get_query_field(query, 8)), DatumGetInt64(get_query_field(query, 9)));
+        }
+        else if(key->sk_strategy == SIMILARITY_STRATEGY)
+        {
+            float4 threshold = DatumGetFloat4(get_query_field(query, 2));
+            int32 radius = DatumGetInt32(get_query_field(query, 3));
+
+            check_similarity_arguments(threshold, radius);
+
+            handler = lucene_simsearch(lucene, DatumGetVarCharP(get_query_field(query, 1)), -1, false, threshold, radius,
+                    DatumGetObjectId(get_query_field(query, 4)), DatumGetObjectId(get_query_field(query, 5)));
+        }
+        else
+        {
+            elog(ERROR, "%s: unknown strategy %d", __func__, key->sk_strategy);
+        }
+
+        keys = lucene_result_keys(handler, RelationGetRelationName(index), count);
+
+        JavaDeleteRef(handler);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(handler);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return keys;
+}
+
+
+/*
+ * Orders the addresses and leaves out those that repeat; returns their number.
+ */
+static uint64 order_keys(int64 *keys, uint64 count)
+{
+    if(count == 0)
+        return 0;
+
+    sort_keys(keys, count);
+
+    uint64 last = 0;
+
+    for(uint64 i = 1; i < count; i++)
+        if(keys[i] != keys[last])
+            keys[++last] = keys[i];
+
+    return last + 1;
+}
+
+
+/*
+ * Keeps in the first of two ordered arrays the addresses that the second one has as well; returns their number.
+ */
+static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uint64 otherCount)
+{
+    uint64 kept = 0;
+    uint64 j = 0;
+
+    for(uint64 i = 0; i < count; i++)
+    {
+        while(j < otherCount && others[j] < keys[i])
+            j++;
+
+        if(j < otherCount && others[j] == keys[i])
+            keys[kept++] = keys[i];
+    }
+
+    return kept;
+}
+
+
+/*
+ * Runs the search of a scan. The whole result is taken over from the Java side at once, so that nothing the JVM holds
+ * outlives the call, and it is returned in the order of the addresses, by which the rows lie in the table. A scan of
+ * several conditions returns the rows that the searches of all of them find.
+ */
+static void search(IndexScanDesc scan, SachemScan *state)
+{
+    Relation index = scan->indexRelation;
+    SachemMetaPage meta = read_meta_page(index);
+    SachemOptions options = get_options(index);
+
+    pgstat_count_index_scan(index);
+
+    #if PG_VERSION_NUM >= 180000
+    if(scan->instrument != NULL)
+        scan->instrument->nsearches++;
+    #endif
+
+    MemoryContext old = MemoryContextSwitchTo(state->context);
+
+    char *path = get_directory_path(meta.directory);
+
+    if(unlikely(!directory_exists(path)))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE),
+                errmsg("the files of index \"%s\" are missing", RelationGetRelationName(index)),
+                errhint("The files of the indexes are neither logged nor dumped; REINDEX builds an index anew.")));
+
+    int64 *keys = NULL;
+    uint64 count = 0;
+    bool empty = false;
+
+    for(int i = 0; i < scan->numberOfKeys; i++)
+        if(scan->keyData[i].sk_flags & SK_ISNULL)
+            empty = true;
+
+    if(!empty)
+    {
+        jobject lucene = lucene_open(get_directory_name(meta.directory), path, options.threads, true);
+
+        PG_TRY();
+        {
+            for(int i = 0; i < scan->numberOfKeys; i++)
+            {
+                uint64 found;
+                int64 *result = search_key(index, lucene, &scan->keyData[i], &found);
+
+                found = order_keys(result, found);
+
+                if(i == 0)
+                {
+                    keys = result;
+                    count = found;
+                }
+                else
+                {
+                    count = intersect_keys(keys, count, result, found);
+                    pfree(result);
+                }
+            }
+
+            lucene_free(lucene);
+        }
+        PG_CATCH();
+        {
+            lucene_free(lucene);
+
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+    }
+
+    MemoryContextSwitchTo(old);
+
+    state->keys = keys;
+    state->count = count;
+    state->position = 0;
+    state->searched = true;
+}
+
+
+static bool sachem_gettuple(IndexScanDesc scan, ScanDirection direction)
+{
+    SachemScan *state = (SachemScan *) scan->opaque;
+
+    if(!state->searched)
+        search(scan, state);
+
+    if(state->position >= state->count)
+        return false;
+
+    key_to_tid(state->keys[state->position++], &scan->xs_heaptid);
+
+    /* the searches verify every molecule they return, so the rows need no recheck of the conditions */
+    scan->xs_recheck = false;
+
+    return true;
+}
+
+
+PG_FUNCTION_INFO_V1(sachem_index_handler);
+Datum sachem_index_handler(PG_FUNCTION_ARGS)
+{
+    static const IndexAmRoutine routine =
+    {
+        .type = T_IndexAmRoutine,
+        .amstrategies = 2,
+        .amsupport = 0,
+        .amoptsprocnum = 0,
+        .amcanorder = false,
+        .amcanorderbyop = false,
+        .amcanbackward = false,
+        .amcanunique = false,
+        .amcanmulticol = false,
+        .amoptionalkey = false,
+        .amsearcharray = false,
+        .amsearchnulls = false,
+        .amstorage = false,
+        .amclusterable = false,
+        .ampredlocks = false,
+        .amcanparallel = false,
+        .amcanbuildparallel = false,
+        .amcaninclude = false,
+        .amusemaintenanceworkmem = false,
+        .amsummarizing = false,
+        .amparallelvacuumoptions = VACUUM_OPTION_NO_PARALLEL,
+        .amkeytype = InvalidOid,
+
+        .ambuild = sachem_build,
+        .ambuildempty = sachem_buildempty,
+        .aminsert = sachem_insert,
+        .aminsertcleanup = NULL,
+        .ambulkdelete = sachem_bulkdelete,
+        .amvacuumcleanup = sachem_vacuumcleanup,
+        .amcanreturn = NULL,
+        .amcostestimate = sachem_costestimate,
+        .amoptions = sachem_options,
+        .amproperty = NULL,
+        .ambuildphasename = NULL,
+        .amvalidate = sachem_validate,
+        .amadjustmembers = NULL,
+        .ambeginscan = sachem_beginscan,
+        .amrescan = sachem_rescan,
+        .amgettuple = sachem_gettuple,
+        .amgetbitmap = NULL,
+        .amendscan = sachem_endscan,
+        .ammarkpos = NULL,
+        .amrestrpos = NULL,
+        .amestimateparallelscan = NULL,
+        .aminitparallelscan = NULL,
+        .amparallelrescan = NULL
+    };
+
+    /* since PostgreSQL 19, the routine is not copied and freed by the callers of the handler */
+    #if PG_VERSION_NUM >= 190000
+    PG_RETURN_POINTER(&routine);
+    #else
+    IndexAmRoutine *copy = makeNode(IndexAmRoutine);
+    *copy = routine;
+
+    PG_RETURN_POINTER(copy);
+    #endif
+}
+
+
+/*
+ * The functions of the operators, which the scans of the indexes never call: a scan passes the query to the search of
+ * its index. They are asked for a row only where no index serves the operator.
+ */
+PG_FUNCTION_INFO_V1(sachem_has_substructure);
+Datum sachem_has_substructure(PG_FUNCTION_ARGS)
+{
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("substructure search without an index of access method \"sachem\" is not supported yet")));
+}
+
+
+PG_FUNCTION_INFO_V1(sachem_is_similar);
+Datum sachem_is_similar(PG_FUNCTION_ARGS)
+{
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+            errmsg("similarity search without an index of access method \"sachem\" is not supported yet")));
+}

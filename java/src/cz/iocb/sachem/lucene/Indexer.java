@@ -12,7 +12,9 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.IntPoint;
+import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.StoredField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
@@ -36,23 +38,25 @@ public class Indexer
 {
     private static class IndexItem
     {
-        private int id;
+        private long key;
         private byte[] molecule;
+        private String message;
 
-        private IndexItem(int id, byte[] molecule)
+        private IndexItem(long key, byte[] molecule, String message)
         {
-            this.id = id;
+            this.key = key;
             this.molecule = molecule;
+            this.message = message;
         }
     }
 
 
     public static class IndexError
     {
-        public final int id;
+        public final long id;
         public final String message;
 
-        private IndexError(int id, String message)
+        private IndexError(long id, String message)
         {
             this.id = id;
             this.message = message;
@@ -79,6 +83,14 @@ public class Indexer
     private IndexWriter indexer;
     private int segments;
 
+    /*
+     * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids). Such
+     * an index keeps as well what is to be said about the molecule of a row: with the document of a molecule that is
+     * indexed with a warning, and in a document of its own for a molecule that cannot be indexed, which no search
+     * finds. The documents of the other indexes are keyed by the identifiers of the compounds.
+     */
+    private boolean tids;
+
     /* the types of the fields of the fingerprints, which are those of the index when it has the fields already */
     private FieldType substructureType;
     private FieldType similarityType;
@@ -95,8 +107,10 @@ public class Indexer
     private final ConcurrentLinkedQueue<IndexError> errors = new ConcurrentLinkedQueue<IndexError>();
 
 
-    public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
+    public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids)
+            throws IOException
     {
+        this.tids = tids;
         folder = FSDirectory.open(Paths.get(path));
 
         if(bufferedDocs <= 0)
@@ -152,11 +166,15 @@ public class Indexer
 
                                 try
                                 {
-                                    document = createDocument(item.id, item.molecule);
+                                    document = createDocument(item);
                                 }
                                 catch(Exception e)
                                 {
-                                    errors.add(new IndexError(item.id, e.toString()));
+                                    errors.add(new IndexError(item.key, e.toString()));
+
+                                    if(Indexer.this.tids)
+                                        documentQueue.put(createErrorDocument(item.key, e.toString()));
+
                                     continue;
                                 }
 
@@ -267,7 +285,7 @@ public class Indexer
     }
 
 
-    public String add(int id, byte[] molfile) throws IOException, InterruptedException
+    public String add(long key, byte[] molfile) throws IOException, InterruptedException
     {
         if(exception != null)
             throw new IOException(exception);
@@ -277,19 +295,27 @@ public class Indexer
             try
             {
                 IAtomContainer container = MoleculeCreator.translateMolecule(new String(molfile), true);
-                moleculeQueue.put(new IndexItem(id, BinaryMoleculeBuilder.asBytes(container, true)));
+                moleculeQueue.put(new IndexItem(key, BinaryMoleculeBuilder.asBytes(container, true), null));
             }
             catch(InChIException e)
             {
-                IAtomContainer container = MoleculeCreator.translateMolecule(new String(molfile), false);
-                moleculeQueue.put(new IndexItem(id, BinaryMoleculeBuilder.asBytes(container, true)));
+                String message = "warning: stereo cannot be determined: " + e.getMessage();
 
-                return "warning: stereo cannot be determined: " + e.getMessage();
+                IAtomContainer container = MoleculeCreator.translateMolecule(new String(molfile), false);
+                moleculeQueue.put(new IndexItem(key, BinaryMoleculeBuilder.asBytes(container, true), message));
+
+                return message;
             }
         }
         catch(Exception e)
         {
-            return e.getMessage();
+            /* an exception without a message would otherwise pass for a molecule that was added */
+            String message = e.getMessage() != null ? e.getMessage() : e.toString();
+
+            if(tids)
+                documentQueue.put(createErrorDocument(key, message));
+
+            return message;
         }
 
         return null;
@@ -302,9 +328,12 @@ public class Indexer
     }
 
 
-    public void delete(int id) throws IOException
+    public void delete(long key) throws IOException
     {
-        indexer.deleteDocuments(IntPoint.newExactQuery(Settings.idFieldName, id));
+        if(tids)
+            indexer.deleteDocuments(LongPoint.newExactQuery(Settings.tidFieldName, key));
+        else
+            indexer.deleteDocuments(IntPoint.newExactQuery(Settings.idFieldName, (int) key));
     }
 
 
@@ -349,7 +378,7 @@ public class Indexer
             if(documentThreads != null)
             {
                 for(int i = 0; i < documentThreads.length; i++)
-                    moleculeQueue.put(new IndexItem(Integer.MIN_VALUE, null));
+                    moleculeQueue.put(new IndexItem(Long.MIN_VALUE, null, null));
 
                 for(int i = 0; i < documentThreads.length; i++)
                     if(documentThreads[i] != null)
@@ -379,11 +408,39 @@ public class Indexer
     }
 
 
-    private Document createDocument(int id, byte[] binary)
+    private Document createKeyDocument(long key, String message)
     {
         Document document = new Document();
-        document.add(new IntPoint(Settings.idFieldName, id));
-        document.add(new NumericDocValuesField(Settings.idFieldName, id));
+
+        if(tids)
+        {
+            document.add(new LongPoint(Settings.tidFieldName, key));
+            document.add(new NumericDocValuesField(Settings.tidFieldName, key));
+
+            if(message != null)
+                document.add(new StoredField(Settings.messageFieldName, message));
+        }
+        else
+        {
+            document.add(new IntPoint(Settings.idFieldName, (int) key));
+            document.add(new NumericDocValuesField(Settings.idFieldName, key));
+        }
+
+        return document;
+    }
+
+
+    /* the document of a row whose molecule cannot be indexed, which has nothing a search looks for */
+    private Document createErrorDocument(long key, String message)
+    {
+        return createKeyDocument(key, message);
+    }
+
+
+    private Document createDocument(IndexItem item)
+    {
+        byte[] binary = item.molecule;
+        Document document = createKeyDocument(item.key, item.message);
 
         BinaryMolecule molecule = new BinaryMolecule(binary);
 

@@ -8,6 +8,7 @@ libsachem_la_LIBADD = ../lib/libinchi.la
 
 libsachem_la_SOURCES = \
         inchi.c \
+        index.c \
         info.c \
         isomorphism.c \
         java.c \
@@ -19,8 +20,11 @@ EXTRA_DIST = \
         enum.h \
         enviroment.h \
         inchi.h \
+        index.h \
+        indexer.h \
         isomorphism.h \
         java.h \
         memory.h \
         molecule.h \
-        sachem.h
+        sachem.h \
+        search.h

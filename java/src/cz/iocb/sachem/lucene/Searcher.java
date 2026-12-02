@@ -61,6 +61,7 @@ public class Searcher
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     private Path path;
+    private String keyField;
     private Directory folder;
     private IndexSearcher searcher;
     private ExecutorService executor;
@@ -68,7 +69,11 @@ public class Searcher
     private int threadCount;
 
 
-    public static Searcher get(String name, String path, int threads) throws IOException
+    /*
+     * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids), those
+     * of the other indexes by the identifiers of the compounds; the searches return the keys of the found documents.
+     */
+    public static Searcher get(String name, String path, int threads, boolean tids) throws IOException
     {
         Searcher searcher = instances.get(name);
 
@@ -78,13 +83,13 @@ public class Searcher
             instances.put(name, searcher);
         }
 
-        searcher.configure(path, threads);
+        searcher.configure(path, threads, tids ? Settings.tidFieldName : Settings.idFieldName);
 
         return searcher;
     }
 
 
-    private void configure(String newPathName, int newThreadCount) throws IOException
+    private void configure(String newPathName, int newThreadCount, String newKeyField) throws IOException
     {
         Path newPath = Paths.get(newPathName);
 
@@ -95,6 +100,8 @@ public class Searcher
 
         try
         {
+            keyField = newKeyField;
+
             if(searcher != null && newPath.equals(path) && threadCount == newThreadCount)
                 return;
 
@@ -254,11 +261,11 @@ public class Searcher
         try
         {
             if(n >= 0)
-                return getSearcher().search(query, new TopResultCollectorManager(query.name, n));
+                return getSearcher().search(query, new TopResultCollectorManager(query.name, keyField, n));
             else if(sort)
-                return getSearcher().search(query, new SortedResultCollectorManager(query.name));
+                return getSearcher().search(query, new SortedResultCollectorManager(query.name, keyField));
             else
-                return getSearcher().search(query, new ResultCollectorManager(query.name));
+                return getSearcher().search(query, new ResultCollectorManager(query.name, keyField));
         }
         finally
         {
@@ -282,11 +289,11 @@ public class Searcher
         try
         {
             if(n >= 0)
-                return getSearcher().search(query, new TopResultCollectorManager(query.name, n));
+                return getSearcher().search(query, new TopResultCollectorManager(query.name, keyField, n));
             else if(sort)
-                return getSearcher().search(query, new SortedResultCollectorManager(query.name));
+                return getSearcher().search(query, new SortedResultCollectorManager(query.name, keyField));
             else
-                return getSearcher().search(query, new ResultCollectorManager(query.name));
+                return getSearcher().search(query, new ResultCollectorManager(query.name, keyField));
         }
         finally
         {

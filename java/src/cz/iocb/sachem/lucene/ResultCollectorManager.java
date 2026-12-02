@@ -21,33 +21,43 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
     private static final int bufferSize = 100000;
 
     private final String name;
+    private final String keyField;
 
 
     private static class ResultBuffer
     {
-        int[] ids = new int[bufferSize];
+        long[] ids = new long[bufferSize];
         float[] scores = new float[bufferSize];
         int possition = 0;
     }
 
 
-    ResultCollectorManager(String name)
+    ResultCollectorManager(String name, String keyField)
     {
         this.name = name;
+        this.keyField = keyField;
     }
 
 
     static class ResultCollector implements Collector
     {
         public final List<ResultBuffer> results = new LinkedList<ResultBuffer>();
+        private final String keyField;
         private ResultBuffer result = null;
+
+
+        ResultCollector(String keyField)
+        {
+            this.keyField = keyField;
+        }
+
 
         @Override
         public LeafCollector getLeafCollector(LeafReaderContext context) throws IOException
         {
             return new LeafCollector()
             {
-                NumericDocValues idField = DocValues.getNumeric(context.reader(), Settings.idFieldName);
+                NumericDocValues idField = DocValues.getNumeric(context.reader(), keyField);
                 Scorable scorer = null;
 
                 @Override
@@ -61,7 +71,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
 
                     idField.advanceExact(doc);
 
-                    result.ids[result.possition] = (int) idField.longValue();
+                    result.ids[result.possition] = idField.longValue();
                     result.scores[result.possition] = scorer.score();
                     result.possition++;
 
@@ -88,7 +98,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
     @Override
     public ResultCollector newCollector() throws IOException
     {
-        return new ResultCollector();
+        return new ResultCollector(keyField);
     }
 
 
@@ -101,7 +111,7 @@ public class ResultCollectorManager implements CollectorManager<ResultCollector,
             for(ResultBuffer result : collector.results)
                 length += result.possition;
 
-        int[] ids = new int[length];
+        long[] ids = new long[length];
         float[] scores = new float[length];
 
         int position = 0;

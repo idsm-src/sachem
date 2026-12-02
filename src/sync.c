@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include "indexer.h"
 #include "java.h"
 #include "sachem.h"
 
@@ -40,13 +41,13 @@ static void indexer_java_init()
     constructor = (*env)->GetMethodID(env, indexerClass, "<init>", "()V");
     java_check_exception(__func__);
 
-    beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IID)V");
+    beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IIDZ)V");
     java_check_exception(__func__);
 
-    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(I[B)Ljava/lang/String;");
+    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(J[B)Ljava/lang/String;");
     java_check_exception(__func__);
 
-    deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(I)V");
+    deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(J)V");
     java_check_exception(__func__);
 
     commitMethod = (*env)->GetMethodID(env, indexerClass, "commit", "(Z)V");
@@ -61,7 +62,7 @@ static void indexer_java_init()
     jclass errorClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$IndexError");
     java_check_exception(__func__);
 
-    errorIdField = (*env)->GetFieldID(env, errorClass, "id", "I");
+    errorIdField = (*env)->GetFieldID(env, errorClass, "id", "J");
     java_check_exception(__func__);
 
     errorMessageField = (*env)->GetFieldID(env, errorClass, "message", "Ljava/lang/String;");
@@ -73,7 +74,7 @@ static void indexer_java_init()
 }
 
 
-static jobject indexer_init()
+jobject indexer_init(void)
 {
     indexer_java_init();
 
@@ -84,13 +85,17 @@ static jobject indexer_init()
 }
 
 
-static void indexer_terminate(jobject indexer)
+void indexer_terminate(jobject indexer)
 {
     JavaDeleteRef(indexer);
 }
 
 
-static void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize)
+/*
+ * Opens the index in the directory of the path for changes. Its documents are keyed by the addresses of rows (tids)
+ * in an index of the access method, and by the identifiers of compounds otherwise.
+ */
+void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
 {
     jstring volatile folder = NULL;
 
@@ -99,7 +104,7 @@ static void indexer_begin(jobject indexer, const char *path, int segments, int b
         folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize);
+        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
         java_check_exception(__func__);
 
         JavaDeleteRef(folder);
@@ -114,7 +119,11 @@ static void indexer_begin(jobject indexer, const char *path, int segments, int b
 }
 
 
-static VarChar *indexer_add(jobject indexer, int32_t id, VarChar *molfile)
+/*
+ * Gives the molecule of a key to the indexer and returns what the indexer says about it, if anything: a warning about
+ * a molecule that is indexed all the same (it begins with "warning:"), or the reason why the molecule is left out.
+ */
+VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length)
 {
     jbyteArray volatile molfileArray = NULL;
     jstring volatile message = NULL;
@@ -122,15 +131,13 @@ static VarChar *indexer_add(jobject indexer, int32_t id, VarChar *molfile)
 
     PG_TRY();
     {
-        size_t length = VARSIZE(molfile) - VARHDRSZ;
-
         molfileArray = (jbyteArray) (*env)->NewByteArray(env, length);
         java_check_exception(__func__);
 
-        (*env)->SetByteArrayRegion(env, molfileArray, 0, length, (jbyte*) VARDATA(molfile));
+        (*env)->SetByteArrayRegion(env, molfileArray, 0, length, (jbyte*) molfile);
         java_check_exception(__func__);
 
-        message = (jstring)(*env)->CallObjectMethod(env, indexer, addMethod, (jint) id, molfileArray);
+        message = (jstring)(*env)->CallObjectMethod(env, indexer, addMethod, (jlong) key, molfileArray);
         java_check_exception(__func__);
 
         if(unlikely(message != NULL))
@@ -166,16 +173,16 @@ static VarChar *indexer_add(jobject indexer, int32_t id, VarChar *molfile)
 }
 
 
-static void indexer_delete(jobject indexer, int32_t id)
+void indexer_delete(jobject indexer, int64 key)
 {
-    (*env)->CallVoidMethod(env, indexer, deleteMethod, (jint) id);
+    (*env)->CallVoidMethod(env, indexer, deleteMethod, (jlong) key);
     java_check_exception(__func__);
 }
 
 
-static void indexer_commit(jobject indexer, jboolean optimize)
+void indexer_commit(jobject indexer, bool optimize)
 {
-    (*env)->CallVoidMethod(env, indexer, commitMethod, optimize);
+    (*env)->CallVoidMethod(env, indexer, commitMethod, (jboolean) optimize);
     java_check_exception(__func__);
 }
 
@@ -213,7 +220,7 @@ static void indexer_report_errors(jobject indexer, Datum indexId)
             error = (*env)->GetObjectArrayElement(env, errors, i);
             java_check_exception(__func__);
 
-            jint id = (*env)->GetIntField(env, error, errorIdField);
+            jlong id = (*env)->GetLongField(env, error, errorIdField);
             message = (jstring) (*env)->GetObjectField(env, error, errorMessageField);
 
             const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
@@ -227,7 +234,7 @@ static void indexer_report_errors(jobject indexer, Datum indexId)
             JavaDeleteRef(message);
             JavaDeleteRef(error);
 
-            indexer_report_error(indexId, id, text);
+            indexer_report_error(indexId, (int32) id, text);
             pfree(text);
         }
 
@@ -245,7 +252,23 @@ static void indexer_report_errors(jobject indexer, Datum indexId)
 }
 
 
-static void indexer_rollback(jobject indexer)
+/*
+ * The number of the molecules whose documents could not be created, which the indexer of an index of the access method
+ * has noted in the index itself.
+ */
+int indexer_error_count(jobject indexer)
+{
+    jobjectArray errors = (jobjectArray) (*env)->CallObjectMethod(env, indexer, getErrorsMethod);
+    java_check_exception(__func__);
+
+    jsize count = (*env)->GetArrayLength(env, errors);
+    JavaDeleteRef(errors);
+
+    return count;
+}
+
+
+void indexer_rollback(jobject indexer)
 {
     (*env)->CallVoidMethod(env, indexer, rollbackMethod);
     java_check_exception(__func__);
@@ -501,7 +524,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        indexer_begin(indexer, indexPath, segments, bufferedDocs, bufferSize);
+        indexer_begin(indexer, indexPath, segments, bufferedDocs, bufferSize, false);
 
         /* delete unnecessary data, of which an index built anew has none */
         if(likely(!anew))
@@ -569,7 +592,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
                 Datum molfile = SPI_get_value(tuptable->vals[i], tuptable->tupdesc, 2);
 
                 VarChar *data = DatumGetVarCharP(molfile);
-                VarChar *message = indexer_add(indexer, DatumGetInt32(id), data);
+                VarChar *message = indexer_add(indexer, DatumGetInt32(id), VARDATA(data), VARSIZE(data) - VARHDRSZ);
 
                 if((Pointer) data != DatumGetPointer(molfile))
                     pfree(data);

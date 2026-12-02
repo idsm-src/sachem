@@ -57,6 +57,7 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/lucene/BalancedMergePolicy.java \
     src/cz/iocb/sachem/lucene/FingerprintBitMapping.java \
     src/cz/iocb/sachem/lucene/FingerprintTokenStream.java \
+    src/cz/iocb/sachem/lucene/Hit.java \
     src/cz/iocb/sachem/lucene/Indexer.java \
     src/cz/iocb/sachem/lucene/IndexInfo.java \
     src/cz/iocb/sachem/lucene/ResultCollectorManager.java \

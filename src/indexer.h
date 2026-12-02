@@ -1,0 +1,21 @@
+#ifndef INDEXER_H_
+#define INDEXER_H_
+
+#include <postgres.h>
+#include "java.h"
+
+
+/*
+ * The indexer of the Java side, which writes the documents of the molecules into the files of an index: of an index of
+ * the configuration for sync_data, and of an index of the access method.
+ */
+jobject indexer_init(void);
+void indexer_terminate(jobject indexer);
+void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
+VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length);
+void indexer_delete(jobject indexer, int64 key);
+void indexer_commit(jobject indexer, bool optimize);
+void indexer_rollback(jobject indexer);
+int indexer_error_count(jobject indexer);
+
+#endif /* INDEXER_H_ */
