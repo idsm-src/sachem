@@ -99,8 +99,12 @@ public class Indexer
     /* the molecules that may wait for a thread, for each of the threads */
     private static final int waitingMolecules = 16;
 
-    /* the least number of the documents that a thread writing into the index may buffer when their number is limited */
+    /*
+     * The least that a thread writing into the index may buffer when the buffered documents are limited: so many
+     * documents when their number is limited, and so many megabytes when their memory is.
+     */
     private static final int minimumWriterDocuments = 250;
+    private static final double minimumWriterMegabytes = 4;
 
     /*
      * The stack of a thread, in bytes. The molecules are parsed by code that recurses, a part of it outside the JVM,
@@ -188,24 +192,22 @@ public class Indexer
 
             /*
              * Writing a document takes less than a half of what indexing a molecule takes, so a half of the threads
-             * writing at a time does not hold the others. Fewer write when the buffered documents are so limited
-             * that their segments would be too small to be merged well. The limit of the memory, which the writer
-             * minds for all the threads together, needs no such care.
+             * writing at a time does not hold the others. Fewer write when the buffered documents are so limited,
+             * by their number or by their memory, that the segments of the threads would be too small to be merged
+             * well. The limit of the number is divided among the threads, which the writer counts each apart; the
+             * limit of the memory it minds for all of them together.
              */
             int writing = Math.max((cores + 1) / 2, 1);
 
             if(bufferedDocs > 0)
-            {
                 writing = Math.max(Math.min(writing, bufferedDocs / minimumWriterDocuments), 1);
 
-                /* the writer takes no limit under two documents */
-                config.setMaxBufferedDocs(Math.max(bufferedDocs / writing, 2));
-            }
-            else
-            {
-                config.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
-            }
+            if(bufferSize > 0)
+                writing = Math.max(Math.min(writing, (int) (bufferSize / minimumWriterMegabytes)), 1);
 
+            /* the writer takes no limit under two documents */
+            config.setMaxBufferedDocs(bufferedDocs > 0 ? Math.max(bufferedDocs / writing, 2) :
+                    IndexWriterConfig.DISABLE_AUTO_FLUSH);
             config.setRAMBufferSizeMB(bufferSize);
 
             /*
