@@ -1746,6 +1746,7 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
  * the table only when the visibility map does not say its page to be visible to all, so the scan itself has to know
  * that the query sees the rows it returns (check_hits). They are all seen when the whole table is visible to all and
  * the files have not changed since they were opened; the map is read whole for that when the rows are many enough.
+ * No row is looked up then, so the rows are returned as the index gives them: ordering them would only cost time.
  */
 static void search(IndexScanDesc scan, SachemScan *state)
 {
@@ -1783,7 +1784,9 @@ static void search(IndexScanDesc scan, SachemScan *state)
                 {
                     SachemHit *result = search_hits(index, lucene, &scan->keyData[i], &found);
 
-                    found = order_hits(result, found);
+                    /* the rows of a single condition are ordered below, when they have to be */
+                    if(scan->numberOfKeys > 1)
+                        found = order_hits(result, found);
 
                     if(i == 0)
                     {
@@ -1830,19 +1833,27 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     state->keys = keys;
     state->hits = hits;
-    state->count = count;
     state->position = 0;
     state->checked = 0;
     state->seen = 0;
     state->changed = false;
     state->searched = true;
 
-    if(hits != NULL && count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
-            is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
+    if(hits != NULL)
     {
-        state->checked = count;
-        state->seen = count;
+        if(count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
+                is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
+        {
+            state->checked = count;
+            state->seen = count;
+        }
+        else if(scan->numberOfKeys == 1)
+        {
+            count = order_hits(hits, count);
+        }
     }
+
+    state->count = count;
 }
 
 
