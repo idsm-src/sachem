@@ -2,6 +2,7 @@ package cz.iocb.sachem.lucene;
 
 import java.io.IOException;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -9,6 +10,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Semaphore;
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -18,6 +20,7 @@ import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.ConcurrentMergeScheduler;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
@@ -27,7 +30,6 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
-import org.apache.lucene.index.SerialMergeScheduler;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.FSDirectory;
@@ -43,32 +45,35 @@ import cz.iocb.sachem.molecule.MoleculeCreator;
 
 public class Indexer
 {
+    /* a molecule that waits for its document */
     private static class IndexItem
     {
-        private long key;
-        private long id;
-        private byte[] molecule;
-        private String message;
+        private final long key;
+        private final long id;
+        private final byte[] molfile;
 
-        private IndexItem(long key, long id, byte[] molecule, String message)
+        private IndexItem(long key, long id, byte[] molfile)
         {
             this.key = key;
             this.id = id;
-            this.molecule = molecule;
-            this.message = message;
+            this.molfile = molfile;
         }
     }
 
 
-    public static class IndexError
+    /*
+     * What the indexer says about the molecule of a key: a warning about a molecule that is indexed all the same (it
+     * begins with "warning:"), or the reason why the molecule is left out.
+     */
+    public static class Message
     {
-        public final long id;
-        public final String message;
+        public final long key;
+        public final String text;
 
-        private IndexError(long id, String message)
+        private Message(long key, String text)
         {
-            this.id = id;
-            this.message = message;
+            this.key = key;
+            this.text = text;
         }
     }
 
@@ -91,6 +96,21 @@ public class Indexer
     /* megabytes: segments up to this size are merged with each other also in an index of small segments */
     private static final double minimumMergedSegmentSize = 64;
 
+    /* the molecules that may wait for a thread, for each of the threads */
+    private static final int waitingMolecules = 16;
+
+    /* the least number of the documents that a thread writing into the index may buffer when their number is limited */
+    private static final int minimumWriterDocuments = 250;
+
+    /*
+     * The stack of a thread, in bytes. The molecules are parsed by code that recurses, a part of it outside the JVM,
+     * so the threads get the stack that the thread giving the molecules, which parsed them once, usually has.
+     */
+    private static final long stackSize = 8 * 1024 * 1024;
+
+    /* what the queue of the molecules gets for each thread to end it */
+    private static final IndexItem end = new IndexItem(Long.MIN_VALUE, Long.MIN_VALUE, null);
+
     private FSDirectory folder;
     private IndexWriter indexer;
     private int segments;
@@ -107,16 +127,26 @@ public class Indexer
     private FieldType substructureType;
     private FieldType similarityType;
 
-    private Thread[] documentThreads;
-    private Thread indexThread;
-    private ArrayBlockingQueue<IndexItem> moleculeQueue;
-    private ArrayBlockingQueue<Document> documentQueue;
+    /*
+     * A molecule is indexed by one of the threads from its molfile to its document in the index: the thread that
+     * gives the molecules only queues them, so an index is built by as many processors as the machine has.
+     *
+     * The writer of the index takes documents from several threads at once, each of which buffers a segment of its
+     * own, and it counts the buffered documents for each of them. So only some of the threads are let to write at a
+     * time, and they share the number of the documents that may be buffered: the index keeps in the memory what it
+     * was told to, however many threads build it, at the price of segments that are that many times smaller before
+     * they are merged.
+     */
+    private Thread[] threads;
+    private ArrayBlockingQueue<IndexItem> queue;
+    private Semaphore writers;
 
-
+    /* the failure that ends the indexing, and whether the molecules that still wait are to be given up */
     private volatile Throwable exception;
+    private volatile boolean abandoned;
 
-    /* the molecules whose documents cannot be created, which are reported instead of ending the synchronization */
-    private final ConcurrentLinkedQueue<IndexError> errors = new ConcurrentLinkedQueue<IndexError>();
+    /* what is to be said about the molecules, which is read by the thread that gives them */
+    private final ConcurrentLinkedQueue<Message> messages = new ConcurrentLinkedQueue<Message>();
 
 
     public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids)
@@ -143,9 +173,6 @@ public class Indexer
         this.tids = tids;
         folder = FSDirectory.open(Paths.get(path));
 
-        if(bufferedDocs <= 0)
-            bufferedDocs = IndexWriterConfig.DISABLE_AUTO_FLUSH;
-
         if(bufferSize <= 0)
             bufferSize = IndexWriterConfig.DISABLE_AUTO_FLUSH;
 
@@ -157,106 +184,60 @@ public class Indexer
 
             IndexWriterConfig config = new IndexWriterConfig(null);
 
-            config.setMaxBufferedDocs(bufferedDocs);
+            final int cores = Runtime.getRuntime().availableProcessors();
+
+            /*
+             * Writing a document takes less than a half of what indexing a molecule takes, so a half of the threads
+             * writing at a time does not hold the others. Fewer write when the buffered documents are so limited
+             * that their segments would be too small to be merged well. The limit of the memory, which the writer
+             * minds for all the threads together, needs no such care.
+             */
+            int writing = Math.max((cores + 1) / 2, 1);
+
+            if(bufferedDocs > 0)
+            {
+                writing = Math.max(Math.min(writing, bufferedDocs / minimumWriterDocuments), 1);
+
+                /* the writer takes no limit under two documents */
+                config.setMaxBufferedDocs(Math.max(bufferedDocs / writing, 2));
+            }
+            else
+            {
+                config.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+            }
+
             config.setRAMBufferSizeMB(bufferSize);
+
+            /*
+             * The segments are merged by threads of their own, as many at once as there are processors: the merges
+             * that end a build, one for each segment that the index is to have, run side by side, and the merges of
+             * an index that changes do not hold the threads that add its documents. The rate of their writes is not
+             * limited, as nothing searches the segments that are being written.
+             */
+            ConcurrentMergeScheduler scheduler = new ConcurrentMergeScheduler();
+            scheduler.setMaxMergesAndThreads(Math.max(maxSegments, cores), cores);
+            scheduler.disableAutoIOThrottle();
 
             config.setMergePolicy(policy);
             config.setSimilarity(new BooleanSimilarity());
-            config.setMergeScheduler(new SerialMergeScheduler());
+            config.setMergeScheduler(scheduler);
 
-            final int cores = Runtime.getRuntime().availableProcessors();
             indexer = new IndexWriter(folder, config);
             segments = maxSegments;
 
-            moleculeQueue = new ArrayBlockingQueue<IndexItem>(128 * cores);
-            documentQueue = new ArrayBlockingQueue<Document>(bufferedDocs > 0 ? 2 * bufferedDocs : 128 * cores);
-
-            documentThreads = new Thread[cores];
+            queue = new ArrayBlockingQueue<IndexItem>(waitingMolecules * cores);
+            writers = new Semaphore(writing);
+            threads = new Thread[cores];
 
             for(int i = 0; i < cores; i++)
             {
-                Thread thread = new Thread()
-                {
-                    @Override
-                    public void run()
-                    {
-                        while(true)
-                        {
-                            try
-                            {
-                                IndexItem item = moleculeQueue.take();
-
-                                if(item.molecule == null)
-                                    return;
-
-                                if(exception != null)
-                                    continue;
-
-                                Document document;
-
-                                try
-                                {
-                                    document = createDocument(item);
-                                }
-                                catch(Exception e)
-                                {
-                                    errors.add(new IndexError(item.key, e.toString()));
-
-                                    if(Indexer.this.tids)
-                                        documentQueue.put(createErrorDocument(item.key, item.id, e.toString()));
-
-                                    continue;
-                                }
-
-                                documentQueue.put(document);
-                            }
-                            catch(Throwable e)
-                            {
-                                recordException(e);
-                            }
-                        }
-                    }
-                };
+                Thread thread = new Thread(null, this::index, "sachem indexer " + (i + 1), stackSize);
 
                 thread.setDaemon(true);
                 thread.start();
 
-                documentThreads[i] = thread;
+                threads[i] = thread;
             }
-
-
-            Thread thread = new Thread()
-            {
-                @Override
-                public void run()
-                {
-                    /* after a failure, the documents are still taken so that the document threads do not block */
-                    while(true)
-                    {
-                        try
-                        {
-                            Document document = documentQueue.take();
-
-                            if(document.getFields().isEmpty())
-                                return;
-
-                            if(exception != null)
-                                continue;
-
-                            indexer.addDocument(document);
-                        }
-                        catch(Throwable e)
-                        {
-                            recordException(e);
-                        }
-                    }
-                }
-            };
-
-            thread.setDaemon(true);
-            thread.start();
-
-            indexThread = thread;
         }
         catch(Throwable e)
         {
@@ -270,6 +251,48 @@ public class Indexer
             }
 
             throw e;
+        }
+    }
+
+
+    /*
+     * What a thread does: it takes the molecules that wait, one after another, and indexes them, until it is told to
+     * end. After a failure, the molecules are still taken so that the thread giving them does not block.
+     */
+    private void index()
+    {
+        while(true)
+        {
+            try
+            {
+                IndexItem item = queue.take();
+
+                if(item == end)
+                    return;
+
+                if(exception != null || abandoned)
+                    continue;
+
+                Document document = createDocument(item);
+
+                if(document != null)
+                {
+                    writers.acquireUninterruptibly();
+
+                    try
+                    {
+                        indexer.addDocument(document);
+                    }
+                    finally
+                    {
+                        writers.release();
+                    }
+                }
+            }
+            catch(Throwable e)
+            {
+                recordException(e);
+            }
         }
     }
 
@@ -344,47 +367,33 @@ public class Indexer
     /*
      * Gives the indexer a molecule with the key of its document. An index of an access method takes besides the
      * identifier that the row of the molecule has in its table, if it has one, which the document keeps.
+     *
+     * The molecule is indexed by another thread, so what the indexer has to say about it is known only later. Returns
+     * whether there is something to be read about the molecules given so far (getMessages).
      */
-    public String add(long key, long id, byte[] molfile) throws IOException, InterruptedException
+    public boolean add(long key, long id, byte[] molfile) throws IOException, InterruptedException
     {
         if(exception != null)
             throw new IOException(exception);
 
-        try
-        {
-            try
-            {
-                IAtomContainer container = MoleculeCreator.translateMolecule(new String(molfile), true);
-                moleculeQueue.put(new IndexItem(key, id, BinaryMoleculeBuilder.asBytes(container, true), null));
-            }
-            catch(InChIException e)
-            {
-                String message = "warning: stereo cannot be determined: " + e.getMessage();
+        queue.put(new IndexItem(key, id, molfile));
 
-                IAtomContainer container = MoleculeCreator.translateMolecule(new String(molfile), false);
-                moleculeQueue.put(new IndexItem(key, id, BinaryMoleculeBuilder.asBytes(container, true), message));
-
-                return message;
-            }
-        }
-        catch(Exception e)
-        {
-            /* an exception without a message would otherwise pass for a molecule that was added */
-            String message = e.getMessage() != null ? e.getMessage() : e.toString();
-
-            if(tids)
-                documentQueue.put(createErrorDocument(key, id, message));
-
-            return message;
-        }
-
-        return null;
+        return !messages.isEmpty();
     }
 
 
-    public IndexError[] getErrors()
+    /*
+     * What the indexer has said about the molecules since the method was called last. Everything is said once the
+     * changes are committed.
+     */
+    public Message[] getMessages()
     {
-        return errors.toArray(new IndexError[0]);
+        ArrayList<Message> result = new ArrayList<Message>();
+
+        for(Message message = messages.poll(); message != null; message = messages.poll())
+            result.add(message);
+
+        return result.toArray(new Message[0]);
     }
 
 
@@ -484,6 +493,7 @@ public class Indexer
     public void rollback() throws IOException
     {
         /* the index may be rolled back after a failed begin, which leaves it unopened */
+        abandoned = true;
         stopThreads();
 
         if(indexer != null)
@@ -501,24 +511,17 @@ public class Indexer
     {
         try
         {
-            if(documentThreads != null)
+            if(threads != null)
             {
-                for(int i = 0; i < documentThreads.length; i++)
-                    moleculeQueue.put(new IndexItem(Long.MIN_VALUE, noId, null, null));
+                for(int i = 0; i < threads.length; i++)
+                    if(threads[i] != null)
+                        queue.put(end);
 
-                for(int i = 0; i < documentThreads.length; i++)
-                    if(documentThreads[i] != null)
-                        documentThreads[i].join();
+                for(int i = 0; i < threads.length; i++)
+                    if(threads[i] != null)
+                        threads[i].join();
 
-                documentThreads = null;
-            }
-
-            if(indexThread != null)
-            {
-                documentQueue.put(new Document());
-                indexThread.join();
-
-                indexThread = null;
+                threads = null;
             }
         }
         catch(InterruptedException e)
@@ -544,25 +547,7 @@ public class Indexer
         indexer.substructureType = fingerprintType;
         indexer.similarityType = fingerprintType;
 
-        try
-        {
-            IAtomContainer container;
-
-            try
-            {
-                container = MoleculeCreator.translateMolecule(new String(molfile), true);
-            }
-            catch(InChIException e)
-            {
-                container = MoleculeCreator.translateMolecule(new String(molfile), false);
-            }
-
-            return indexer.createDocument(new IndexItem(0, noId, BinaryMoleculeBuilder.asBytes(container, true), null));
-        }
-        catch(Exception e)
-        {
-            return null;
-        }
+        return indexer.createDocument(new IndexItem(0, noId, molfile));
     }
 
 
@@ -601,10 +586,61 @@ public class Indexer
     }
 
 
+    /*
+     * Makes the document of a molecule from its molfile, and notes what is to be said about the molecule. A molecule
+     * that cannot be indexed is left out: an index of an access method gets the document that says why, any other
+     * index gets none (null is returned).
+     */
     private Document createDocument(IndexItem item)
     {
-        byte[] binary = item.molecule;
-        Document document = createKeyDocument(item.key, item.id, item.message, Settings.warningKind);
+        String error;
+
+        try
+        {
+            String warning = null;
+            IAtomContainer container;
+
+            try
+            {
+                container = MoleculeCreator.translateMolecule(new String(item.molfile), true);
+            }
+            catch(InChIException e)
+            {
+                warning = "warning: stereo cannot be determined: " + e.getMessage();
+                container = MoleculeCreator.translateMolecule(new String(item.molfile), false);
+            }
+
+            byte[] binary = BinaryMoleculeBuilder.asBytes(container, true);
+
+            try
+            {
+                Document document = createDocument(item.key, item.id, binary, warning);
+
+                if(warning != null)
+                    messages.add(new Message(item.key, warning));
+
+                return document;
+            }
+            catch(Exception e)
+            {
+                error = e.toString();
+            }
+        }
+        catch(Exception e)
+        {
+            /* a reason is never empty: an exception without a message gives its name */
+            error = e.getMessage() != null ? e.getMessage() : e.toString();
+        }
+
+        messages.add(new Message(item.key, error));
+
+        return tids ? createErrorDocument(item.key, item.id, error) : null;
+    }
+
+
+    private Document createDocument(long key, long id, byte[] binary, String warning)
+    {
+        Document document = createKeyDocument(key, id, warning, Settings.warningKind);
 
         BinaryMolecule molecule = new BinaryMolecule(binary);
 

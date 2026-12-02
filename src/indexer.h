@@ -9,13 +9,13 @@
 #define INDEXER_NO_ID   PG_INT64_MIN
 
 
-/* a molecule whose document could not be created, with what the indexer says about it */
+/* what the indexer says about the molecule of a key */
 typedef struct
 {
     int64 key;
     char *message;
 }
-IndexerError;
+IndexerMessage;
 
 
 /*
@@ -26,7 +26,7 @@ jobject indexer_init(void);
 void indexer_terminate(jobject indexer);
 void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
 void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
-VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
+bool indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
 bool indexer_get_marks(jobject indexer, int64 *generation, int64 *token);
@@ -34,8 +34,7 @@ void indexer_set_marks(jobject indexer, int64 generation, int64 token);
 void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
-int indexer_error_count(jobject indexer);
-IndexerError *indexer_get_errors(jobject indexer, int *count);
+IndexerMessage *indexer_get_messages(jobject indexer, int *count);
 
 /*
  * The reader of the keys of all documents of an index of the access method.

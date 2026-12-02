@@ -20,11 +20,11 @@ static jmethodID deleteAllMethod;
 static jmethodID commitMethod;
 static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
-static jmethodID getErrorsMethod;
+static jmethodID getMessagesMethod;
 static jmethodID getCommitMarksMethod;
 static jmethodID setCommitMarksMethod;
-static jfieldID errorIdField;
-static jfieldID errorMessageField;
+static jfieldID messageKeyField;
+static jfieldID messageTextField;
 
 static jclass keyReaderClass;
 static jmethodID keyReaderConstructor;
@@ -55,7 +55,7 @@ static void indexer_java_init()
     commitChangesMethod = (*env)->GetMethodID(env, indexerClass, "commitChanges", "()V");
     java_check_exception(__func__);
 
-    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(JJ[B)Ljava/lang/String;");
+    addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(JJ[B)Z");
     java_check_exception(__func__);
 
     deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(J)V");
@@ -70,7 +70,7 @@ static void indexer_java_init()
     rollbackMethod = (*env)->GetMethodID(env, indexerClass, "rollback", "()V");
     java_check_exception(__func__);
 
-    getErrorsMethod = (*env)->GetMethodID(env, indexerClass, "getErrors", "()[Lcz/iocb/sachem/lucene/Indexer$IndexError;");
+    getMessagesMethod = (*env)->GetMethodID(env, indexerClass, "getMessages", "()[Lcz/iocb/sachem/lucene/Indexer$Message;");
     java_check_exception(__func__);
 
     getCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "getCommitMarks", "()[J");
@@ -79,16 +79,16 @@ static void indexer_java_init()
     setCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "setCommitMarks", "(JJ)V");
     java_check_exception(__func__);
 
-    jclass errorClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$IndexError");
+    jclass messageClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$Message");
     java_check_exception(__func__);
 
-    errorIdField = (*env)->GetFieldID(env, errorClass, "id", "J");
+    messageKeyField = (*env)->GetFieldID(env, messageClass, "key", "J");
     java_check_exception(__func__);
 
-    errorMessageField = (*env)->GetFieldID(env, errorClass, "message", "Ljava/lang/String;");
+    messageTextField = (*env)->GetFieldID(env, messageClass, "text", "Ljava/lang/String;");
     java_check_exception(__func__);
 
-    JavaDeleteRef(errorClass);
+    JavaDeleteRef(messageClass);
 
     keyReaderClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "cz/iocb/sachem/lucene/KeyReader"));
     java_check_exception(__func__);
@@ -173,15 +173,16 @@ void indexer_begin_changes(jobject indexer, const char *path, int segments, int 
 
 
 /*
- * Gives the molecule of a key to the indexer and returns what the indexer says about it, if anything: a warning about
- * a molecule that is indexed all the same (it begins with "warning:"), or the reason why the molecule is left out. An
- * index of the access method keeps besides the identifier that the row of the molecule has, unless it is INDEXER_NO_ID.
+ * Gives the molecule of a key to the indexer. An index of the access method keeps besides the identifier that the row
+ * of the molecule has, unless it is INDEXER_NO_ID.
+ *
+ * The molecule is indexed by the threads of the indexer, so what the indexer says about it is known only later: the
+ * function returns whether there are messages about the molecules given so far, which indexer_get_messages reads.
  */
-VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length)
+bool indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length)
 {
     jbyteArray volatile molfileArray = NULL;
-    jstring volatile message = NULL;
-    VarChar *volatile result = NULL;
+    bool volatile messages = false;
 
     PG_TRY();
     {
@@ -191,39 +192,20 @@ VarChar *indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, 
         (*env)->SetByteArrayRegion(env, molfileArray, 0, length, (jbyte*) molfile);
         java_check_exception(__func__);
 
-        message = (jstring)(*env)->CallObjectMethod(env, indexer, addMethod, (jlong) key, (jlong) id, molfileArray);
+        messages = (*env)->CallBooleanMethod(env, indexer, addMethod, (jlong) key, (jlong) id, molfileArray);
         java_check_exception(__func__);
-
-        if(unlikely(message != NULL))
-        {
-            jsize length = (*env)->GetStringUTFLength(env, message);
-
-            result = (VarChar *) palloc(VARHDRSZ + length);
-            SET_VARSIZE(result, VARHDRSZ + length);
-
-            const char *mstr = (*env)->GetStringUTFChars(env, message, NULL);
-
-            if(unlikely(mstr == NULL))
-                elog(ERROR, "unknown jvm error");
-
-            memcpy(VARDATA(result), mstr, length);
-
-            (*env)->ReleaseStringUTFChars(env, message, mstr);
-            JavaDeleteRef(message);
-        }
 
         JavaDeleteRef(molfileArray);
     }
     PG_CATCH();
     {
         JavaDeleteRef(molfileArray);
-        JavaDeleteRef(message);
 
         PG_RE_THROW();
     }
     PG_END_TRY();
 
-    return result;
+    return messages;
 }
 
 
@@ -314,76 +296,61 @@ void indexer_commit_changes(jobject indexer)
 
 
 /*
- * The molecules whose documents could not be created (by the threads creating the documents), with what the indexer
- * says about them; the array and the messages are allocated in the current memory context.
+ * What the indexer has said about the molecules since the function was called last: a warning about a molecule that is
+ * indexed all the same (it begins with "warning:"), or the reason why a molecule is left out. Everything is said once
+ * the changes are committed. The array and the messages are allocated in the current memory context.
  */
-IndexerError *indexer_get_errors(jobject indexer, int *count)
+IndexerMessage *indexer_get_messages(jobject indexer, int *count)
 {
-    jobjectArray volatile errors = NULL;
-    jobject volatile error = NULL;
-    jstring volatile message = NULL;
-    IndexerError *volatile result = NULL;
+    jobjectArray volatile messages = NULL;
+    jobject volatile message = NULL;
+    jstring volatile text = NULL;
+    IndexerMessage *volatile result = NULL;
 
     PG_TRY();
     {
-        errors = (jobjectArray) (*env)->CallObjectMethod(env, indexer, getErrorsMethod);
+        messages = (jobjectArray) (*env)->CallObjectMethod(env, indexer, getMessagesMethod);
         java_check_exception(__func__);
 
-        jsize length = (*env)->GetArrayLength(env, errors);
+        jsize length = (*env)->GetArrayLength(env, messages);
 
-        result = (IndexerError *) palloc(Max(length, 1) * sizeof(IndexerError));
+        result = (IndexerMessage *) palloc(Max(length, 1) * sizeof(IndexerMessage));
 
         for(jsize i = 0; i < length; i++)
         {
-            error = (*env)->GetObjectArrayElement(env, errors, i);
+            message = (*env)->GetObjectArrayElement(env, messages, i);
             java_check_exception(__func__);
 
-            result[i].key = (*env)->GetLongField(env, error, errorIdField);
-            message = (jstring) (*env)->GetObjectField(env, error, errorMessageField);
+            result[i].key = (*env)->GetLongField(env, message, messageKeyField);
+            text = (jstring) (*env)->GetObjectField(env, message, messageTextField);
 
-            const char *mstr = message != NULL ? (*env)->GetStringUTFChars(env, message, NULL) : NULL;
+            const char *mstr = text != NULL ? (*env)->GetStringUTFChars(env, text, NULL) : NULL;
             result[i].message = pstrdup(mstr != NULL ? mstr : "unknown error");
 
             if(mstr != NULL)
-                (*env)->ReleaseStringUTFChars(env, message, mstr);
+                (*env)->ReleaseStringUTFChars(env, text, mstr);
             else
                 (*env)->ExceptionClear(env);
 
+            JavaDeleteRef(text);
             JavaDeleteRef(message);
-            JavaDeleteRef(error);
         }
 
         *count = length;
 
-        JavaDeleteRef(errors);
+        JavaDeleteRef(messages);
     }
     PG_CATCH();
     {
-        JavaDeleteRef(errors);
-        JavaDeleteRef(error);
+        JavaDeleteRef(messages);
         JavaDeleteRef(message);
+        JavaDeleteRef(text);
 
         PG_RE_THROW();
     }
     PG_END_TRY();
 
     return result;
-}
-
-
-/*
- * The number of the molecules whose documents could not be created, which the indexer of an index of the access method
- * has noted in the index itself.
- */
-int indexer_error_count(jobject indexer)
-{
-    jobjectArray errors = (jobjectArray) (*env)->CallObjectMethod(env, indexer, getErrorsMethod);
-    java_check_exception(__func__);
-
-    jsize count = (*env)->GetArrayLength(env, errors);
-    JavaDeleteRef(errors);
-
-    return count;
 }
 
 

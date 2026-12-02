@@ -125,7 +125,13 @@
 
 #define DEFAULT_THREADS             4
 #define DEFAULT_SEGMENTS            4
-#define DEFAULT_BUFFERED_DOCS       1000
+
+/*
+ * The molecules buffered before they are written are limited by their memory alone, unless an index says otherwise: a
+ * limit of their number is shared by the threads writing them, and a small one leaves the threads with segments that
+ * are too small to be merged well.
+ */
+#define DEFAULT_BUFFERED_DOCS       0
 #define DEFAULT_BUFFER_SIZE         64.0
 
 
@@ -500,22 +506,29 @@ static void check_files(Relation index, const char *path)
 
 
 /*
- * Counts what the indexer says about a molecule: a warning about a molecule that is indexed all the same, or the reason
- * why the molecule is left out.
+ * Counts what the indexer has said about the molecules since it was asked last: the warnings about the molecules that
+ * are indexed all the same, and the reasons why the others are left out. The molecules are indexed by the threads of
+ * the indexer, so a message comes some time after its molecule was given; all have come once the indexer has committed.
  */
-static void count_message(Relation index, int64 key, VarChar *message, uint64 *warnings, uint64 *errors)
+static void count_messages(Relation index, jobject indexer, uint64 *warnings, uint64 *errors)
 {
-    char *text = text_to_cstring(message);
+    int count;
+    IndexerMessage *messages = indexer_get_messages(indexer, &count);
 
-    if(strncmp(text, "warning:", 8) == 0)
-        (*warnings)++;
-    else
-        (*errors)++;
+    for(int i = 0; i < count; i++)
+    {
+        if(strncmp(messages[i].message, "warning:", 8) == 0)
+            (*warnings)++;
+        else
+            (*errors)++;
 
-    elog(DEBUG1, "index \"%s\", row (%u,%u): %s", RelationGetRelationName(index), (uint32) (key >> 16),
-            (uint32) (key & 0xffff), text);
+        elog(DEBUG1, "index \"%s\", row (%u,%u): %s", RelationGetRelationName(index), (uint32) (messages[i].key >> 16),
+                (uint32) (messages[i].key & 0xffff), messages[i].message);
 
-    pfree(text);
+        pfree(messages[i].message);
+    }
+
+    pfree(messages);
 }
 
 
@@ -565,12 +578,12 @@ static void build_callback(Relation index, ItemPointer tid, Datum *values, bool 
     struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
     int64 id = state->identifiers && !isnull[1] ? DatumGetInt32(values[1]) : INDEXER_NO_ID;
 
-    VarChar *message = indexer_add(state->indexer, tid_to_key(tid), id, VARDATA_ANY(molfile), VARSIZE_ANY_EXHDR(molfile));
+    bool messages = indexer_add(state->indexer, tid_to_key(tid), id, VARDATA_ANY(molfile), VARSIZE_ANY_EXHDR(molfile));
 
     state->indexed++;
 
-    if(unlikely(message != NULL))
-        count_message(index, tid_to_key(tid), message, &state->warnings, &state->errors);
+    if(unlikely(messages))
+        count_messages(index, state->indexer, &state->warnings, &state->errors);
 
     MemoryContextSwitchTo(old);
     MemoryContextReset(state->context);
@@ -616,7 +629,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
 
         indexer_set_marks(indexer, meta.generation, meta.token);
         indexer_commit(indexer, true);
-        state.errors += indexer_error_count(indexer);
+        count_messages(index, indexer, &state.warnings, &state.errors);
 
         indexer_terminate(indexer);
     }
@@ -780,9 +793,10 @@ static void begin_change(SachemChange *change, Relation index)
 
 
 /*
- * Commits a change; returns the number of the molecules whose documents could not be created.
+ * Commits a change, and counts what the indexer has said about the molecules that the change has added and that were
+ * not counted yet.
  */
-static int commit_change(SachemChange *change)
+static void commit_change(SachemChange *change, uint64 *warnings, uint64 *errors)
 {
     XLogRecPtr flushed = Max(XactLastRecEnd, change->lsn);
 
@@ -794,8 +808,7 @@ static int commit_change(SachemChange *change)
 
     indexer_set_marks(change->indexer, generation, token);
     indexer_commit_changes(change->indexer);
-
-    int errors = indexer_error_count(change->indexer);
+    count_messages(change->index, change->indexer, warnings, errors);
 
     jobject indexer = change->indexer;
     change->indexer = NULL;
@@ -805,8 +818,6 @@ static int commit_change(SachemChange *change)
     raise_generation(change->index, generation, token);
 
     UnlockPage(change->index, META_BLOCK, ExclusiveLock);
-
-    return errors;
 }
 
 
@@ -869,16 +880,11 @@ static void flush_batch(Relation index, SachemBatch *batch)
             if(unlikely(!row->validated && !is_own_row(table, slot, row->key)))
                 continue;
 
-            VarChar *message = indexer_add(change.indexer, row->key, row->id, row->molfile, row->length);
-
-            if(unlikely(message != NULL))
-            {
-                count_message(index, row->key, message, &warnings, &errors);
-                pfree(message);
-            }
+            if(unlikely(indexer_add(change.indexer, row->key, row->id, row->molfile, row->length)))
+                count_messages(index, change.indexer, &warnings, &errors);
         }
 
-        errors += commit_change(&change);
+        commit_change(&change, &warnings, &errors);
     }
     PG_CATCH();
     {
@@ -1014,8 +1020,12 @@ static void delete_keys(Relation index, const int64 *keys, int count)
 
     PG_TRY();
     {
+        /* a change that only removes documents has nothing said about it */
+        uint64 warnings = 0;
+        uint64 errors = 0;
+
         indexer_delete_keys(change.indexer, keys, count);
-        commit_change(&change);
+        commit_change(&change, &warnings, &errors);
     }
     PG_CATCH();
     {

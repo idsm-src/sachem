@@ -26,21 +26,21 @@ static void indexer_report_error(Datum indexId, int32 id, const char *message)
 
 
 /*
- * Reports the molecules whose documents could not be created (by the threads creating the documents), which are left
- * out of the index like those that cannot be parsed.
+ * Reports what the indexer has said about the molecules since it was asked last: the warnings about the molecules that
+ * are indexed all the same, and the reasons why the others are left out of the index.
  */
-static void indexer_report_errors(jobject indexer, Datum indexId)
+static void indexer_report_messages(jobject indexer, Datum indexId)
 {
     int count;
-    IndexerError *errors = indexer_get_errors(indexer, &count);
+    IndexerMessage *messages = indexer_get_messages(indexer, &count);
 
     for(int i = 0; i < count; i++)
     {
-        indexer_report_error(indexId, (int32) errors[i].key, errors[i].message);
-        pfree(errors[i].message);
+        indexer_report_error(indexId, (int32) messages[i].key, messages[i].message);
+        pfree(messages[i].message);
     }
 
-    pfree(errors);
+    pfree(messages);
 }
 
 
@@ -361,18 +361,14 @@ Datum sync_data(PG_FUNCTION_ARGS)
                 Datum molfile = SPI_get_value(tuptable->vals[i], tuptable->tupdesc, 2);
 
                 VarChar *data = DatumGetVarCharP(molfile);
-                VarChar *message = indexer_add(indexer, DatumGetInt32(id), INDEXER_NO_ID, VARDATA(data), VARSIZE(data) - VARHDRSZ);
+                bool messages = indexer_add(indexer, DatumGetInt32(id), INDEXER_NO_ID, VARDATA(data), VARSIZE(data) - VARHDRSZ);
 
                 if((Pointer) data != DatumGetPointer(molfile))
                     pfree(data);
 
-                if(unlikely(message != NULL))
-                {
-                    char *notice = text_to_cstring(message);
-                    indexer_report_error(indexId, DatumGetInt32(id), notice);
-                    pfree(notice);
-                    pfree(message);
-                }
+                /* the molecules are indexed by the threads of the indexer, so their messages come later */
+                if(unlikely(messages))
+                    indexer_report_messages(indexer, indexId);
             }
 
             SPI_freetuptable(tuptable);
@@ -399,7 +395,7 @@ Datum sync_data(PG_FUNCTION_ARGS)
 
 
         indexer_commit(indexer, optimize);
-        indexer_report_errors(indexer, indexId);
+        indexer_report_messages(indexer, indexId);
     }
     PG_CATCH();
     {
