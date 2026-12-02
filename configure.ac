@@ -27,8 +27,8 @@ if test "no$ANT" = no ; then
     AC_MSG_ERROR([ant not found])
 fi
 
-dnl check for PostgreSQL
-AX_LIB_POSTGRESQL(14.0.0)
+dnl check for PostgreSQL, whose index access methods have what the one of sachem needs since version 17
+AX_LIB_POSTGRESQL(17.0.0)
 
 dnl check for JDK
 AX_JDK
