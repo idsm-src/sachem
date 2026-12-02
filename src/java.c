@@ -81,7 +81,7 @@ void java_init(void)
                         JARDIR "/cdk-smiles-2.14.1.jar:"
                         JARDIR "/cdk-standard-2.14.1.jar:"
                         JARDIR "/cdk-valencycheck-2.14.1.jar:"
-                        JARDIR "/guava-33.7.1-jre.jar:"
+                        JARDIR "/guava-33.8.0-jre.jar:"
                         JARDIR "/log4j-1.2-api-2.26.1.jar:"
                         JARDIR "/log4j-api-2.26.1.jar:"
                         JARDIR "/log4j-core-2.26.1.jar:"

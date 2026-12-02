@@ -11,7 +11,7 @@ jar_DATA = \
     lib/cdk-smiles-2.14.1.jar \
     lib/cdk-standard-2.14.1.jar \
     lib/cdk-valencycheck-2.14.1.jar \
-    lib/guava-33.7.1-jre.jar \
+    lib/guava-33.8.0-jre.jar \
     lib/log4j-1.2-api-2.26.1.jar \
     lib/log4j-api-2.26.1.jar \
     lib/log4j-core-2.26.1.jar \
@@ -42,7 +42,7 @@ EXTRA_DIST = \
     lib/cdk-smiles-2.14.1.jar \
     lib/cdk-standard-2.14.1.jar \
     lib/cdk-valencycheck-2.14.1.jar \
-    lib/guava-33.7.1-jre.jar \
+    lib/guava-33.8.0-jre.jar \
     lib/log4j-1.2-api-2.26.1.jar \
     lib/log4j-api-2.26.1.jar \
     lib/log4j-core-2.26.1.jar \
