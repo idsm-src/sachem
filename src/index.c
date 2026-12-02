@@ -1746,7 +1746,8 @@ static jobject open_searcher(Relation index, Snapshot snapshot, uint64 *generati
  * the table only when the visibility map does not say its page to be visible to all, so the scan itself has to know
  * that the query sees the rows it returns (check_hits). They are all seen when the whole table is visible to all and
  * the files have not changed since they were opened; the map is read whole for that when the rows are many enough.
- * No row is looked up then, so the rows are returned as the index gives them: ordering them would only cost time.
+ * Few rows of such a scan are looked up, if any, so they are returned as the index gives them, which is mostly in runs
+ * of rising addresses: ordering them would cost more time than it spares.
  */
 static void search(IndexScanDesc scan, SachemScan *state)
 {
@@ -1784,7 +1785,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
                 {
                     SachemHit *result = search_hits(index, lucene, &scan->keyData[i], &found);
 
-                    /* the rows of a single condition are ordered below, when they have to be */
+                    /* the rows are ordered only to tell which of them all conditions have found */
                     if(scan->numberOfKeys > 1)
                         found = order_hits(result, found);
 
@@ -1839,21 +1840,14 @@ static void search(IndexScanDesc scan, SachemScan *state)
     state->changed = false;
     state->searched = true;
 
-    if(hits != NULL)
-    {
-        if(count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
-                is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
-        {
-            state->checked = count;
-            state->seen = count;
-        }
-        else if(scan->numberOfKeys == 1)
-        {
-            count = order_hits(hits, count);
-        }
-    }
-
     state->count = count;
+
+    if(hits != NULL && count / ROWS_PER_MAP_PAGE >= RelationGetNumberOfBlocks(scan->heapRelation) / (BLCKSZ * 4) + 1 &&
+            is_all_visible(scan->heapRelation) && read_meta_page(index, NULL).generation == state->generation)
+    {
+        state->checked = count;
+        state->seen = count;
+    }
 }
 
 
@@ -1908,9 +1902,19 @@ static void check_hits(IndexScanDesc scan, SachemScan *state)
         MemoryContextSwitchTo(old);
     }
 
+    BlockNumber page = InvalidBlockNumber;
+    bool visible = false;
+
     for(uint64 i = start; i < end; i++)
     {
-        if(!state->changed && VM_ALL_VISIBLE(table, (BlockNumber) (state->hits[i].key >> 16), &state->map))
+        /* the rows of a page mostly follow each other, so the map is asked once for them */
+        if((BlockNumber) (state->hits[i].key >> 16) != page)
+        {
+            page = (BlockNumber) (state->hits[i].key >> 16);
+            visible = !state->changed && VM_ALL_VISIBLE(table, page, &state->map);
+        }
+
+        if(visible)
         {
             results[i - start] = MAPPED;
             mapped = true;
@@ -2243,6 +2247,8 @@ static bool search_visible_table(Relation index, Relation table, jobject lucene,
 static bool check_rows(Relation table, IndexFetchTableData *fetch, TupleTableSlot *slot, Snapshot snapshot,
         AttrNumber column, SearchRow *rows, uint64 count, Buffer *map)
 {
+    BlockNumber page = InvalidBlockNumber;
+    bool visible = false;
     bool mapped = false;
 
     for(uint64 i = 0; i < count; i++)
@@ -2252,7 +2258,14 @@ static bool check_rows(Relation table, IndexFetchTableData *fetch, TupleTableSlo
         ItemPointerData tid;
         key_to_tid(rows[i].tid, &tid);
 
-        if(map != NULL && VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(&tid), map))
+        /* the rows of a page mostly follow each other, so the map is asked once for them */
+        if(ItemPointerGetBlockNumber(&tid) != page)
+        {
+            page = ItemPointerGetBlockNumber(&tid);
+            visible = map != NULL && VM_ALL_VISIBLE(table, page, map);
+        }
+
+        if(visible)
         {
             mapped = true;
             continue;
