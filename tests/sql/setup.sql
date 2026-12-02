@@ -29,3 +29,4 @@ select count(*) as errors from sachem.compound_errors;
 select count(*) as messages from sachem.index_messages('molecules_index');
 
 vacuum analyze molecules;
+analyze queries;

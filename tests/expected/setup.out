@@ -57,3 +57,4 @@ select count(*) as messages from sachem.index_messages('molecules_index');
 (1 row)
 
 vacuum analyze molecules;
+analyze queries;

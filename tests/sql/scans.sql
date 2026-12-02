@@ -40,12 +40,6 @@ select count(*) from (select compound from substructure_search('molecules_index'
 select count(*) from molecules where molfile @> null::substructure_query;
 select count(*) from molecules where molfile % null::similarity_query;
 
--- a scan repeated for the rows of another table
-explain (costs off) select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
-    where q.id < 5 group by q.id;
-select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
-    where q.id < 5 group by q.id order by q.id;
-
 -- a scan that is not read to its end
 select count(*) from (select id from molecules where molfile @> substructure_query('c1ccccc1') limit 5) rows;
 select exists (select from molecules where molfile @> substructure_query('c1ccccc1'));

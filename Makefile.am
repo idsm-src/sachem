@@ -6,7 +6,7 @@ ACLOCAL_AMFLAGS=-I m4
 # usual environment of a connection (PGHOST, PGPORT, PGUSER): `make installcheck`. The tests create the database
 # sachem_regression, which takes a superuser; REGRESS_OPTS passes other options to pg_regress, like --use-existing
 # for a database that an ordinary role owns and has created the extension in.
-REGRESS = setup substructure similarity modes scans changes configuration cleanup
+REGRESS = setup substructure similarity modes scans joins changes configuration cleanup
 REGRESS_OPTS =
 
 installcheck-local:
@@ -23,6 +23,7 @@ EXTRA_DIST = \
     tests/sql/similarity.sql \
     tests/sql/modes.sql \
     tests/sql/scans.sql \
+    tests/sql/joins.sql \
     tests/sql/changes.sql \
     tests/sql/configuration.sql \
     tests/sql/cleanup.sql \
@@ -31,6 +32,7 @@ EXTRA_DIST = \
     tests/expected/similarity.out \
     tests/expected/modes.out \
     tests/expected/scans.out \
+    tests/expected/joins.out \
     tests/expected/changes.out \
     tests/expected/configuration.out \
     tests/expected/cleanup.out

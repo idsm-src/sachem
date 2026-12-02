@@ -141,33 +141,6 @@ select count(*) from molecules where molfile % null::similarity_query;
      0
 (1 row)
 
--- a scan repeated for the rows of another table
-explain (costs off) select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
-    where q.id < 5 group by q.id;
-                                                                                                                               QUERY PLAN                                                                                                                               
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- HashAggregate
-   Group Key: q.id
-   ->  Nested Loop Left Join
-         ->  Bitmap Heap Scan on queries q
-               Recheck Cond: (id < 5)
-               ->  Bitmap Index Scan on queries_pkey
-                     Index Cond: (id < 5)
-         ->  Index Scan using molecules_index on molecules m
-               Index Cond: (molfile @> substructure_query(q.smiles, 'SUBSTRUCTURE'::search_mode, 'DEFAULT_AS_ANY'::charge_mode, 'IGNORE'::isotope_mode, 'IGNORE'::radical_mode, 'IGNORE'::stereo_mode, 'AUTO'::aromaticity_mode, 'IGNORE'::tautomer_mode, '0'::bigint))
-(9 rows)
-
-select q.id, count(m.id) from queries q left join molecules m on m.molfile @> substructure_query(q.smiles)
-    where q.id < 5 group by q.id order by q.id;
- id | count 
-----+-------
-  0 |  1487
-  1 |   146
-  2 |   277
-  3 |    45
-  4 |    54
-(5 rows)
-
 -- a scan that is not read to its end
 select count(*) from (select id from molecules where molfile @> substructure_query('c1ccccc1') limit 5) rows;
  count 

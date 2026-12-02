@@ -59,6 +59,7 @@
 #include <nodes/supportnodes.h>
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
+#include <optimizer/pathnode.h>
 #include <optimizer/paths.h>
 #include <parser/parse_func.h>
 #include <parser/parsetree.h>
@@ -1362,40 +1363,83 @@ static bool sachem_canreturn(Relation index, int attno)
 
 
 /*
- * Tells whether a query needs the molecules of the rows that a scan of an index returns, the first column of the
- * index: for its output, for a join, or for a condition that the scan does not serve exactly. The conditions that the
- * scan serves are those of the paths that the planner has made for the index.
+ * Tells whether a scan of an index by the given path returns everything that the query uses of the table, so that
+ * the table need not be read: the identifiers are returned, the molecules are not. The molecules are no loss when
+ * nothing but the conditions that the scan serves uses them: the conditions on the table alone, and the conditions
+ * joining it with the tables whose rows the scan takes as its parameters. A condition that the scan serves is served
+ * exactly, so it is checked nowhere else.
  */
-static bool needs_molecules(RelOptInfo *rel, IndexOptInfo *index)
+static bool returns_all(RelOptInfo *rel, IndexOptInfo *index, IndexPath *path)
 {
+    AttrNumber molecule = index->indexkeys[0];
+    Relids outer = PATH_REQ_OUTER(&path->path);
     Bitmapset *used = NULL;
     List *served = NIL;
     ListCell *cell;
 
-    foreach(cell, rel->pathlist)
-    {
-        IndexPath *path = (IndexPath *) lfirst(cell);
-        ListCell *clause;
+    foreach(cell, path->indexclauses)
+        if(!lfirst_node(IndexClause, cell)->lossy)
+            served = lappend(served, lfirst_node(IndexClause, cell)->rinfo);
 
-        if(!IsA(path, IndexPath) || path->indexinfo != index)
+    /*
+     * The planner has the scan return the molecules whenever something above the scan uses them, which a condition
+     * joining them with another table counts as, although a scan that takes the rows of that table as parameters
+     * serves the condition by itself. So the molecules are not asked of the scan when nothing uses them but the table
+     * itself and the tables of the parameters; which of their conditions the scan does not serve is found below. The
+     * uses of the columns are not kept for the members of an inheritance tree, whose scans are left as they are.
+     */
+    bool unused = rel->reloptkind == RELOPT_BASEREL && molecule >= rel->min_attr && molecule <= rel->max_attr &&
+            bms_is_subset(rel->attr_needed[molecule - rel->min_attr], bms_union(rel->relids, outer));
+
+    foreach(cell, rel->reltarget->exprs)
+    {
+        Var *var = (Var *) lfirst(cell);
+
+        if(unused && IsA(var, Var) && var->varno == rel->relid && var->varattno == molecule && var->varlevelsup == 0)
             continue;
 
-        foreach(clause, path->indexclauses)
-            if(!lfirst_node(IndexClause, clause)->lossy)
-                served = list_append_unique_ptr(served, lfirst_node(IndexClause, clause)->rinfo);
+        pull_varattnos((Node *) var, rel->relid, &used);
     }
 
-    /* the planner has no path that scans the index */
-    if(served == NIL)
-        return true;
-
-    pull_varattnos((Node *) rel->reltarget->exprs, rel->relid, &used);
-
+    /* the conditions that the scan does not serve are checked for the rows it returns */
     foreach(cell, index->indrestrictinfo)
         if(!list_member_ptr(served, lfirst(cell)))
             pull_varattnos((Node *) lfirst_node(RestrictInfo, cell)->clause, rel->relid, &used);
 
-    return bms_is_member(index->indexkeys[0] - FirstLowInvalidHeapAttributeNumber, used);
+    if(path->path.param_info != NULL)
+        foreach(cell, path->path.param_info->ppi_clauses)
+            if(!list_member_ptr(served, lfirst(cell)))
+                pull_varattnos((Node *) lfirst_node(RestrictInfo, cell)->clause, rel->relid, &used);
+
+    /* an index returns the column that it includes, and nothing else */
+    int member = -1;
+
+    while((member = bms_next_member(used, member)) >= 0)
+        if(index->ncolumns != 2 || member + FirstLowInvalidHeapAttributeNumber != index->indexkeys[1])
+            return false;
+
+    return true;
+}
+
+
+/*
+ * How many times a scan that takes the rows of other tables as its parameters is repeated, as the planner counts it
+ * for the scans that it makes itself: as many times as the smallest of those tables has rows.
+ */
+static double get_loop_count(PlannerInfo *root, Relids outer)
+{
+    double count = 0;
+    int member = -1;
+
+    while((member = bms_next_member(outer, member)) >= 0)
+    {
+        RelOptInfo *other = member < root->simple_rel_array_size ? root->simple_rel_array[member] : NULL;
+
+        if(other != NULL && !IS_DUMMY_REL(other) && other->rows > 0 && (count == 0 || other->rows < count))
+            count = other->rows;
+    }
+
+    return count > 0 ? count : 1;
 }
 
 
@@ -1404,9 +1448,10 @@ static bool needs_molecules(RelOptInfo *rel, IndexOptInfo *index)
  * every column that the query uses of the table, among which it counts the columns of the conditions that the scan
  * itself serves: for the planner, an index that serves a condition on the molecules would have to return them. Such
  * a condition is served exactly, though, so nothing ever asks the scan for the molecules of the rows it returns. Hence
- * this hook, which the planner calls when it has made the paths of a table: where the query needs the molecules for
- * nothing else than such conditions, the index is declared to return them, and the planner is let make the paths of
- * the indexes of the table once more, which adds the index-only scans. The scans return no molecule then (a null).
+ * this hook, which the planner calls when it has made the paths of a table: every scan of an index that returns all
+ * that the query needs (returns_all) gets a twin that does not read the table. The planner makes the plan of such a
+ * scan only for an index that is declared to return the columns, so the index is declared so; the planner makes no
+ * more scans of the index by itself after the hook. The twins return no molecule (a null).
  */
 static void consider_index_only_scans(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 {
@@ -1424,7 +1469,6 @@ static void consider_index_only_scans(PlannerInfo *root, RelOptInfo *rel, Index 
         return;
     #endif
 
-    bool declared = false;
     ListCell *cell;
 
     foreach(cell, rel->indexlist)
@@ -1432,15 +1476,36 @@ static void consider_index_only_scans(PlannerInfo *root, RelOptInfo *rel, Index 
         IndexOptInfo *index = (IndexOptInfo *) lfirst(cell);
 
         if(index->amcostestimate != sachem_costestimate || index->hypothetical || index->indexkeys[0] == 0 ||
-                index->canreturn[0] || needs_molecules(rel, index))
+                index->canreturn[0])
+            continue;
+
+        /* the paths are collected first, as adding a path changes the list of the paths */
+        List *paths = NIL;
+        ListCell *item;
+
+        foreach(item, rel->pathlist)
+        {
+            IndexPath *path = (IndexPath *) lfirst(item);
+
+            if(IsA(path, IndexPath) && path->indexinfo == index && path->path.pathtype == T_IndexScan &&
+                    path->indexorderbys == NIL && returns_all(rel, index, path))
+                paths = lappend(paths, path);
+        }
+
+        if(paths == NIL)
             continue;
 
         index->canreturn[0] = true;
-        declared = true;
-    }
 
-    if(declared)
-        create_index_paths(root, rel);
+        foreach(item, paths)
+        {
+            IndexPath *path = (IndexPath *) lfirst(item);
+            Relids outer = PATH_REQ_OUTER(&path->path);
+
+            add_path(rel, (Path *) create_index_path(root, index, path->indexclauses, NIL, NIL, NIL,
+                    ForwardScanDirection, true, outer, get_loop_count(root, outer), false));
+        }
+    }
 }
 
 
