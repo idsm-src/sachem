@@ -6,6 +6,15 @@
  * the index. The documents of the Lucene index are keyed by the addresses of the rows (tids) and there is one for
  * every version of a row, like the entries of any other index of the database: a scan returns the addresses of all
  * versions matching its query and the database itself decides which of them the snapshot of the scan sees.
+ *
+ * The rows that a statement adds to the table are collected into a batch, and the batch is written into the Lucene
+ * files and committed there before the statement ends, or sooner when it grows large or when the transaction searches
+ * the index meanwhile. The files so hold the documents of all rows that any transaction can see; those of the rows of a
+ * transaction that is rolled back stay until the rows themselves are removed. Before the files are committed, the log
+ * of the database is flushed as far as the transaction has written it: no document so outlives a crash that would take
+ * its row from the table and leave the address of the row to another one. One backend changes the files at a time, and
+ * a counter in the meta page, the generation, is raised with every commit of theirs, which tells the backends having
+ * the files open to take the changes over.
  */
 #include <postgres.h>
 #include <access/amapi.h>
@@ -14,6 +23,8 @@
 #include <access/reloptions.h>
 #include <access/relscan.h>
 #include <access/tableam.h>
+#include <access/xact.h>
+#include <access/xlog.h>
 #include <catalog/index.h>
 #include <commands/vacuum.h>
 #include <executor/executor.h>
@@ -23,6 +34,7 @@
 #include <storage/bufmgr.h>
 #include <storage/bufpage.h>
 #include <storage/fd.h>
+#include <storage/lmgr.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/selfuncs.h>
@@ -47,6 +59,10 @@
 #define SUBSTRUCTURE_STRATEGY       1
 #define SIMILARITY_STRATEGY         2
 
+/* a batch of added rows is written once it has so many rows or bytes of molecules */
+#define BATCH_ROWS                  16384
+#define BATCH_SIZE                  (64 * 1024 * 1024)
+
 #define DEFAULT_THREADS             4
 #define DEFAULT_SEGMENTS            4
 #define DEFAULT_BUFFERED_DOCS       1000
@@ -64,7 +80,7 @@ typedef struct
     uint32 magic;
     uint32 version;
     uint64 directory;
-    uint64 generation;      /* the number of the commits of the Lucene files */
+    uint64 generation;      /* raised with every commit of the Lucene files */
 }
 SachemMetaPage;
 
@@ -92,6 +108,31 @@ typedef struct
 SachemBuild;
 
 
+/* a row added to the table of an index */
+typedef struct
+{
+    int64 key;
+    SubTransactionId subtransaction;
+    Size length;
+    char *molfile;
+}
+SachemRow;
+
+
+/* the rows that the current transaction has added to the table of an index and not yet written into its files */
+typedef struct SachemBatch
+{
+    Oid index;
+    uint64 directory;       /* the directory of the files that the rows are for */
+    MemoryContext context;  /* holds the molecules of the rows */
+    SachemRow *rows;
+    int count;
+    Size size;
+    struct SachemBatch *next;
+}
+SachemBatch;
+
+
 typedef struct
 {
     MemoryContext context;  /* holds the result of the search */
@@ -103,7 +144,14 @@ typedef struct
 SachemScan;
 
 
+static void finish_transaction(XactEvent event, void *arg);
+static void finish_subtransaction(SubXactEvent event, SubTransactionId subtransaction, SubTransactionId parent, void *arg);
+
+
 static relopt_kind optionKind;
+
+/* the batches of the current transaction, which live in its memory context */
+static SachemBatch *batches = NULL;
 
 static const relopt_parse_elt optionTable[] =
 {
@@ -137,6 +185,9 @@ void sachem_index_init(void)
 
     add_real_reloption(optionKind, "buffer_size", "Megabytes of molecules buffered before they are written, zero for no limit",
             DEFAULT_BUFFER_SIZE, 0, 65536, ShareUpdateExclusiveLock);
+
+    RegisterXactCallback(finish_transaction, NULL);
+    RegisterSubXactCallback(finish_subtransaction, NULL);
 }
 
 
@@ -263,6 +314,67 @@ static SachemMetaPage read_meta_page(Relation index)
 }
 
 
+/*
+ * Raises the generation of an index, after its files have been committed.
+ */
+static void raise_generation(Relation index)
+{
+    Buffer buffer = ReadBuffer(index, META_BLOCK);
+    LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+
+    GenericXLogState *state = GenericXLogStart(index);
+    SachemMetaPage *meta = (SachemMetaPage *) PageGetContents(GenericXLogRegisterBuffer(state, buffer, 0));
+
+    meta->generation++;
+
+    GenericXLogFinish(state);
+    UnlockReleaseBuffer(buffer);
+}
+
+
+static void check_files(Relation index, const char *path)
+{
+    if(unlikely(!directory_exists(path)))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE),
+                errmsg("the files of index \"%s\" are missing", RelationGetRelationName(index)),
+                errhint("The files of the indexes are neither logged nor dumped; REINDEX builds an index anew.")));
+}
+
+
+/*
+ * Counts what the indexer says about a molecule: a warning about a molecule that is indexed all the same, or the reason
+ * why the molecule is left out.
+ */
+static void count_message(Relation index, int64 key, VarChar *message, uint64 *warnings, uint64 *errors)
+{
+    char *text = text_to_cstring(message);
+
+    if(strncmp(text, "warning:", 8) == 0)
+        (*warnings)++;
+    else
+        (*errors)++;
+
+    elog(DEBUG1, "index \"%s\", row (%u,%u): %s", RelationGetRelationName(index), (uint32) (key >> 16),
+            (uint32) (key & 0xffff), text);
+
+    pfree(text);
+}
+
+
+static void report_messages(Relation index, uint64 warnings, uint64 errors)
+{
+    if(errors > 0)
+        ereport(NOTICE, (errmsg_plural("index \"%s\" leaves out %lu molecule that cannot be indexed",
+                "index \"%s\" leaves out %lu molecules that cannot be indexed", errors,
+                RelationGetRelationName(index), (unsigned long) errors)));
+
+    if(warnings > 0)
+        ereport(NOTICE, (errmsg_plural("index \"%s\" has %lu molecule indexed with a warning",
+                "index \"%s\" has %lu molecules indexed with a warning", warnings,
+                RelationGetRelationName(index), (unsigned long) warnings)));
+}
+
+
 static void build_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull, bool tupleIsAlive, void *data)
 {
     SachemBuild *state = (SachemBuild *) data;
@@ -279,17 +391,7 @@ static void build_callback(Relation index, ItemPointer tid, Datum *values, bool 
     state->indexed++;
 
     if(unlikely(message != NULL))
-    {
-        char *text = text_to_cstring(message);
-
-        if(strncmp(text, "warning:", 8) == 0)
-            state->warnings++;
-        else
-            state->errors++;
-
-        elog(DEBUG1, "index \"%s\", row (%u,%u): %s", RelationGetRelationName(index),
-                ItemPointerGetBlockNumber(tid), ItemPointerGetOffsetNumber(tid), text);
-    }
+        count_message(index, tid_to_key(tid), message, &state->warnings, &state->errors);
 
     MemoryContextSwitchTo(old);
     MemoryContextReset(state->context);
@@ -358,15 +460,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
 
     write_meta_page(index, directory, 1);
 
-    if(state.errors > 0)
-        ereport(NOTICE, (errmsg_plural("index \"%s\" leaves out %lu molecule that cannot be indexed",
-                "index \"%s\" leaves out %lu molecules that cannot be indexed", state.errors,
-                RelationGetRelationName(index), (unsigned long) state.errors)));
-
-    if(state.warnings > 0)
-        ereport(NOTICE, (errmsg_plural("index \"%s\" has %lu molecule indexed with a warning",
-                "index \"%s\" has %lu molecules indexed with a warning", state.warnings,
-                RelationGetRelationName(index), (unsigned long) state.warnings)));
+    report_messages(index, state.warnings, state.errors);
 
     IndexBuildResult *result = (IndexBuildResult *) palloc(sizeof(IndexBuildResult));
     result->heap_tuples = tuples;
@@ -383,14 +477,238 @@ static void sachem_buildempty(Relation index)
 }
 
 
+/*
+ * The batch of the rows that the current transaction has added to the table of an index, if it has one.
+ */
+static SachemBatch *find_batch(Oid index)
+{
+    for(SachemBatch *batch = batches; batch != NULL; batch = batch->next)
+        if(batch->index == index)
+            return batch;
+
+    return NULL;
+}
+
+
+static SachemBatch *create_batch(Oid index)
+{
+    SachemBatch *batch = (SachemBatch *) MemoryContextAllocZero(TopTransactionContext, sizeof(SachemBatch));
+
+    batch->index = index;
+    batch->context = AllocSetContextCreate(TopTransactionContext, "sachem index changes", ALLOCSET_DEFAULT_SIZES);
+    batch->rows = (SachemRow *) MemoryContextAlloc(TopTransactionContext, BATCH_ROWS * sizeof(SachemRow));
+    batch->next = batches;
+
+    batches = batch;
+
+    return batch;
+}
+
+
+static void clear_batch(SachemBatch *batch)
+{
+    batch->count = 0;
+    batch->size = 0;
+
+    MemoryContextReset(batch->context);
+}
+
+
+/*
+ * Writes the rows of a batch into the files of their index and commits the files.
+ *
+ * The lock on the meta page lets one backend change the files at a time. The log of the database is flushed before the
+ * files are committed, as far as this transaction has written it, which covers the rows of the batch: a document that
+ * outlived a crash while the row of its address did not would be found for the row that gets the address later. The
+ * generation is raised only once the files are committed, so a backend that reads the new generation finds the
+ * changes there. A transaction that is rolled back afterwards leaves the documents of its rows in the files, where
+ * they are found and left out as the rows of any rolled back transaction are, by what the table says about them.
+ */
+static void flush_batch(Relation index, SachemBatch *batch)
+{
+    if(batch->count == 0)
+        return;
+
+    SachemOptions options = get_options(index);
+    uint64 warnings = 0;
+    uint64 errors = 0;
+
+    LockPage(index, META_BLOCK, ExclusiveLock);
+
+    SachemMetaPage meta = read_meta_page(index);
+    char *path = get_directory_path(meta.directory);
+
+    /*
+     * An index built anew (REINDEX, TRUNCATE, a rewrite of its table) has other files, to which the addresses of the
+     * rows waiting for the previous ones do not belong. The end of every statement writes its rows, so none wait then.
+     */
+    if(unlikely(meta.directory != batch->directory))
+        elog(ERROR, "index \"%s\" was built anew while rows waited to be written into it", RelationGetRelationName(index));
+
+    check_files(index, path);
+
+    jobject volatile indexer = NULL;
+
+    PG_TRY();
+    {
+        indexer = indexer_init();
+        indexer_begin_changes(indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
+
+        for(int i = 0; i < batch->count; i++)
+        {
+            CHECK_FOR_INTERRUPTS();
+
+            SachemRow *row = &batch->rows[i];
+            VarChar *message = indexer_add(indexer, row->key, row->molfile, row->length);
+
+            if(unlikely(message != NULL))
+            {
+                count_message(index, row->key, message, &warnings, &errors);
+                pfree(message);
+            }
+        }
+
+        if(XactLastRecEnd != InvalidXLogRecPtr)
+            XLogFlush(XactLastRecEnd);
+
+        indexer_commit_changes(indexer);
+        errors += indexer_error_count(indexer);
+
+        indexer_terminate(indexer);
+    }
+    PG_CATCH();
+    {
+        if(indexer != NULL)
+        {
+            indexer_rollback(indexer);
+            indexer_terminate(indexer);
+        }
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    raise_generation(index);
+
+    UnlockPage(index, META_BLOCK, ExclusiveLock);
+
+    clear_batch(batch);
+    report_messages(index, warnings, errors);
+}
+
+
+/*
+ * Takes a row added to the table: its molecule is copied into the batch of the index, which is written when it is
+ * large enough, when the statement ends (sachem_insertcleanup), before the transaction searches the index, and at the
+ * latest before the transaction commits.
+ */
 static bool sachem_insert(Relation index, Datum *values, bool *isnull, ItemPointer tid, Relation heap,
         IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo)
 {
+    /* a row without a molecule matches no query, so it has no document */
     if(isnull[0])
         return false;
 
-    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-            errmsg("access method \"sachem\" does not support changes of indexed molecules yet")));
+    SachemBatch *batch = find_batch(RelationGetRelid(index));
+
+    if(batch == NULL)
+        batch = create_batch(RelationGetRelid(index));
+
+    /* a full batch stays only when its write has failed and the error was caught, so the write is tried again */
+    if(unlikely(batch->count == BATCH_ROWS))
+        flush_batch(index, batch);
+
+    /* the first row of a batch says which files the batch is for */
+    if(batch->count == 0)
+        batch->directory = read_meta_page(index).directory;
+
+    struct varlena *molfile = PG_DETOAST_DATUM_PACKED(values[0]);
+
+    SachemRow *row = &batch->rows[batch->count++];
+    row->key = tid_to_key(tid);
+    row->subtransaction = GetCurrentSubTransactionId();
+    row->length = VARSIZE_ANY_EXHDR(molfile);
+    row->molfile = (char *) MemoryContextAlloc(batch->context, Max(row->length, 1));
+
+    memcpy(row->molfile, VARDATA_ANY(molfile), row->length);
+    batch->size += row->length;
+
+    if((Pointer) molfile != DatumGetPointer(values[0]))
+        pfree(molfile);
+
+    if(batch->count == BATCH_ROWS || batch->size >= BATCH_SIZE)
+        flush_batch(index, batch);
+
+    return false;
+}
+
+
+static void sachem_insertcleanup(Relation index, IndexInfo *indexInfo)
+{
+    SachemBatch *batch = find_batch(RelationGetRelid(index));
+
+    if(batch != NULL)
+        flush_batch(index, batch);
+}
+
+
+/*
+ * Before a transaction commits, or is prepared to, the rows that it has added and that no end of a statement has
+ * written are written; the batches themselves go with the memory of the transaction, however it ends.
+ */
+static void finish_transaction(XactEvent event, void *arg)
+{
+    if(event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PRE_PREPARE)
+    {
+        for(SachemBatch *batch = batches; batch != NULL; batch = batch->next)
+        {
+            if(batch->count == 0)
+                continue;
+
+            /* an index that the transaction has dropped meanwhile needs the rows no more */
+            Relation index = try_index_open(batch->index, RowExclusiveLock);
+
+            if(index != NULL)
+            {
+                flush_batch(index, batch);
+                index_close(index, NoLock);
+            }
+        }
+    }
+    else if(event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+    {
+        batches = NULL;
+    }
+}
+
+
+/*
+ * The rows added by a subtransaction that is rolled back are left out of the batches: they are dead, and writing them
+ * could fail again for the reason that the subtransaction was rolled back for. A subtransaction has a greater
+ * identifier than the one it runs in, so the rows of the subtransactions of the one rolled back go as well.
+ */
+static void finish_subtransaction(SubXactEvent event, SubTransactionId subtransaction, SubTransactionId parent, void *arg)
+{
+    if(event != SUBXACT_EVENT_ABORT_SUB)
+        return;
+
+    for(SachemBatch *batch = batches; batch != NULL; batch = batch->next)
+    {
+        int kept = 0;
+        Size size = 0;
+
+        for(int i = 0; i < batch->count; i++)
+        {
+            if(batch->rows[i].subtransaction < subtransaction)
+            {
+                size += batch->rows[i].length;
+                batch->rows[kept++] = batch->rows[i];
+            }
+        }
+
+        batch->count = kept;
+        batch->size = size;
+    }
 }
 
 
@@ -583,6 +901,13 @@ static uint64 intersect_keys(int64 *keys, uint64 count, const int64 *others, uin
 static void search(IndexScanDesc scan, SachemScan *state)
 {
     Relation index = scan->indexRelation;
+
+    /* the rows that the transaction has added and not yet written have to be found as well */
+    SachemBatch *batch = find_batch(RelationGetRelid(index));
+
+    if(batch != NULL)
+        flush_batch(index, batch);
+
     SachemMetaPage meta = read_meta_page(index);
     SachemOptions options = get_options(index);
 
@@ -597,10 +922,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     char *path = get_directory_path(meta.directory);
 
-    if(unlikely(!directory_exists(path)))
-        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FILE),
-                errmsg("the files of index \"%s\" are missing", RelationGetRelationName(index)),
-                errhint("The files of the indexes are neither logged nor dumped; REINDEX builds an index anew.")));
+    check_files(index, path);
 
     int64 *keys = NULL;
     uint64 count = 0;
@@ -612,7 +934,7 @@ static void search(IndexScanDesc scan, SachemScan *state)
 
     if(!empty)
     {
-        jobject lucene = lucene_open(get_directory_name(meta.directory), path, options.threads, true);
+        jobject lucene = lucene_open(get_directory_name(meta.directory), path, options.threads, true, meta.generation);
 
         PG_TRY();
         {
@@ -705,7 +1027,7 @@ Datum sachem_index_handler(PG_FUNCTION_ARGS)
         .ambuild = sachem_build,
         .ambuildempty = sachem_buildempty,
         .aminsert = sachem_insert,
-        .aminsertcleanup = NULL,
+        .aminsertcleanup = sachem_insertcleanup,
         .ambulkdelete = sachem_bulkdelete,
         .amvacuumcleanup = sachem_vacuumcleanup,
         .amcanreturn = NULL,

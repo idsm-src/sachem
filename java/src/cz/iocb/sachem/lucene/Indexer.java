@@ -21,7 +21,11 @@ import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SerialMergeScheduler;
+import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.BytesRef;
@@ -79,6 +83,9 @@ public class Indexer
     }
 
 
+    /* megabytes: segments up to this size are merged with each other also in an index of small segments */
+    private static final double minimumMergedSegmentSize = 64;
+
     private FSDirectory folder;
     private IndexWriter indexer;
     private int segments;
@@ -110,6 +117,24 @@ public class Indexer
     public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids)
             throws IOException
     {
+        open(path, maxSegments, bufferedDocs, bufferSize, tids, false);
+    }
+
+
+    /*
+     * Opens an index of an access method for a batch of changes of its rows, which commitChanges ends. Such batches
+     * come one after another for as long as the index exists, so the index is not merged into its segments at the end
+     * of each, as commit does: the policy below keeps the number of the segments bounded instead.
+     */
+    public void beginChanges(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
+    {
+        open(path, maxSegments, bufferedDocs, bufferSize, true, true);
+    }
+
+
+    private void open(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids, boolean changes)
+            throws IOException
+    {
         this.tids = tids;
         folder = FSDirectory.open(Paths.get(path));
 
@@ -123,7 +148,7 @@ public class Indexer
         {
             selectFingerprintTypes();
 
-            BalancedMergePolicy policy = new BalancedMergePolicy();
+            MergePolicy policy = changes ? createChangePolicy(maxSegments) : new BalancedMergePolicy();
 
             IndexWriterConfig config = new IndexWriterConfig(null);
 
@@ -245,6 +270,28 @@ public class Indexer
 
 
     /*
+     * The merge policy of an index that changes in batches. The segments that the batches add are merged with each
+     * other when the policy of Lucene finds it worth, so their number stays bounded however many batches come, but
+     * never into a segment larger than the share that a segment has in an index of maxSegments segments: the index
+     * so keeps about as many large segments as it is to be searched by in parallel, and the large segments are not
+     * written anew for every batch.
+     */
+    private MergePolicy createChangePolicy(int maxSegments) throws IOException
+    {
+        long size = 0;
+
+        if(DirectoryReader.indexExists(folder))
+            for(SegmentCommitInfo info : SegmentInfos.readLatestCommit(folder))
+                size += info.sizeInBytes();
+
+        TieredMergePolicy policy = new TieredMergePolicy();
+        policy.setMaxMergedSegmentMB(Math.max(size / (double) maxSegments / (1024 * 1024), minimumMergedSegmentSize));
+
+        return policy;
+    }
+
+
+    /*
      * An index keeps how a field is indexed, and refuses documents indexing it another way. An index made by a version
      * that indexed the fingerprints as text fields is therefore extended by such fields; it gets the fields without
      * the frequencies, the positions and the norms once it is built anew.
@@ -350,6 +397,21 @@ public class Indexer
             indexer.forceMergeDeletes();
 
         indexer.commit();
+        indexer.close();
+        folder.close();
+    }
+
+
+    /*
+     * Ends a batch of changes: the changes are committed together with what the policy has merged meanwhile.
+     */
+    public void commitChanges() throws IOException
+    {
+        stopThreads();
+
+        if(exception != null)
+            throw new IOException(exception);
+
         indexer.close();
         folder.close();
     }

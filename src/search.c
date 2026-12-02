@@ -163,7 +163,7 @@ void lucene_search_init(void)
     getMessageMethod = (*env)->GetMethodID(env, cdkExceptionClass, "getMessage", "()Ljava/lang/String;");
     java_check_exception(__func__);
 
-    getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;IZ)Lcz/iocb/sachem/lucene/Searcher;");
+    getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;IZJ)Lcz/iocb/sachem/lucene/Searcher;");
     java_check_exception(__func__);
 
     indexSizeMethod = (*env)->GetMethodID(env, searcherClass, "indexSize", "()I");
@@ -209,9 +209,11 @@ void lucene_search_init(void)
 
 /*
  * Gives the searcher of the index in the directory of the path, which the Java side keeps under the name. The searches
- * of an index of the access method return the addresses of rows (tids), the others the identifiers of compounds.
+ * of an index of the access method return the addresses of rows (tids), the others the identifiers of compounds. The
+ * files of an index of the access method change in place: a searcher that was opened for another generation of them
+ * takes the changes over.
  */
-jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids)
+jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids, int64 generation)
 {
     lucene_search_init();
 
@@ -227,7 +229,8 @@ jobject lucene_open(const char *indexName, const char *path, int32 threads, bool
         folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getMethod, name, folder, threads, (jboolean) tids);
+        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getMethod, name, folder, threads, (jboolean) tids,
+                (jlong) generation);
         java_check_exception(__func__);
 
         JavaDeleteRef(name);
@@ -253,7 +256,7 @@ static jobject lucene_get(VarChar *index)
     IndexConfig config = get_index_config(configQueryPlan, index);
     char *indexName = text_to_cstring(index);
 
-    return lucene_open(indexName, get_index_path(indexName, config.version), config.threads, false);
+    return lucene_open(indexName, get_index_path(indexName, config.version), config.threads, false, 0);
 }
 
 

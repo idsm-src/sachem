@@ -62,6 +62,7 @@ public class Searcher
 
     private Path path;
     private String keyField;
+    private long generation;
     private Directory folder;
     private IndexSearcher searcher;
     private ExecutorService executor;
@@ -72,8 +73,13 @@ public class Searcher
     /*
      * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids), those
      * of the other indexes by the identifiers of the compounds; the searches return the keys of the found documents.
+     *
+     * The files of an index of an access method change in place, and the generation tells that they have: a searcher
+     * asked for another generation than the one it has takes the changes over. The other indexes get a new directory
+     * with every change, so their generation stays the same.
      */
-    public static Searcher get(String name, String path, int threads, boolean tids) throws IOException
+    public static Searcher get(String name, String path, int threads, boolean tids, long generation)
+            throws IOException
     {
         Searcher searcher = instances.get(name);
 
@@ -83,13 +89,14 @@ public class Searcher
             instances.put(name, searcher);
         }
 
-        searcher.configure(path, threads, tids ? Settings.tidFieldName : Settings.idFieldName);
+        searcher.configure(path, threads, tids ? Settings.tidFieldName : Settings.idFieldName, generation);
 
         return searcher;
     }
 
 
-    private void configure(String newPathName, int newThreadCount, String newKeyField) throws IOException
+    private void configure(String newPathName, int newThreadCount, String newKeyField, long newGeneration)
+            throws IOException
     {
         Path newPath = Paths.get(newPathName);
 
@@ -103,7 +110,12 @@ public class Searcher
             keyField = newKeyField;
 
             if(searcher != null && newPath.equals(path) && threadCount == newThreadCount)
+            {
+                if(generation != newGeneration)
+                    refresh(newGeneration);
+
                 return;
+            }
 
             close();
 
@@ -116,27 +128,14 @@ public class Searcher
                 if(newThreadCount > 1)
                     newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
 
-                IndexSearcher newSearcher = new IndexSearcher(DirectoryReader.open(newFolder), newExecutor)
-                {
-                    /*
-                     * Every segment is searched by a task of its own. By default, segments of up to 250000 molecules
-                     * are joined into one task, by which an index of smaller segments is searched by fewer threads
-                     * than it has segments and threads.
-                     */
-                    @Override
-                    protected LeafSlice[] slices(List<LeafReaderContext> leaves)
-                    {
-                        return slices(leaves, Integer.MAX_VALUE, 1, false);
-                    }
-                };
-
-                newSearcher.setSimilarity(new BooleanSimilarity());
+                IndexSearcher newSearcher = createSearcher(DirectoryReader.open(newFolder), newExecutor);
 
                 folder = newFolder;
                 executor = newExecutor;
                 searcher = newSearcher;
                 path = newPath;
                 threadCount = newThreadCount;
+                generation = newGeneration;
             }
             catch(Throwable e)
             {
@@ -147,7 +146,7 @@ public class Searcher
                 throw e;
             }
 
-            watcher = createWatcher(newPath, searcher);
+            watcher = createWatcher(newPath);
             watcher.start();
         }
         finally
@@ -157,7 +156,48 @@ public class Searcher
     }
 
 
-    private Thread createWatcher(Path watchedPath, IndexSearcher watchedSearcher)
+    private static IndexSearcher createSearcher(DirectoryReader reader, ExecutorService executor)
+    {
+        IndexSearcher searcher = new IndexSearcher(reader, executor)
+        {
+            /*
+             * Every segment is searched by a task of its own. By default, segments of up to 250000 molecules are
+             * joined into one task, by which an index of smaller segments is searched by fewer threads than it has
+             * segments and threads.
+             */
+            @Override
+            protected LeafSlice[] slices(List<LeafReaderContext> leaves)
+            {
+                return slices(leaves, Integer.MAX_VALUE, 1, false);
+            }
+        };
+
+        searcher.setSimilarity(new BooleanSimilarity());
+
+        return searcher;
+    }
+
+
+    /*
+     * Takes over the changes that the files of the index have got since they were opened; the segments that have not
+     * changed stay open. Called with the write lock held.
+     */
+    private void refresh(long newGeneration) throws IOException
+    {
+        DirectoryReader reader = (DirectoryReader) searcher.getIndexReader();
+        DirectoryReader changed = DirectoryReader.openIfChanged(reader);
+
+        if(changed != null)
+        {
+            searcher = createSearcher(changed, executor);
+            reader.close();
+        }
+
+        generation = newGeneration;
+    }
+
+
+    private Thread createWatcher(Path watchedPath)
     {
         Thread thread = new Thread()
         {
@@ -176,7 +216,7 @@ public class Searcher
                         {
                             if(event.kind() != OVERFLOW && event.context().equals(watchedPath.getFileName()))
                             {
-                                closeDeleted(watchedSearcher);
+                                closeDeleted(this);
                                 return;
                             }
                         }
@@ -201,13 +241,14 @@ public class Searcher
     }
 
 
-    private void closeDeleted(IndexSearcher deletedSearcher)
+    /* closes the index whose directory the calling watcher has seen deleted, unless another one was opened since */
+    private void closeDeleted(Thread caller)
     {
         lock.writeLock().lock();
 
         try
         {
-            if(searcher == deletedSearcher)
+            if(watcher == caller)
                 close();
         }
         catch(IOException e)

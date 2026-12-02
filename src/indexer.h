@@ -12,9 +12,11 @@
 jobject indexer_init(void);
 void indexer_terminate(jobject indexer);
 void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
+void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
 VarChar *indexer_add(jobject indexer, int64 key, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
 void indexer_commit(jobject indexer, bool optimize);
+void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
 int indexer_error_count(jobject indexer);
 

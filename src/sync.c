@@ -18,9 +18,11 @@ static bool initialized = false;
 static jclass indexerClass;
 static jmethodID constructor;
 static jmethodID beginMethod;
+static jmethodID beginChangesMethod;
 static jmethodID addMethod;
 static jmethodID deleteMethod;
 static jmethodID commitMethod;
+static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
 static jmethodID getErrorsMethod;
 static jfieldID errorIdField;
@@ -42,6 +44,12 @@ static void indexer_java_init()
     java_check_exception(__func__);
 
     beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IIDZ)V");
+    java_check_exception(__func__);
+
+    beginChangesMethod = (*env)->GetMethodID(env, indexerClass, "beginChanges", "(Ljava/lang/String;IID)V");
+    java_check_exception(__func__);
+
+    commitChangesMethod = (*env)->GetMethodID(env, indexerClass, "commitChanges", "()V");
     java_check_exception(__func__);
 
     addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(J[B)Ljava/lang/String;");
@@ -95,7 +103,8 @@ void indexer_terminate(jobject indexer)
  * Opens the index in the directory of the path for changes. Its documents are keyed by the addresses of rows (tids)
  * in an index of the access method, and by the identifiers of compounds otherwise.
  */
-void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
+static void indexer_open(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids,
+        bool changes)
 {
     jstring volatile folder = NULL;
 
@@ -104,7 +113,11 @@ void indexer_begin(jobject indexer, const char *path, int segments, int buffered
         folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
+        if(changes)
+            (*env)->CallVoidMethod(env, indexer, beginChangesMethod, folder, segments, bufferedDocs, bufferSize);
+        else
+            (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
+
         java_check_exception(__func__);
 
         JavaDeleteRef(folder);
@@ -116,6 +129,22 @@ void indexer_begin(jobject indexer, const char *path, int segments, int buffered
         PG_RE_THROW();
     }
     PG_END_TRY();
+}
+
+
+void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
+{
+    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, tids, false);
+}
+
+
+/*
+ * Opens an index of the access method for a batch of changes of its rows, which indexer_commit_changes ends: the index
+ * is not merged into its segments at the end of a batch, as indexer_commit merges it.
+ */
+void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize)
+{
+    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, true, true);
 }
 
 
@@ -183,6 +212,13 @@ void indexer_delete(jobject indexer, int64 key)
 void indexer_commit(jobject indexer, bool optimize)
 {
     (*env)->CallVoidMethod(env, indexer, commitMethod, (jboolean) optimize);
+    java_check_exception(__func__);
+}
+
+
+void indexer_commit_changes(jobject indexer)
+{
+    (*env)->CallVoidMethod(env, indexer, commitChangesMethod);
     java_check_exception(__func__);
 }
 

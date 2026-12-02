@@ -10,7 +10,7 @@
  * the access method for its indexes.
  */
 void lucene_search_init(void);
-jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids);
+jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids, int64 generation);
 void lucene_free(jobject lucene);
 
 jobject lucene_subsearch(jobject lucene, VarChar *query, int32 topn, bool sort, Oid search, Oid charge, Oid isotope,
