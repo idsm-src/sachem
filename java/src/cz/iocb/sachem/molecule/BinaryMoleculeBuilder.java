@@ -559,6 +559,10 @@ public class BinaryMoleculeBuilder
         if(bond.isAromatic())
             return BondType.AROMATIC;
 
+        /* a bond that differs among the tautomers that its molecule stands for */
+        if(Boolean.TRUE.equals(bond.getProperty(MoleculeCreator.TAUTOMER_FLAG)))
+            return BondType.SINGLE_OR_DOUBLE;
+
         if(bond instanceof QueryBond)
         {
             switch(((QueryBond) bond).getExpression().type())

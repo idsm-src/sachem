@@ -4,10 +4,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
@@ -35,6 +32,7 @@ import org.openscience.cdk.exception.CDKException;
 import org.openscience.cdk.interfaces.IAtom;
 import org.openscience.cdk.interfaces.IAtomContainer;
 import cz.iocb.sachem.fingerprint.IOCBFingerprint;
+import cz.iocb.sachem.fingerprint.IOCBFingerprint.Features;
 import cz.iocb.sachem.molecule.AromaticityMode;
 import cz.iocb.sachem.molecule.BinaryMolecule;
 import cz.iocb.sachem.molecule.BinaryMoleculeBuilder;
@@ -48,6 +46,7 @@ import cz.iocb.sachem.molecule.RadicalMode;
 import cz.iocb.sachem.molecule.SearchMode;
 import cz.iocb.sachem.molecule.StereoMode;
 import cz.iocb.sachem.molecule.TautomerMode;
+import cz.iocb.sachem.molecule.Tautomerism;
 
 
 
@@ -83,17 +82,27 @@ public class SubstructureQuery extends Query
         this.tautomerMode = tautomerMode;
         this.iterationLimit = iterationLimit;
 
+        /* a substructure search can search the tautomers of a molecule at once, as one molecule */
         QueryMolecule queryMolecules = MoleculeCreator.translateQuery(query, chargeMode, isotopeMode, radicalMode,
-                stereoMode, aromaticityMode, tautomerMode);
+                stereoMode, aromaticityMode, tautomerMode, searchMode == SearchMode.SUBSTRUCTURE);
 
         this.name = queryMolecules.name;
 
-        ArrayList<Query> subqueries = new ArrayList<Query>(queryMolecules.tautomers.size());
-        this.singles = new ArrayList<SingleSubstructureQuery>(queryMolecules.tautomers.size());
+        int size = queryMolecules.tautomers.size() + queryMolecules.tautomerisms.size();
+        ArrayList<Query> subqueries = new ArrayList<Query>(size);
+        this.singles = new ArrayList<SingleSubstructureQuery>(size);
 
         for(IAtomContainer molecule : queryMolecules.tautomers)
         {
-            SingleSubstructureQuery single = new SingleSubstructureQuery(molecule);
+            SingleSubstructureQuery single = new SingleSubstructureQuery(molecule, null);
+
+            subqueries.add(single);
+            singles.add(single);
+        }
+
+        for(Tautomerism tautomerism : queryMolecules.tautomerisms)
+        {
+            SingleSubstructureQuery single = new SingleSubstructureQuery(tautomerism.molecule, tautomerism);
 
             subqueries.add(single);
             singles.add(single);
@@ -105,8 +114,8 @@ public class SubstructureQuery extends Query
 
     /*
      * Estimates the fraction of the molecules of an index that the query finds. No more molecules match a query than
-     * have the rarest of its fingerprint bits, whose frequency is taken from the largest segment, as a sample of the
-     * index; the tautomers of a query are counted together.
+     * have the rarest of its fingerprint features, whose frequency is taken from the largest segment, as a sample of
+     * the index; the molecules that a query is searched as are counted together.
      */
     public double estimate(IndexSearcher searcher) throws IOException
     {
@@ -119,7 +128,7 @@ public class SubstructureQuery extends Query
 
         for(SingleSubstructureQuery single : singles)
         {
-            if(single.fp.isEmpty())
+            if(single.features.bits.length == 0)
                 return 1;
 
             int least = Integer.MAX_VALUE;
@@ -204,23 +213,29 @@ public class SubstructureQuery extends Query
         private final Query parentQuery;
         private final IAtomContainer tautomer;
 
-        private final Set<Integer> fp;
-        private final Map<Integer, Set<Integer>> info;
+        /* the features of the fingerprint: a molecule that matches has at least one of the bits of every feature */
+        private final Features features;
         private final BinaryMolecule molecule;
         private final byte[] moleculeData;
+        private final byte[] tautomerismData;
         private final boolean[] restH;
 
-        /* the frequencies of the bits of the fingerprint in the last sample segment that was asked about */
+        /* the frequencies of the features of the fingerprint in the last sample segment that was asked about */
         private Object sampleKey = null;
         private int[] sampleFrequencies = null;
 
 
-        SingleSubstructureQuery(IAtomContainer tautomer) throws CDKException, IOException
+        /*
+         * A query of one molecule: a tautomer, or, when its tautomerism is given, a molecule that stands for all its
+         * tautomers.
+         */
+        SingleSubstructureQuery(IAtomContainer tautomer, Tautomerism tautomerism) throws CDKException, IOException
         {
             this.parentQuery = SubstructureQuery.this;
             this.tautomer = tautomer;
 
             this.moleculeData = BinaryMoleculeBuilder.asBytes(tautomer, searchMode == SearchMode.EXACT);
+            this.tautomerismData = tautomerism != null ? tautomerism.asBytes() : null;
 
             boolean hasRestH = false;
 
@@ -248,15 +263,15 @@ public class SubstructureQuery extends Query
             }
 
             this.molecule = new BinaryMolecule(moleculeData);
-            this.info = new HashMap<Integer, Set<Integer>>();
-            this.fp = IOCBFingerprint.getSubstructureFingerprint(molecule, info);
+            this.features = IOCBFingerprint.getSubstructureFeatures(molecule, tautomerism);
         }
 
 
         /*
-         * The frequencies of the bits of the fingerprint in a sample segment, in the order in which the fingerprint
-         * gives its bits. The last ones are kept: a query is estimated for the planner of the database, then perhaps
-         * probed, and then searched, all in the same segments mostly.
+         * The frequencies of the features of the fingerprint in a sample segment, in the order in which the
+         * fingerprint gives them; a feature of several bits has no more molecules than its bits have together. The
+         * last ones are kept: a query is estimated for the planner of the database, then perhaps probed, and then
+         * searched, all in the same segments mostly.
          */
         synchronized int[] getSampleFrequencies(LeafReaderContext sample) throws IOException
         {
@@ -266,20 +281,24 @@ public class SubstructureQuery extends Query
             if(sampleFrequencies != null && key != null && key == sampleKey)
                 return sampleFrequencies;
 
-            int[] frequencies = new int[fp.size()];
+            int[] frequencies = new int[features.bits.length];
             Terms terms = sample.reader().terms(field);
 
             if(terms != null)
             {
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
                 TermsEnum termsEnum = terms.iterator();
-                int index = 0;
+                int limit = sample.reader().maxDoc();
 
-                for(int bit : fp)
+                for(int index = 0; index < features.bits.length; index++)
                 {
-                    BytesRef term = new BytesRef(mapping.bitAsString(bit));
+                    long frequency = 0;
 
-                    frequencies[index++] = termsEnum.seekExact(term) ? termsEnum.docFreq() : 0;
+                    for(int bit : features.bits[index])
+                        if(termsEnum.seekExact(new BytesRef(mapping.bitAsString(bit))))
+                            frequency += termsEnum.docFreq();
+
+                    frequencies[index] = (int) Math.min(frequency, limit);
                 }
             }
 
@@ -333,8 +352,11 @@ public class SubstructureQuery extends Query
             /* gives all molecules for a query that has no fingerprint bit, which no bit screens */
             private final Weight allWeight;
 
-            /* the terms of the fingerprint bits, from the rarest one, and the atoms of the query each of them covers */
-            private final BytesRef[] terms;
+            /*
+             * The terms of the bits of the features of the fingerprint, from the rarest feature, and the atoms of the
+             * query each of the features covers.
+             */
+            private final BytesRef[][] terms;
             private final int[][] atoms;
 
 
@@ -342,7 +364,7 @@ public class SubstructureQuery extends Query
             {
                 super(SubstructureQuery.this);
 
-                if(fp.isEmpty())
+                if(features.bits.length == 0)
                 {
                     this.allWeight = new FieldExistsQuery(field).createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES,
                             boost);
@@ -353,43 +375,33 @@ public class SubstructureQuery extends Query
 
                 this.allWeight = null;
 
-                int size = fp.size();
-                BytesRef[] bitTerms = new BytesRef[size];
-                int[][] bitAtoms = new int[size][];
+                int size = features.bits.length;
                 Integer[] order = new Integer[size];
 
-                /* the bits are ordered by their frequencies in the sample segment, which decides only how well the
-                   selected bits screen, not what is found */
+                /* the features are ordered by their frequencies in the sample segment, which decides only how well
+                   the selected features screen, not what is found */
                 LeafReaderContext sample = getSample(searcher);
                 int[] frequencies = sample != null ? getSampleFrequencies(sample) : new int[size];
 
-                FingerprintBitMapping mapping = new FingerprintBitMapping();
-                int index = 0;
-
-                for(int bit : fp)
-                {
-                    Set<Integer> covered = info.get(bit);
-                    int position = 0;
-
-                    bitTerms[index] = new BytesRef(mapping.bitAsString(bit));
-                    bitAtoms[index] = new int[covered.size()];
-
-                    for(int atom : covered)
-                        bitAtoms[index][position++] = atom;
-
-                    order[index] = index;
-                    index++;
-                }
+                for(int i = 0; i < size; i++)
+                    order[i] = i;
 
                 Arrays.sort(order, Comparator.comparingInt(i -> frequencies[i]));
 
-                this.terms = new BytesRef[size];
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+
+                this.terms = new BytesRef[size][];
                 this.atoms = new int[size][];
 
                 for(int i = 0; i < size; i++)
                 {
-                    this.terms[i] = bitTerms[order[i]];
-                    this.atoms[i] = bitAtoms[order[i]];
+                    int[] bits = features.bits[order[i]];
+
+                    this.terms[i] = new BytesRef[bits.length];
+                    this.atoms[i] = features.atoms[order[i]];
+
+                    for(int j = 0; j < bits.length; j++)
+                        this.terms[i][j] = new BytesRef(mapping.bitAsString(bits[j]));
                 }
             }
 
@@ -436,10 +448,10 @@ public class SubstructureQuery extends Query
 
 
             /*
-             * Gives the molecules of a segment that have the selected bits of the fingerprint: the rarest bits that
-             * together cover every atom of the query enough times. A molecule matching the query has all bits of the
-             * fingerprint, so a segment in which a selected bit is missing has no such molecule. Only the selected
-             * bits are looked up in the segment.
+             * Gives the molecules of a segment that have the selected features of the fingerprint: the rarest
+             * features that together cover every atom of the query enough times. A molecule matching the query has a
+             * bit of every feature of the fingerprint, so a segment in which no bit of a selected feature is found
+             * has no such molecule. Only the selected features are looked up in the segment.
              */
             private DocIdSetIterator selectCandidates(LeafReaderContext context) throws IOException
             {
@@ -470,7 +482,13 @@ public class SubstructureQuery extends Query
                     if(!found)
                         continue;
 
-                    if(!termsEnum.seekExact(terms[i]))
+                    List<DocIdSetIterator> alternatives = new ArrayList<DocIdSetIterator>(terms[i].length);
+
+                    for(BytesRef term : terms[i])
+                        if(termsEnum.seekExact(term))
+                            alternatives.add(termsEnum.postings(null, PostingsEnum.NONE));
+
+                    if(alternatives.isEmpty())
                         return null;
 
                     for(int a : atoms[i])
@@ -484,7 +502,7 @@ public class SubstructureQuery extends Query
                         }
                     }
 
-                    selected.add(termsEnum.postings(null, PostingsEnum.NONE));
+                    selected.add(alternatives.size() == 1 ? alternatives.get(0) : new UnionIterator(alternatives));
                 }
 
                 if(selected.isEmpty())
@@ -510,8 +528,8 @@ public class SubstructureQuery extends Query
                     this.candidates = candidates;
                     this.molDocValue = DocValues.getBinary(context.reader(), field);
 
-                    this.isomorphism = new NativeIsomorphism(moleculeData, restH, searchMode, chargeMode, isotopeMode,
-                            radicalMode, stereoMode);
+                    this.isomorphism = new NativeIsomorphism(moleculeData, restH, tautomerismData, searchMode,
+                            chargeMode, isotopeMode, radicalMode, stereoMode);
                 }
 
 
@@ -614,5 +632,70 @@ public class SubstructureQuery extends Query
     public void visit(QueryVisitor visitor)
     {
         subquery.visit(visitor);
+    }
+
+
+    /*
+     * The documents that a few iterators have together: those that have any of the bits of a feature.
+     */
+    private static final class UnionIterator extends DocIdSetIterator
+    {
+        private final DocIdSetIterator[] iterators;
+        private final long cost;
+        private int doc = -1;
+
+
+        private UnionIterator(List<DocIdSetIterator> iterators)
+        {
+            this.iterators = iterators.toArray(new DocIdSetIterator[0]);
+
+            long cost = 0;
+
+            for(DocIdSetIterator iterator : iterators)
+                cost += iterator.cost();
+
+            this.cost = cost;
+        }
+
+
+        @Override
+        public int docID()
+        {
+            return doc;
+        }
+
+
+        @Override
+        public int nextDoc() throws IOException
+        {
+            return advance(doc + 1);
+        }
+
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            int least = NO_MORE_DOCS;
+
+            for(DocIdSetIterator iterator : iterators)
+            {
+                int current = iterator.docID();
+
+                if(current < target)
+                    current = iterator.advance(target);
+
+                if(current < least)
+                    least = current;
+            }
+
+            return doc = least;
+        }
+
+
+        @Override
+        public long cost()
+        {
+            return cost;
+        }
     }
 }

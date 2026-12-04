@@ -84,4 +84,5 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/molecule/RadicalMode.java \
     src/cz/iocb/sachem/molecule/SearchMode.java \
     src/cz/iocb/sachem/molecule/StereoMode.java \
-    src/cz/iocb/sachem/molecule/TautomerMode.java
+    src/cz/iocb/sachem/molecule/TautomerMode.java \
+    src/cz/iocb/sachem/molecule/Tautomerism.java

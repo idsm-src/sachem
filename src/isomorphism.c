@@ -36,7 +36,7 @@ static void throw_illegal_molecule_exception(JNIEnv *env, const char *message)
 }
 
 
-static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyteArray queryArray, jbooleanArray restHArray, jint searchMode, jint chargeMode, jint isotopeMode, jint radicalMode, jint stereoMode)
+static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyteArray queryArray, jbooleanArray restHArray, jbyteArray tautomerismArray, jint searchMode, jint chargeMode, jint isotopeMode, jint radicalMode, jint stereoMode)
 {
     uint8_t *query = (uint8_t *) (*env)->GetByteArrayElements(env, queryArray, NULL);
 
@@ -60,12 +60,33 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
         }
     }
 
+    /* the tautomerism of a query that stands for all its tautomers */
+    uint8_t *tautomerism = NULL;
+
+    if(tautomerismArray != NULL)
+    {
+        tautomerism = (uint8_t *) (*env)->GetByteArrayElements(env, tautomerismArray, NULL);
+
+        if(unlikely(tautomerism == NULL))
+        {
+            (*env)->ReleaseByteArrayElements(env, queryArray, (jbyte *) query, JNI_ABORT);
+
+            if(restHArray != NULL)
+                (*env)->ReleaseBooleanArrayElements(env, restHArray, (jboolean *) restH, JNI_ABORT);
+
+            throw_out_of_memory_error(env);
+            return NULL;
+        }
+    }
+
     bool extended = molecule_is_extended_search_needed(query, searchMode != SEARCH_EXACT, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE);
 
     size_t isosize = vf2state_mem_size(query, extended);
     size_t molsize = molecule_mem_size(query, restH, extended, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE, stereoMode != STEREO_IGNORE, true, false, false, false);
+    size_t tautsize = tautomerism != NULL ? tautomerism_mem_size(tautomerism, (query[0] << 8 | query[1]) + (query[2] << 8 | query[3]) + (extended ? query[4] << 8 | query[5] : 0),
+            (query[6] << 8 | query[7]) + (extended ? query[4] << 8 | query[5] : 0)) : 0;
 
-    jobject buffer = (*env)->CallStaticObjectMethod(env, byteBufferClass, allocateDirectMethod, (jint) (isosize + molsize));
+    jobject buffer = (*env)->CallStaticObjectMethod(env, byteBufferClass, allocateDirectMethod, (jint) (isosize + molsize + tautsize));
 
     if(likely(!(*env)->ExceptionCheck(env)))
     {
@@ -73,15 +94,25 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
         Molecule *molecule = molecule_create(memory + isosize, query, restH, extended, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE, stereoMode != STEREO_IGNORE, true, false, false, false);
 
         if(likely(molecule != NULL))
-            vf2state_create(memory, molecule, searchMode, chargeMode, isotopeMode, radicalMode, stereoMode);
+        {
+            VF2State *isomorphism = vf2state_create(memory, molecule, searchMode, chargeMode, isotopeMode, radicalMode, stereoMode);
+
+            if(tautomerism != NULL)
+                isomorphism->tautomerism = tautomerism_create(memory + isosize + molsize, tautomerism, molecule);
+        }
         else
+        {
             throw_illegal_molecule_exception(env, "the query molecule has an atom with too many neighbours");
+        }
     }
 
     (*env)->ReleaseByteArrayElements(env, queryArray, (jbyte *) query, JNI_ABORT);
 
     if(restHArray != NULL)
         (*env)->ReleaseBooleanArrayElements(env, restHArray, (jboolean *) restH, JNI_ABORT);
+
+    if(tautomerismArray != NULL)
+        (*env)->ReleaseByteArrayElements(env, tautomerismArray, (jbyte *) tautomerism, JNI_ABORT);
 
     return buffer;
 }
@@ -142,7 +173,17 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
             return -INFINITY;
         }
 
+        /*
+         * The atoms and the bonds of the query keep their indexes in the extended query, so its tautomerism holds; its
+         * bonds have the orders that the bonds of the query have now.
+         */
+        Tautomerism *tautomerism = isomorphism->tautomerism;
+
+        uint64_t concrete = isomorphism->concrete;
+
         isomorphism = vf2state_create(molmemory + targetsize, query, isomorphism->searchMode, isomorphism->chargeMode, isomorphism->isotopeMode, isomorphism->radicalMode, isomorphism->stereoMode);
+        isomorphism->tautomerism = tautomerism;
+        isomorphism->concrete = concrete;
     }
 
     Molecule *molecule = molecule_create(molmemory, target, NULL, isomorphism->query->extended,
@@ -239,7 +280,7 @@ void native_isomorphism_init(JNIEnv *env)
 
     JNINativeMethod methods[] =
     {
-        { "create", "([B[ZIIIII)Ljava/nio/ByteBuffer;", native_isomorphism_create },
+        { "create", "([B[Z[BIIIII)Ljava/nio/ByteBuffer;", native_isomorphism_create },
         { "match", "(Ljava/nio/ByteBuffer;[BJ)F", native_isomorphism_match },
         { "isQueryCancelled", "()Z", native_is_query_cancelled }
     };

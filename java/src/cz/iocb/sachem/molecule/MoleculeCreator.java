@@ -39,6 +39,7 @@ import org.openscience.cdk.interfaces.IChemObject;
 import org.openscience.cdk.interfaces.IChemObjectBuilder;
 import org.openscience.cdk.interfaces.IIsotope;
 import org.openscience.cdk.interfaces.IPseudoAtom;
+import org.openscience.cdk.interfaces.IStereoElement;
 import org.openscience.cdk.io.DefaultChemObjectReader;
 import org.openscience.cdk.io.MDLV2000Reader;
 import org.openscience.cdk.io.MDLV2000Writer.SPIN_MULTIPLICITY;
@@ -51,6 +52,8 @@ import org.openscience.cdk.isomorphism.matchers.RGroupQuery;
 import org.openscience.cdk.silent.AtomContainer;
 import org.openscience.cdk.silent.SilentChemObjectBuilder;
 import org.openscience.cdk.smiles.SmilesParser;
+import org.openscience.cdk.stereo.ExtendedCisTrans;
+import org.openscience.cdk.stereo.ExtendedTetrahedral;
 import org.openscience.cdk.tools.CDKHydrogenAdder;
 import org.openscience.cdk.tools.manipulator.AtomTypeManipulator;
 import cz.iocb.sachem.molecule.InChITautomerGenerator.InChITautomerException;
@@ -60,20 +63,30 @@ import cz.iocb.sachem.molecule.InChITools.InChIException;
 
 public class MoleculeCreator
 {
+    /*
+     * The molecules that a query is searched as: the tautomers that are searched one by one, and the molecules that
+     * each stand for all their tautomers.
+     */
     public static class QueryMolecule
     {
         final public String name;
         final public List<IAtomContainer> tautomers;
+        final public List<Tautomerism> tautomerisms;
 
-        QueryMolecule(String name, List<IAtomContainer> tautomers)
+        QueryMolecule(String name, List<IAtomContainer> tautomers, List<Tautomerism> tautomerisms)
         {
             this.name = name;
             this.tautomers = tautomers;
+            this.tautomerisms = tautomerisms;
         }
     }
 
 
     public static final String STEREO_FLAG = "STEREO_FLAG";
+
+    /* marks a bond that is single in some tautomers of the molecule that stands for them and double in the others */
+    public static final String TAUTOMER_FLAG = "TAUTOMER_FLAG";
+
     private static final int REQ_MODE_MIN_SB_RING_SHFT = 16;
     private static final int INCHI_QUERY_MODE = 8 << REQ_MODE_MIN_SB_RING_SHFT;
     private static final int INCHI_DB_MODE = 0;
@@ -92,6 +105,19 @@ public class MoleculeCreator
     public static QueryMolecule translateQuery(String query, ChargeMode chargeMode, IsotopeMode isotopeMode,
             RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode, TautomerMode tautomerMode)
             throws CDKException, IOException, TimeoutException
+    {
+        return translateQuery(query, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
+                false);
+    }
+
+
+    /*
+     * Reads a query. When its tautomers are asked for, they are made one by one, or, if the caller can search them
+     * so (unified), a molecule is given as one that stands for all its tautomers wherever it can be.
+     */
+    public static QueryMolecule translateQuery(String query, ChargeMode chargeMode, IsotopeMode isotopeMode,
+            RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode, TautomerMode tautomerMode,
+            boolean unified) throws CDKException, IOException, TimeoutException
     {
         List<IAtomContainer> molecules = null;
 
@@ -114,6 +140,7 @@ public class MoleculeCreator
 
 
         List<IAtomContainer> queries = new ArrayList<IAtomContainer>();
+        List<Tautomerism> tautomerisms = new ArrayList<Tautomerism>();
 
         if(tautomerMode == TautomerMode.IGNORE)
         {
@@ -166,8 +193,33 @@ public class MoleculeCreator
                     if(stereoMode == StereoMode.STRICT)
                         setStereo(molecule, inchi);
 
-                    for(IAtomContainer tautomer : InChITautomerGenerator.generate(molecule, inchi.getTautomericBonds(),
-                            inchi.getTautomericGroups()))
+                    InChITautomerGenerator generator = new InChITautomerGenerator(molecule, inchi.getTautomericBonds(),
+                            inchi.getTautomericGroups());
+
+                    if(unified && !resetStereo && (stereoMode != StereoMode.STRICT
+                            || hasTautomerIndependentStereo(molecule, inchi.getTautomericBonds())))
+                    {
+                        Tautomerism tautomerism = generator.describe();
+
+                        if(tautomerism != null)
+                        {
+                            if(chargeMode == ChargeMode.IGNORE)
+                                for(IAtom atom : tautomerism.molecule.atoms())
+                                    atom.setFormalCharge(0);
+
+                            if(radicalMode == RadicalMode.IGNORE)
+                                for(IAtom atom : tautomerism.molecule.atoms())
+                                    atom.removeProperty(CDKConstants.SPIN_MULTIPLICITY);
+
+                            /* a molecule that has no tautomer is searched as no molecule */
+                            if(!tautomerism.isEmpty())
+                                tautomerisms.add(tautomerism);
+
+                            continue;
+                        }
+                    }
+
+                    for(IAtomContainer tautomer : generator.generate())
                     {
                         if(chargeMode == ChargeMode.IGNORE)
                             for(IAtom atom : tautomer.atoms())
@@ -214,7 +266,52 @@ public class MoleculeCreator
             }
         }
 
-        return new QueryMolecule(name, queries);
+        return new QueryMolecule(name, queries, tautomerisms);
+    }
+
+
+    /*
+     * Tells whether the stereo of a molecule is the same in all its tautomers, as the binary molecule records it and
+     * as the matcher compares it. Both depend on the orders of the bonds only where they follow cumulated double
+     * bonds, so the stereo is taken for dependent whenever an atom or a bond that has stereo touches a bond in which
+     * the tautomers may differ, has more double bonds than one, or is described by a cumulene.
+     */
+    private static boolean hasTautomerIndependentStereo(IAtomContainer molecule, List<Integer> tautomericBonds)
+    {
+        for(IStereoElement<?, ?> element : molecule.stereoElements())
+            if(element instanceof ExtendedTetrahedral || element instanceof ExtendedCisTrans)
+                return false;
+
+        HashSet<IAtom> changing = new HashSet<IAtom>();
+
+        for(int index : tautomericBonds)
+            for(IAtom atom : molecule.getBond(index).atoms())
+                changing.add(atom);
+
+        for(IAtom atom : molecule.atoms())
+            if(Boolean.TRUE.equals(atom.getProperty(STEREO_FLAG))
+                    && (changing.contains(atom) || hasCumulatedBonds(molecule, atom)))
+                return false;
+
+        for(IBond bond : molecule.bonds())
+            if(Boolean.TRUE.equals(bond.getProperty(STEREO_FLAG)))
+                for(IAtom atom : bond.atoms())
+                    if(changing.contains(atom) || hasCumulatedBonds(molecule, atom))
+                        return false;
+
+        return true;
+    }
+
+
+    private static boolean hasCumulatedBonds(IAtomContainer molecule, IAtom atom)
+    {
+        int count = 0;
+
+        for(IBond bond : molecule.getConnectedBondsList(atom))
+            if(bond.getOrder() == Order.DOUBLE)
+                count++;
+
+        return count > 1;
     }
 
 

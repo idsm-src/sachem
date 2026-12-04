@@ -10,11 +10,16 @@
  */
 package cz.iocb.sachem.fingerprint;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import cz.iocb.sachem.molecule.Molecule;
+import cz.iocb.sachem.molecule.Molecule.BondType;
+import cz.iocb.sachem.molecule.Tautomerism;
 
 
 
@@ -33,6 +38,99 @@ public class SGFingerprint extends Fingerprint
 
     /* the hash of the two atoms that are left of a tree whose centre is a bond */
     private static final int PAIR = 666;
+
+    /* a subgraph that has more different hashes among the tautomers of its molecule than this is not used */
+    private static final int ALTERNATIVE_LIMIT = 16;
+
+
+    /*
+     * The bonds of a molecule that are single in some of the tautomers that the molecule stands for and double in the
+     * others, with what the atoms of the tautomerism need, by the atoms and the bonds of the molecule.
+     */
+    private static final class Variation
+    {
+        private final boolean[] variable;
+        private final int[] needs;          /* the double bonds and the mobile hydrogens that an atom has together */
+        private final int[] mobiles;        /* the most mobile hydrogens that an atom can have */
+        private final int[] bonds;          /* the bonds of the tautomerism of an atom, the aromatic ones included */
+
+        /* the patterns of the orders of the variable bonds, when they are known: those in which a bond is double */
+        private final int patternCount;
+        private final long[] patterns;
+
+
+        private Variation(Molecule molecule, Tautomerism tautomerism)
+        {
+            variable = new boolean[molecule.getBondCount()];
+            needs = new int[molecule.getAtomCount()];
+            mobiles = new int[molecule.getAtomCount()];
+            bonds = new int[molecule.getAtomCount()];
+
+            /* the atoms of the tautomerism are heavy atoms, which a binary molecule has as its first ones */
+            for(int atom = 0; atom < molecule.getAtomCount() && atom < tautomerism.molecule.getAtomCount(); atom++)
+            {
+                needs[atom] = tautomerism.getAtomNeed(atom);
+                mobiles[atom] = tautomerism.getAtomMobileLimit(atom);
+                bonds[atom] = tautomerism.getAtomBondCount(atom);
+            }
+
+            patternCount = tautomerism.getPatternCount();
+            patterns = new long[molecule.getBondCount()];
+
+            for(int i = 0; i < tautomerism.getBondCount(); i++)
+            {
+                if(!tautomerism.isBondAromatic(i))
+                {
+                    int bond = molecule.getBond(tautomerism.getBondAtom(i, 0), tautomerism.getBondAtom(i, 1));
+
+                    variable[bond] = true;
+                    patterns[bond] = tautomerism.getBondPatterns(i);
+                }
+            }
+        }
+
+
+        /* tells whether the subgraphs of a molecule go through a bond: one that has a type in every tautomer */
+        private static boolean isWalked(Molecule molecule, Variation variation, int bond)
+        {
+            return molecule.getBondType(bond) <= BondType.AROMATIC || variation != null && variation.variable[bond];
+        }
+    }
+
+
+    /*
+     * The subgraphs of a molecule that have different hashes in different tautomers: the hashes that a subgraph can
+     * have, of which every tautomer has one, and the atoms of the subgraphs that have them.
+     */
+    public static final class Alternatives
+    {
+        public final List<int[]> hashes = new ArrayList<int[]>();
+        public final List<Set<Integer>> atoms = new ArrayList<Set<Integer>>();
+
+        private final Map<List<Integer>, Set<Integer>> map = new HashMap<List<Integer>, Set<Integer>>();
+
+
+        private Set<Integer> get(int[] alternatives, int count)
+        {
+            List<Integer> key = new ArrayList<Integer>(count);
+
+            for(int i = 0; i < count; i++)
+                key.add(alternatives[i]);
+
+            Set<Integer> set = map.get(key);
+
+            if(set == null)
+            {
+                set = new HashSet<Integer>();
+                map.put(key, set);
+
+                hashes.add(Arrays.copyOf(alternatives, count));
+                atoms.add(set);
+            }
+
+            return set;
+        }
+    }
 
 
     /*
@@ -128,9 +226,13 @@ public class SGFingerprint extends Fingerprint
         /* where the atoms of the molecule are among the atoms of the subgraph, -1 for those that are not there */
         private final int[] positions;
 
-        /* the bonds of the subgraph in the order in which they were added: their atoms, and how many of them came */
+        /*
+         * The bonds of the subgraph in the order in which they were added: their atoms, how many of them came, and
+         * where the atoms have the bonds among their neighbours.
+         */
         private final int[] ends;
         private final int[] brought;
+        private final int[] slots;
         private int size;
 
         private final int[] hashes;         /* the hashes of the atoms themselves */
@@ -159,6 +261,7 @@ public class SGFingerprint extends Fingerprint
             this.positions = new int[molecule.getAtomCount()];
             this.ends = new int[2 * maxBonds];
             this.brought = new int[maxBonds];
+            this.slots = new int[2 * maxBonds];
             this.hashes = new int[maxAtoms];
             this.sizes = new int[maxAtoms];
             this.neighbors = new int[maxAtoms][maxBonds];
@@ -201,15 +304,25 @@ public class SGFingerprint extends Fingerprint
             int a0 = index(molecule.getBondAtom(bond, 0));
             int a1 = index(molecule.getBondAtom(bond, 1));
 
+            slots[2 * size] = sizes[a0];
             neighbors[a0][sizes[a0]] = a1;
             bonds[a0][sizes[a0]++] = type;
 
+            slots[2 * size + 1] = sizes[a1];
             neighbors[a1][sizes[a1]] = a0;
             bonds[a1][sizes[a1]++] = type;
 
             ends[2 * size] = a0;
             ends[2 * size + 1] = a1;
             brought[size++] = count - before;
+        }
+
+
+        /* gives another type to a bond of the subgraph, by the order in which the bonds were added */
+        private void retype(int bond, int type)
+        {
+            bonds[ends[2 * bond]][slots[2 * bond]] = type;
+            bonds[ends[2 * bond + 1]][slots[2 * bond + 1]] = type;
         }
 
 
@@ -415,8 +528,19 @@ public class SGFingerprint extends Fingerprint
         private final int[][] stacks;       /* the candidates of the subgraphs of each size */
         private final boolean[][] forbidden;
 
+        /* what a molecule that stands for its tautomers is walked with */
+        private final Variation variation;
+        private final Alternatives alternatives;
+        private final int[] variables;      /* where the path has its variable bonds */
+        private final int[] doubles;        /* the variable bonds of the path that an atom has as double ones */
+        private final int[] inside;         /* the variable bonds of the path that an atom has */
+        private final int[] found = new int[ALTERNATIVE_LIMIT + 1];
+        private final boolean[] choices;    /* by the choices of the orders of the variable bonds of the path */
+        private boolean skipped = false;    /* whether a subgraph had too many alternatives */
 
-        private Walker(Molecule molecule, int lowerLen, int upperLen, Map<Integer, Set<Integer>> info)
+
+        private Walker(Molecule molecule, int lowerLen, int upperLen, Map<Integer, Set<Integer>> info,
+                Variation variation, Alternatives alternatives)
         {
             this.molecule = molecule;
             this.hasher = new Hasher(molecule, Math.max(upperLen, 1));
@@ -424,14 +548,21 @@ public class SGFingerprint extends Fingerprint
             this.lowerLen = lowerLen;
             this.upperLen = upperLen;
 
-            this.nbrs = getNeighborLists(molecule);
+            this.nbrs = getNeighborLists(molecule, variation);
             this.path = new int[Math.max(upperLen, 1)];
             this.stacks = new int[Math.max(upperLen, 1)][16];
             this.forbidden = new boolean[Math.max(upperLen, 1)][molecule.getBondCount()];
+
+            this.variation = variation;
+            this.alternatives = alternatives;
+            this.variables = new int[Math.max(upperLen, 1)];
+            this.doubles = variation != null ? new int[molecule.getAtomCount()] : null;
+            this.inside = variation != null ? new int[molecule.getAtomCount()] : null;
+            this.choices = variation != null ? new boolean[1 << Math.max(upperLen, 1)] : null;
         }
 
 
-        private static int[][] getNeighborLists(Molecule molecule)
+        private static int[][] getNeighborLists(Molecule molecule, Variation variation)
         {
             int[][] nbrs = new int[molecule.getBondCount()][8];
             int[] sizes = new int[molecule.getBondCount()];
@@ -451,7 +582,7 @@ public class SGFingerprint extends Fingerprint
 
                     int bid1 = molecule.getBond(i, l);
 
-                    if(molecule.getBondType(bid1) > Molecule.BondType.AROMATIC)
+                    if(!Variation.isWalked(molecule, variation, bid1))
                         continue;
 
                     for(int k : bondedAtoms)
@@ -461,7 +592,7 @@ public class SGFingerprint extends Fingerprint
 
                         int bid2 = molecule.getBond(i, k);
 
-                        if(molecule.getBondType(bid2) > Molecule.BondType.AROMATIC)
+                        if(!Variation.isWalked(molecule, variation, bid2))
                             continue;
 
                         if(bid1 != bid2)
@@ -485,6 +616,19 @@ public class SGFingerprint extends Fingerprint
         /* counts the subgraph of the first bonds of the path, which is the one that the hasher has */
         private void add(int length)
         {
+            int count = 0;
+
+            if(variation != null)
+                for(int i = 0; i < length; i++)
+                    if(variation.variable[path[i]])
+                        variables[count++] = i;
+
+            if(count > 0)
+            {
+                addAlternatives(length, count);
+                return;
+            }
+
             long hash = hasher.hash();
 
             if(hash == NONE)
@@ -500,6 +644,152 @@ public class SGFingerprint extends Fingerprint
                     setInfo(info, (int) hash, molecule.getBondAtom(path[i], 1));
                 }
             }
+        }
+
+
+        /*
+         * Tells which choices of the variable bonds of the path as single and double ones some pattern of the orders
+         * of the bonds has.
+         */
+        private void findChoices(int count)
+        {
+            Arrays.fill(choices, 0, 1 << count, false);
+
+            for(int pattern = 0; pattern < variation.patternCount; pattern++)
+            {
+                int choice = 0;
+
+                for(int i = 0; i < count; i++)
+                    choice |= (int) (variation.patterns[path[variables[i]]] >>> pattern & 1) << i;
+
+                choices[choice] = true;
+            }
+        }
+
+
+        /*
+         * Takes the subgraph of the first bonds of the path that has variable bonds, whose hash differs among the
+         * tautomers. The subgraph is hashed with every choice of its variable bonds as single and double ones that
+         * a tautomer has, when the patterns of the orders are known. Otherwise, with every choice that the atoms of
+         * the bonds allow: an atom has no more double bonds than it needs, and no fewer than it needs when its other
+         * bonds of the tautomerism are double and it has its most mobile hydrogens. Every tautomer has the subgraph
+         * with one of the hashes so found; a subgraph that has one hash is counted as any other.
+         */
+        private void addAlternatives(int length, int count)
+        {
+            /* whether a subgraph is hashed does not depend on the types of its bonds */
+            if(hasher.hash() == NONE)
+                return;
+
+            int size = 0;
+
+            if(variation.patternCount > 0)
+                findChoices(count);
+
+            for(int choice = 0; choice < 1 << count; choice++)
+            {
+                if(variation.patternCount > 0)
+                {
+                    if(!choices[choice])
+                        continue;
+                }
+                else if(!isChoicePossible(choice, count))
+                {
+                    continue;
+                }
+
+                for(int i = 0; i < count; i++)
+                    hasher.retype(variables[i], (choice >> i & 1) != 0 ? BondType.DOUBLE : BondType.SINGLE);
+
+                int hash = (int) hasher.hash();
+                int position = 0;
+
+                while(position < size && found[position] < hash)
+                    position++;
+
+                if(position < size && found[position] == hash)
+                    continue;
+
+                if(size == ALTERNATIVE_LIMIT)
+                {
+                    skipped = true;
+                    return;
+                }
+
+                System.arraycopy(found, position, found, position + 1, size - position);
+                found[position] = hash;
+                size++;
+            }
+
+            if(size == 0)
+                return;
+
+            Set<Integer> atoms = null;
+
+            if(size > 1)
+                atoms = alternatives.get(found, size);
+            else
+                counter.add(found[0]);
+
+            if(size == 1 && info != null)
+            {
+                atoms = info.get(found[0]);
+
+                if(atoms == null)
+                    info.put(found[0], atoms = new HashSet<Integer>());
+            }
+
+            if(atoms != null)
+            {
+                for(int i = 0; i < length; i++)
+                {
+                    atoms.add(molecule.getBondAtom(path[i], 0));
+                    atoms.add(molecule.getBondAtom(path[i], 1));
+                }
+            }
+        }
+
+
+        /* tells whether the atoms of the variable bonds of the path allow a choice of the orders of the bonds */
+        private boolean isChoicePossible(int choice, int count)
+        {
+            for(int i = 0; i < count; i++)
+            {
+                for(int end = 0; end < 2; end++)
+                {
+                    int atom = molecule.getBondAtom(path[variables[i]], end);
+
+                    inside[atom]++;
+                    doubles[atom] += choice >> i & 1;
+                }
+            }
+
+            boolean possible = true;
+
+            for(int i = 0; i < count; i++)
+            {
+                for(int end = 0; end < 2; end++)
+                {
+                    int atom = molecule.getBondAtom(path[variables[i]], end);
+
+                    if(doubles[atom] > variation.needs[atom] || doubles[atom] + variation.bonds[atom]
+                            - inside[atom] < variation.needs[atom] - variation.mobiles[atom])
+                        possible = false;
+                }
+            }
+
+            for(int i = 0; i < count; i++)
+            {
+                for(int end = 0; end < 2; end++)
+                {
+                    int atom = molecule.getBondAtom(path[variables[i]], end);
+
+                    inside[atom] = 0;
+                    doubles[atom] = 0;
+                }
+            }
+
+            return possible;
         }
 
 
@@ -561,7 +851,7 @@ public class SGFingerprint extends Fingerprint
             // start paths at each bond:
             for(int i = 0; i < molecule.getBondCount(); i++)
             {
-                if(molecule.getBondType(i) > Molecule.BondType.AROMATIC)
+                if(!Variation.isWalked(molecule, variation, i))
                     continue;
 
                 if(molecule.getAtomNumber(molecule.getBondAtom(i, 0)) <= Molecule.AtomType.H)
@@ -594,8 +884,8 @@ public class SGFingerprint extends Fingerprint
     }
 
 
-    private static final int fragmentWalk(Molecule molecule, int atom, boolean[] visitedAtoms, boolean[] visitedBonds,
-            int visited)
+    private static final int fragmentWalk(Molecule molecule, Variation variation, int atom, boolean[] visitedAtoms,
+            boolean[] visitedBonds, int visited)
     {
         visitedAtoms[atom] = true;
 
@@ -609,7 +899,7 @@ public class SGFingerprint extends Fingerprint
 
             int bond = molecule.getBond(atom, other);
 
-            if(molecule.getBondType(bond) > Molecule.BondType.AROMATIC)
+            if(!Variation.isWalked(molecule, variation, bond))
                 continue;
 
             if(!visitedBonds[bond])
@@ -619,7 +909,7 @@ public class SGFingerprint extends Fingerprint
             }
 
             if(!visitedAtoms[other])
-                visited = fragmentWalk(molecule, other, visitedAtoms, visitedBonds, visited);
+                visited = fragmentWalk(molecule, variation, other, visitedAtoms, visitedBonds, visited);
         }
 
         return visited;
@@ -629,6 +919,19 @@ public class SGFingerprint extends Fingerprint
     public static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
             boolean forQuery, Map<Integer, Set<Integer>> info)
     {
+        return getFingerprint(molecule, minLen, maxLen, forQuery, info, null, null);
+    }
+
+
+    /*
+     * The fingerprint of a molecule that stands for its tautomers, when its tautomerism is given: the subgraphs that
+     * have the same hash in all the tautomers are counted, and those that have not are given with their alternatives.
+     */
+    public static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
+            boolean forQuery, Map<Integer, Set<Integer>> info, Tautomerism tautomerism, Alternatives alternatives)
+    {
+        Variation variation = tautomerism != null ? new Variation(molecule, tautomerism) : null;
+
         if(forQuery)
         {
             int minQueryLen = maxLen;
@@ -640,7 +943,7 @@ public class SGFingerprint extends Fingerprint
             {
                 if(!visitedAtoms[a])
                 {
-                    int visited = fragmentWalk(molecule, a, visitedAtoms, visitedBonds, 0);
+                    int visited = fragmentWalk(molecule, variation, a, visitedAtoms, visitedBonds, 0);
 
                     if(visited > 0 && visited < minQueryLen && visited >= minLen)
                         minQueryLen = visited;
@@ -651,9 +954,25 @@ public class SGFingerprint extends Fingerprint
         }
 
 
-        Walker walker = new Walker(molecule, minLen, maxLen, info);
+        Walker walker = new Walker(molecule, minLen, maxLen, info, variation, alternatives);
         walker.walk();
 
-        return walker.counter.toMap();
+        Map<Integer, Integer> fp = walker.counter.toMap();
+
+        /*
+         * The largest subgraphs of a query tell the most, and a molecule that has them has the smaller ones. Of a
+         * query that stands for its tautomers, however, a large subgraph may have too many alternatives to be used;
+         * the smaller subgraphs, which have fewer, are taken as well then.
+         */
+        if(forQuery && walker.skipped && minLen > 1)
+        {
+            Walker small = new Walker(molecule, 1, minLen - 1, info, variation, alternatives);
+            small.walk();
+
+            for(Map.Entry<Integer, Integer> entry : small.counter.toMap().entrySet())
+                fp.merge(entry.getKey(), entry.getValue(), Integer::sum);
+        }
+
+        return fp;
     }
 }

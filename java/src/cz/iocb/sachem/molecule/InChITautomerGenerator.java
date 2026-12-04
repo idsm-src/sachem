@@ -70,16 +70,7 @@ public class InChITautomerGenerator
     private final List<int[]> filters = new ArrayList<int[]>();
 
 
-    public static List<IAtomContainer> generate(IAtomContainer molecule, List<Integer> alternBonds,
-            List<TautomericGroup> groups) throws CDKException
-    {
-        InChITautomerGenerator generator = new InChITautomerGenerator(molecule, alternBonds, groups);
-
-        return generator.tautomers;
-    }
-
-
-    private InChITautomerGenerator(IAtomContainer molecule, List<Integer> alternBonds, List<TautomericGroup> groups)
+    public InChITautomerGenerator(IAtomContainer molecule, List<Integer> alternBonds, List<TautomericGroup> groups)
             throws CDKException
     {
         this.groups = groups;
@@ -183,8 +174,70 @@ public class InChITautomerGenerator
         determined = new int[selectedBonds.size()];
         queue = new int[selectedAtoms.size()];
         queuing = new boolean[molecule.getAtomCount()];
+    }
 
+
+    /* makes the tautomers of the molecule */
+    public List<IAtomContainer> generate() throws CDKException
+    {
         generateHydrogenCombinations(0, 0, 0);
+
+        return tautomers;
+    }
+
+
+    /*
+     * Describes the tautomers that the generator would make of the molecule, without making them: the molecule that
+     * they share, marked with the bonds in which they differ, and what an assignment of the double bonds, the mobile
+     * hydrogens and the charges has to meet to be one of them. Returns null for a molecule that has no tautomeric
+     * group, whose only tautomer is the molecule itself. The generator makes no tautomers after it has described
+     * them.
+     */
+    public Tautomerism describe()
+    {
+        if(selectedAtoms.isEmpty())
+            return null;
+
+        int[] atoms = new int[selectedAtoms.size()];
+        int[] needs = new int[selectedAtoms.size()];
+        int[] atomGroups = new int[selectedAtoms.size()];
+        int[] bonds = new int[2 * selectedBonds.size()];
+        boolean[] aromatic = new boolean[selectedBonds.size()];
+        int[] groupOfAtom = new int[skeleton.getAtomCount()];
+
+        for(int atom = 0; atom < groupOfAtom.length; atom++)
+            groupOfAtom[atom] = -1;
+
+        for(int group = 0; group < groups.size(); group++)
+            for(int atom : groups.get(group).atoms)
+                groupOfAtom[atom] = group;
+
+        int index = 0;
+
+        for(int atom : selectedAtoms)
+        {
+            atoms[index] = atom;
+            needs[index] = losts[atom];
+            atomGroups[index] = groupOfAtom[atom];
+            index++;
+        }
+
+        index = 0;
+
+        for(int bond : selectedBonds)
+        {
+            bonds[2 * index] = bondAtoms[2 * bond];
+            bonds[2 * index + 1] = bondAtoms[2 * bond + 1];
+            aromatic[index] = aromatics[bond];
+
+            if(!aromatics[bond])
+                skeleton.getBond(bond).setProperty(MoleculeCreator.TAUTOMER_FLAG, Boolean.TRUE);
+
+            index++;
+        }
+
+        return new Tautomerism(skeleton, atoms, needs, atomGroups, bonds, aromatic, groupMobiles.clone(),
+                groupCharges.clone());
     }
 
 

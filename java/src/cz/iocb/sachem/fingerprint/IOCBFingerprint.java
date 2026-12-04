@@ -9,6 +9,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import cz.iocb.sachem.molecule.BinaryMolecule;
 import cz.iocb.sachem.molecule.Molecule;
+import cz.iocb.sachem.molecule.Tautomerism;
 
 
 
@@ -61,10 +62,19 @@ public class IOCBFingerprint extends Fingerprint
     public static final Set<Integer> getSubstructureFingerprint(Molecule molecule, int graphSize, int maxFeatLogCount,
             boolean forQuery, Map<Integer, Set<Integer>> info)
     {
+        return getSubstructureFingerprint(molecule, graphSize, maxFeatLogCount, forQuery, info, null, null);
+    }
+
+
+    private static final Set<Integer> getSubstructureFingerprint(Molecule molecule, int graphSize,
+            int maxFeatLogCount, boolean forQuery, Map<Integer, Set<Integer>> info, Tautomerism tautomerism,
+            SGFingerprint.Alternatives alternatives)
+    {
         Set<Integer> fp = new HashSet<Integer>();
 
         Map<Integer, Set<Integer>> sgi = info != null ? new HashMap<Integer, Set<Integer>>() : null;
-        Map<Integer, Integer> sg = SGFingerprint.getFingerprint(molecule, 0, graphSize, forQuery, sgi);
+        Map<Integer, Integer> sg = SGFingerprint.getFingerprint(molecule, 0, graphSize, forQuery, sgi, tautomerism,
+                alternatives);
         processElements(sg, sgi, 1, fp, maxFeatLogCount, forQuery, info);
 
         Map<Integer, Set<Integer>> crngi = info != null ? new HashMap<Integer, Set<Integer>>() : null;
@@ -126,9 +136,80 @@ public class IOCBFingerprint extends Fingerprint
     }
 
 
-    public static Set<Integer> getSubstructureFingerprint(BinaryMolecule molecule, Map<Integer, Set<Integer>> info)
+    /*
+     * What a molecule has to have to have a query as its substructure: of the bits of every feature at least one,
+     * where a feature covers the given atoms of the query.
+     */
+    public static final class Features
     {
-        return getSubstructureFingerprint(molecule, subgraphSize, featureBits, true, info);
+        public final int[][] bits;
+        public final int[][] atoms;
+
+
+        private Features(int[][] bits, int[][] atoms)
+        {
+            this.bits = bits;
+            this.atoms = atoms;
+        }
+    }
+
+
+    private static int[] toArray(Set<Integer> set)
+    {
+        int[] array = new int[set.size()];
+        int index = 0;
+
+        for(int value : set)
+            array[index++] = value;
+
+        return array;
+    }
+
+
+    /*
+     * The features of the substructure fingerprint of a query. A query that stands for its tautomers, whose
+     * tautomerism is given then, has the features that all the tautomers have: a bit of what they all share, or the
+     * bits of which each tautomer has one, for a subgraph that the tautomers have with different bonds. The ring
+     * patterns are matched with the bonds in which the tautomers differ taken for query bonds, so the patterns found
+     * are in all the tautomers.
+     */
+    public static Features getSubstructureFeatures(BinaryMolecule molecule, Tautomerism tautomerism)
+    {
+        Map<Integer, Set<Integer>> info = new HashMap<Integer, Set<Integer>>();
+        SGFingerprint.Alternatives alternatives = tautomerism != null ? new SGFingerprint.Alternatives() : null;
+
+        Set<Integer> fp = getSubstructureFingerprint(molecule, subgraphSize, featureBits, true, info, tautomerism,
+                alternatives);
+
+        int size = fp.size() + (alternatives != null ? alternatives.hashes.size() : 0);
+        int[][] bits = new int[size][];
+        int[][] atoms = new int[size][];
+        int index = 0;
+
+        for(int bit : fp)
+        {
+            bits[index] = new int[] { bit };
+            atoms[index] = toArray(info.get(bit));
+            index++;
+        }
+
+        if(alternatives != null)
+        {
+            for(int i = 0; i < alternatives.hashes.size(); i++)
+            {
+                /* different hashes may have the same bit */
+                Set<Integer> set = new HashSet<Integer>();
+
+                for(int hash : alternatives.hashes.get(i))
+                    set.add(hash(1, 0, hash));
+
+                bits[index] = toArray(set);
+                atoms[index] = toArray(alternatives.atoms.get(i));
+                index++;
+            }
+        }
+
+        return new Features(bits, atoms);
     }
 
 

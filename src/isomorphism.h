@@ -84,12 +84,78 @@ typedef enum
 StereoMode;
 
 
+/*
+ * The type that a query has for a bond that is single in some of the tautomers that the query stands for and double
+ * in the others. A stored molecule has no bond of this type.
+ */
+#define BOND_TAUTOMERIC             16
+
+
 typedef struct
 {
     AtomIdx targetSelector;
     AtomIdx targetIdx;
 }
 VF2Undo;
+
+
+/*
+ * The tautomerism of a query that stands for all its tautomers, by which the matcher tells whether a mapping of the
+ * query maps one of them.
+ *
+ * The tautomers differ in the bonds of the tautomerism, in the mobile hydrogens of the atoms of its groups, and in the
+ * negative charges that replace some of those hydrogens. In a tautomer, every atom of the tautomerism has as many
+ * double bonds of the tautomerism and mobile hydrogens together as it needs (an atom of no group has no mobile
+ * hydrogen), the atoms of a group have all the mobile hydrogens of the group together, and all its charges, an atom
+ * having no more charges than mobile hydrogens. The bonds of the tautomerism that are not aromatic have the type
+ * BOND_TAUTOMERIC in the query, so a mapping gives their orders; the aromatic ones are aromatic in every tautomer,
+ * whatever their orders, so the orders are looked for.
+ *
+ * When the tautomers have few patterns of the orders of the bonds of the type BOND_TAUTOMERIC, the patterns are given:
+ * every such bond has the patterns in which it is double as the bits of a number. A mapping then keeps the patterns
+ * that have the orders it has given so far, and maps a tautomer as long as a pattern is left, if no charge moves with
+ * the mobile hydrogens; if some does, the charges are looked for in the end.
+ *
+ * Most molecules that have a tautomer of a query have the same one, and keeping the patterns costs a mapping more
+ * than comparing the bonds of one tautomer does. So a molecule is first matched with the bonds of the query having
+ * the orders of one pattern, the favourite one: the pattern that was found last, at first the one that the query was
+ * given with. Only a molecule that this does not match is matched with the other patterns, all at once.
+ */
+typedef struct
+{
+    int size;                           /* the number of the atoms of the query that the arrays by atoms are for */
+    int bondSize;                       /* the number of the bonds of the query that the arrays by bonds are for */
+    int atomCount;
+    int bondCount;
+    int groupCount;
+    int patternCount;                   /* zero when the patterns are not given */
+    int variableCount;
+    bool fixedCharges;                  /* whether no charge moves with the mobile hydrogens */
+    uint64_t favourite;                 /* the pattern that is tried first, by itself */
+
+    BondIdx *restrict variables;        /* the bonds of the query in which the tautomers differ */
+
+    /* by the bonds of the query */
+    uint8_t *restrict variable;         /* whether the tautomers differ in a bond */
+    uint64_t *restrict patterns;        /* the patterns in which a bond is double */
+
+    AtomIdx *restrict atoms;            /* the atoms of the tautomerism */
+    AtomIdx (*restrict bonds)[2];       /* the aromatic bonds of the tautomerism */
+    int16_t *restrict groupMobiles;     /* the mobile hydrogens of the groups */
+    int16_t *restrict groupCharges;     /* the charges of the groups */
+
+    /* by the atoms of the query */
+    int16_t *restrict needs;            /* the double bonds and the mobile hydrogens of an atom; -1 outside */
+    int16_t *restrict groups;           /* the group of an atom, or -1 */
+    int16_t *restrict mobiles;          /* the most mobile hydrogens that an atom can have */
+    int16_t *restrict aromatics;        /* the number of the aromatic bonds of the tautomerism of an atom */
+
+    /* what the check of a mapping works with */
+    int16_t *restrict rests;            /* what an atom needs besides the double bonds that it has got */
+    int16_t *restrict opens;            /* the aromatic bonds of an atom whose orders are not chosen yet */
+    int16_t *restrict sums;             /* by the groups */
+}
+Tautomerism;
 
 
 typedef struct
@@ -120,6 +186,15 @@ typedef struct
     AtomIdx targetIdx;
 
     VF2Undo *restrict undos;
+
+    /*
+     * The tautomerism of a query that stands for its tautomers; the pattern whose orders the bonds of the query in
+     * which the tautomers differ have now (none when they have the type of such bonds); and the patterns of the orders
+     * of those bonds which have the orders given by the mapping, by the length of the mapping.
+     */
+    Tautomerism *restrict tautomerism;
+    uint64_t concrete;
+    uint64_t *restrict patterns;
 }
 VF2State;
 
@@ -202,14 +277,16 @@ static inline size_t vf2state_mem_size(const uint8_t *restrict data, bool extend
     if(extended)
         atomCount += *(data + 4) << 8 | *(data + 5);
 
-    return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo));
+    return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo)) +
+            align_size((atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t);
 }
 
 
 static inline size_t vf2state_extended_mem_size(const Molecule *restrict molecule)
 {
     int atomCount = molecule->heavyAtomCount + molecule->hydrogenAtomCount;
-    return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo));
+    return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo)) +
+            align_size((atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t);
 }
 
 
@@ -235,6 +312,10 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
     AtomIdx *restrict queryOrder = (AtomIdx *) alloc_memory(&memory, queryAtomCount * sizeof(AtomIdx));
     AtomIdx *restrict queryParents = (AtomIdx *) alloc_memory(&memory, queryAtomCount * sizeof(AtomIdx));
     VF2Undo *restrict undos = (VF2Undo *) alloc_memory(&memory, queryAtomCount * sizeof(VF2Undo));
+
+    /* the memory is aligned to four bytes */
+    memory += -(uintptr_t) memory & (sizeof(uint64_t) - 1);
+    uint64_t *restrict patterns = (uint64_t *) alloc_memory(&memory, (queryAtomCount + 1) * sizeof(uint64_t));
 
 
     for(int i = 0; i < queryAtomCount; i++)
@@ -298,8 +379,222 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
     vf2state->queryOrder = queryOrder;
     vf2state->queryParents = queryParents;
     vf2state->undos = undos;
+    vf2state->tautomerism = NULL;
+    vf2state->concrete = 0;
+    vf2state->patterns = patterns;
 
     return vf2state;
+}
+
+
+static inline int tautomerism_read(const uint8_t *restrict data, int index)
+{
+    return data[2 * index] << 8 | data[2 * index + 1];
+}
+
+
+static inline size_t tautomerism_mem_size(const uint8_t *restrict data, int queryAtomCount, int queryBondCount)
+{
+    int atomCount = tautomerism_read(data, 0);
+    int bondCount = tautomerism_read(data, 1);
+    int groupCount = tautomerism_read(data, 2);
+
+    return align_size(sizeof(Tautomerism)) + align_size(atomCount * sizeof(AtomIdx)) + align_size(bondCount * sizeof(AtomIdx[2])) +
+            3 * align_size(groupCount * sizeof(int16_t)) + 6 * align_size(queryAtomCount * sizeof(int16_t)) +
+            align_size(queryBondCount * sizeof(uint64_t)) + sizeof(uint64_t) + align_size(bondCount * sizeof(BondIdx)) +
+            align_size(queryBondCount * sizeof(uint8_t));
+}
+
+
+/*
+ * Reads the tautomerism of a query (the numbers of its atoms, bonds, groups and patterns, whether its charges are
+ * fixed, and the pattern that the query was given with; the atoms with their needs and their groups increased by one;
+ * the bonds with their atoms, whether they are aromatic, and their patterns in four parts from the lowest one; the
+ * groups with their mobile hydrogens and charges; every number in two bytes) and marks the bonds of the query in which
+ * its tautomers differ.
+ */
+static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restrict data, Molecule *restrict query)
+{
+    Tautomerism *restrict tautomerism = (Tautomerism *) alloc_memory(&memory, sizeof(Tautomerism));
+
+    int atomCount = tautomerism_read(data, 0);
+    int bondCount = tautomerism_read(data, 1);
+    int groupCount = tautomerism_read(data, 2);
+    int size = query->atomCount;
+
+    /* the memory is aligned to four bytes */
+    memory += -(uintptr_t) memory & (sizeof(uint64_t) - 1);
+
+    tautomerism->size = size;
+    tautomerism->bondSize = query->bondCount;
+    tautomerism->atomCount = atomCount;
+    tautomerism->groupCount = groupCount;
+    tautomerism->patternCount = tautomerism_read(data, 3);
+    tautomerism->fixedCharges = tautomerism_read(data, 4);
+    tautomerism->favourite = (uint64_t) 1 << tautomerism_read(data, 5);
+    tautomerism->patterns = (uint64_t *) alloc_memory_zero(&memory, query->bondCount * sizeof(uint64_t));
+    tautomerism->variables = (BondIdx *) alloc_memory(&memory, bondCount * sizeof(BondIdx));
+    tautomerism->variable = (uint8_t *) alloc_memory_zero(&memory, query->bondCount * sizeof(uint8_t));
+    tautomerism->atoms = (AtomIdx *) alloc_memory(&memory, atomCount * sizeof(AtomIdx));
+    tautomerism->bonds = (AtomIdx (*)[2]) alloc_memory(&memory, bondCount * sizeof(AtomIdx[2]));
+    tautomerism->groupMobiles = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
+    tautomerism->groupCharges = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
+    tautomerism->sums = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
+    tautomerism->needs = (int16_t *) alloc_memory_one(&memory, size * sizeof(int16_t));
+    tautomerism->groups = (int16_t *) alloc_memory_one(&memory, size * sizeof(int16_t));
+    tautomerism->mobiles = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
+    tautomerism->aromatics = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
+    tautomerism->rests = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
+    tautomerism->opens = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
+
+    const uint8_t *restrict atomData = data + 12;
+    const uint8_t *restrict bondData = atomData + 6 * atomCount;
+    const uint8_t *restrict groupData = bondData + 14 * bondCount;
+
+    for(int i = 0; i < groupCount; i++)
+    {
+        tautomerism->groupMobiles[i] = tautomerism_read(groupData, 2 * i);
+        tautomerism->groupCharges[i] = tautomerism_read(groupData, 2 * i + 1);
+    }
+
+    for(int i = 0; i < atomCount; i++)
+    {
+        AtomIdx atom = tautomerism_read(atomData, 3 * i);
+        int need = tautomerism_read(atomData, 3 * i + 1);
+        int group = tautomerism_read(atomData, 3 * i + 2) - 1;
+
+        tautomerism->atoms[i] = atom;
+        tautomerism->needs[atom] = need;
+        tautomerism->groups[atom] = group;
+
+        if(group >= 0)
+            tautomerism->mobiles[atom] = need < tautomerism->groupMobiles[group] ? need : tautomerism->groupMobiles[group];
+    }
+
+    int aromaticCount = 0;
+    int variableCount = 0;
+
+    for(int i = 0; i < bondCount; i++)
+    {
+        AtomIdx atom0 = tautomerism_read(bondData, 7 * i);
+        AtomIdx atom1 = tautomerism_read(bondData, 7 * i + 1);
+
+        if(tautomerism_read(bondData, 7 * i + 2))
+        {
+            tautomerism->bonds[aromaticCount][0] = atom0;
+            tautomerism->bonds[aromaticCount][1] = atom1;
+            tautomerism->aromatics[atom0]++;
+            tautomerism->aromatics[atom1]++;
+            aromaticCount++;
+        }
+        else
+        {
+            BondIdx bond = molecule_get_bond(query, atom0, atom1);
+
+            query->bondTypes[bond] = BOND_TAUTOMERIC;
+            tautomerism->variables[variableCount++] = bond;
+            tautomerism->variable[bond] = true;
+
+            for(int part = 0; part < 4; part++)
+                tautomerism->patterns[bond] |= (uint64_t) tautomerism_read(bondData, 7 * i + 3 + part) << 16 * part;
+        }
+    }
+
+    tautomerism->bondCount = aromaticCount;
+    tautomerism->variableCount = variableCount;
+
+    return tautomerism;
+}
+
+
+/*
+ * Gives the bonds of a query in which its tautomers differ the orders that they have in a pattern, or, for no pattern,
+ * the type of such bonds.
+ */
+static inline void tautomerism_set_bonds(const Tautomerism *restrict tautomerism, const Molecule *restrict query, uint64_t pattern)
+{
+    for(int i = 0; i < tautomerism->variableCount; i++)
+    {
+        BondIdx bond = tautomerism->variables[i];
+
+        query->bondTypes[bond] = pattern == 0 ? BOND_TAUTOMERIC : (tautomerism->patterns[bond] & pattern) != 0 ? BOND_DOUBLE : BOND_SINGLE;
+    }
+}
+
+
+/* tells whether a bond of a query is one in which the tautomers of the query differ, whatever type it has now */
+static inline bool tautomerism_is_variable(const Tautomerism *restrict tautomerism, BondIdx bond)
+{
+    return bond < tautomerism->bondSize && tautomerism->variable[bond];
+}
+
+
+/* the atom that a mapping, or the pair that is being added to it, gives to an atom of the query */
+static inline AtomIdx vf2state_get_image(const VF2State *restrict vf2state, AtomIdx queryAtom)
+{
+    return queryAtom == vf2state->queryIdx ? vf2state->targetIdx : vf2state->queryCore[queryAtom];
+}
+
+
+/*
+ * Tells whether an atom of the tautomerism can still get what it needs, when the pair that is being considered is
+ * added to the mapping: its bonds in which the tautomers differ that are mapped to double bonds are no more than it
+ * needs, and with those that are not mapped yet, its aromatic bonds of the tautomerism and its most mobile hydrogens
+ * they are no fewer.
+ */
+static inline bool vf2state_is_tautomer_atom_feasible(const VF2State *restrict vf2state, AtomIdx queryAtom)
+{
+    const Tautomerism *restrict tautomerism = vf2state->tautomerism;
+    const Molecule *restrict query = vf2state->query;
+
+    AtomIdx targetAtom = vf2state_get_image(vf2state, queryAtom);
+    AtomIdx *restrict list = molecule_get_bonded_atom_list(query, queryAtom);
+    MolSize size = molecule_get_bonded_atom_list_size(query, queryAtom);
+
+    int doubles = 0;
+    int unmapped = 0;
+
+    for(int i = 0; i < size; i++)
+    {
+        if(!tautomerism_is_variable(tautomerism, molecule_get_bond(query, queryAtom, list[i])))
+            continue;
+
+        AtomIdx other = vf2state_get_image(vf2state, list[i]);
+
+        if(!is_core_defined(other))
+            unmapped++;
+        else if(molecule_get_bond_type(vf2state->target, molecule_get_bond(vf2state->target, targetAtom, other)) == BOND_DOUBLE)
+            doubles++;
+    }
+
+    int need = tautomerism->needs[queryAtom];
+
+    return doubles <= need && doubles + unmapped + tautomerism->aromatics[queryAtom] + tautomerism->mobiles[queryAtom] >= need;
+}
+
+
+/*
+ * Tells whether the atom of the query that is being paired, whose charge does not match the charge of the target atom
+ * as it is, can have the charge in a tautomer: an atom of a group of the tautomerism, which has its charge without the
+ * charges that move with the mobile hydrogens, gets the charge of the target atom, or the charge that matches any, by
+ * taking some of the charges of its group, no more than it can have mobile hydrogens. Which charges the atoms of a
+ * group take is found for a whole mapping.
+ */
+static inline bool vf2state_is_tautomer_charge_feasible(const VF2State *restrict vf2state, int queryCharge, int targetCharge)
+{
+    const Tautomerism *restrict tautomerism = vf2state->tautomerism;
+    AtomIdx atom = vf2state->queryIdx;
+
+    if(tautomerism->fixedCharges || atom >= tautomerism->size || tautomerism->groups[atom] < 0)
+        return false;
+
+    int limit = tautomerism->mobiles[atom];
+    int taken = queryCharge - targetCharge;
+
+    if(taken >= 0 && taken <= limit)
+        return true;
+
+    return vf2state->chargeMode == CHARGE_DEFAULT_AS_ANY && queryCharge >= 0 && queryCharge <= limit;
 }
 
 
@@ -387,7 +682,14 @@ static inline bool vf2state_atom_matches(const VF2State *restrict vf2state, Atom
 }
 
 
-static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, AtomIdx qIdx1, AtomIdx qIdx2, AtomIdx tIdx1, AtomIdx tIdx2)
+/*
+ * The functions that match a query stand for three matchers each, by arguments that the compiler knows: the matcher of
+ * the queries that do not stand for their tautomers, which takes no step for tautomers; the matcher of a query that
+ * stands for its tautomers, with its bonds having the orders of one of them (tautomers); and the matcher of such a
+ * query with the bonds in which the tautomers differ having the type of such bonds, which keeps the patterns of their
+ * orders (tautomers and patterns).
+ */
+static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, AtomIdx qIdx1, AtomIdx qIdx2, AtomIdx tIdx1, AtomIdx tIdx2, const bool patterns, uint64_t *restrict pattern, bool *restrict variable)
 {
     BondIdx queryBond = molecule_get_bond(vf2state->query, qIdx1, qIdx2);
     BondIdx targetbond = molecule_get_bond(vf2state->target, tIdx1, tIdx2);
@@ -402,6 +704,19 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
         return queryBondType == targetbondType;
     else if(queryBondType == targetbondType || queryBondType == BOND_ANY)
         return true;
+    else if(patterns && queryBondType == BOND_TAUTOMERIC)
+    {
+        /* of the given patterns of the orders of such bonds, those in which the bond has the order of the target bond are left */
+        if(targetbondType == BOND_DOUBLE)
+            *pattern &= vf2state->tautomerism->patterns[queryBond];
+        else if(targetbondType == BOND_SINGLE)
+            *pattern &= ~vf2state->tautomerism->patterns[queryBond];
+        else
+            return false;
+
+        *variable = true;
+        return true;
+    }
     else if(queryBondType == BOND_SINGLE_OR_DOUBLE)
         return targetbondType == BOND_SINGLE || targetbondType == BOND_DOUBLE;
     else if(queryBondType == BOND_SINGLE_OR_AROMATIC)
@@ -413,7 +728,7 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
 }
 
 
-static inline bool vf2state_is_feasible_pair(const VF2State *restrict vf2state)
+static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(const VF2State *restrict vf2state, const bool tautomers, const bool patterns, uint64_t *restrict pairPattern)
 {
     if(likely(!vf2state_atom_matches(vf2state, vf2state->queryIdx, vf2state->targetIdx)))
         return false;
@@ -424,7 +739,9 @@ static inline bool vf2state_is_feasible_pair(const VF2State *restrict vf2state)
         int8_t queryCharge = molecule_get_formal_charge(vf2state->query, vf2state->queryIdx);
         int8_t targetCharge = molecule_get_formal_charge(vf2state->target, vf2state->targetIdx);
 
-        if(queryCharge != targetCharge && (queryCharge != 0 || vf2state->chargeMode == CHARGE_DEFAULT_AS_UNCHARGED))
+        /* a charge that does not match as it is may still be the charge that the atom has in some tautomers */
+        if(queryCharge != targetCharge && (queryCharge != 0 || vf2state->chargeMode == CHARGE_DEFAULT_AS_UNCHARGED) &&
+                !(tautomers && vf2state_is_tautomer_charge_feasible(vf2state, queryCharge, targetCharge)))
             return false;
     }
 
@@ -469,6 +786,15 @@ static inline bool vf2state_is_feasible_pair(const VF2State *restrict vf2state)
     AtomIdx *restrict queryBondedAtomList = molecule_get_bonded_atom_list(vf2state->query, vf2state->queryIdx);
     MolSize queryBondedAtomListSize = molecule_get_bonded_atom_list_size(vf2state->query, vf2state->queryIdx);
 
+    /*
+     * The patterns of the orders of the bonds in which the tautomers of the query differ that have the orders that the
+     * pair gives to such bonds of the atom, which are its bonds to its neighbours that are mapped; and whether there
+     * is any such bond. The steps for the tautomers are taken for the pairs that have one only, as a matcher takes
+     * many times more pairs than it finds molecules.
+     */
+    uint64_t pattern = ~(uint64_t) 0;
+    bool variable = false;
+
     for(int i = 0; i < queryBondedAtomListSize; i++)
     {
         AtomIdx other1 = queryBondedAtomList[i];
@@ -477,13 +803,45 @@ static inline bool vf2state_is_feasible_pair(const VF2State *restrict vf2state)
         {
             AtomIdx other2 = vf2state->queryCore[other1];
 
-            if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2))
+            if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
                 return false;
         }
         else
         {
             newQuery++;
         }
+    }
+
+
+    if(patterns)
+    {
+        if(variable)
+        {
+            if(vf2state->tautomerism->patternCount > 0)
+            {
+                /* some pattern that the mapping has left has to have the orders */
+                if((vf2state->patterns[vf2state->coreLength] & pattern) == 0)
+                    return false;
+            }
+            else
+            {
+                /* the atom and its neighbours that have got an order of a bond have to be able to get what they need */
+                if(!vf2state_is_tautomer_atom_feasible(vf2state, vf2state->queryIdx))
+                    return false;
+
+                for(int i = 0; i < queryBondedAtomListSize; i++)
+                {
+                    AtomIdx other1 = queryBondedAtomList[i];
+
+                    if(is_core_defined(vf2state->queryCore[other1]) &&
+                            molecule_get_bond_type(vf2state->query, molecule_get_bond(vf2state->query, vf2state->queryIdx, other1)) == BOND_TAUTOMERIC &&
+                            !vf2state_is_tautomer_atom_feasible(vf2state, other1))
+                        return false;
+                }
+            }
+        }
+
+        *pairPattern = pattern;
     }
 
 
@@ -500,7 +858,7 @@ static inline bool vf2state_is_feasible_pair(const VF2State *restrict vf2state)
             {
                 AtomIdx other1 = vf2state->targetCore[other2];
 
-                if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2))
+                if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
                     return false;
             }
         }
@@ -531,13 +889,17 @@ static inline void vf2state_undo_add_pair(VF2State *restrict vf2state)
 }
 
 
-static inline void vf2state_add_pair(VF2State *restrict vf2state)
+static inline __attribute__((always_inline)) void vf2state_add_pair(VF2State *restrict vf2state, const bool patterns, uint64_t pairPattern)
 {
     VF2Undo *restrict undo = &vf2state->undos[vf2state->coreLength];
 
     vf2state->coreLength++;
     vf2state->queryCore[vf2state->queryIdx] = vf2state->targetIdx;
     vf2state->targetCore[vf2state->targetIdx] = vf2state->queryIdx;
+
+    /* the patterns that the mapping has left are those that it had left before which have the orders that the pair gives */
+    if(patterns)
+        vf2state->patterns[vf2state->coreLength] = vf2state->patterns[vf2state->coreLength - 1] & pairPattern;
 
     undo->targetSelector = vf2state->targetSelector;
     undo->targetIdx = vf2state->targetIdx;
@@ -981,7 +1343,159 @@ static inline bool vf2state_are_sgroups_valid(VF2State *restrict vf2state)
 }
 
 
-static inline bool vf2state_is_match_valid(VF2State *restrict vf2state)
+/*
+ * Tells whether the atoms of the groups of the tautomerism can share the charges of their groups so that every atom
+ * has the charge of the atom that it is mapped to (or the charge that matches any) and takes no more charges than it
+ * has mobile hydrogens, which the rests of the atoms are then.
+ */
+static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict vf2state)
+{
+    const Tautomerism *restrict tautomerism = vf2state->tautomerism;
+
+    for(int group = 0; group < tautomerism->groupCount; group++)
+    {
+        int charges = tautomerism->groupCharges[group];
+
+        /* which numbers of charges the atoms taken so far can have together */
+        bool sums[charges + 1];
+        bool next[charges + 1];
+
+        memset(sums, 0, sizeof(sums));
+        sums[0] = true;
+
+        for(int i = 0; i < tautomerism->atomCount; i++)
+        {
+            AtomIdx atom = tautomerism->atoms[i];
+
+            if(tautomerism->groups[atom] != group)
+                continue;
+
+            int queryCharge = molecule_get_formal_charge(vf2state->query, atom);
+            int targetCharge = molecule_get_formal_charge(vf2state->target, vf2state->queryCore[atom]);
+            int limit = tautomerism->rests[atom];
+
+            /* the charges that the atom takes to have the charge of the target atom, or no charge */
+            int taken[2] = { queryCharge - targetCharge, vf2state->chargeMode == CHARGE_DEFAULT_AS_ANY ? queryCharge : -1 };
+
+            memset(next, 0, sizeof(next));
+
+            for(int j = 0; j < 2; j++)
+                if(taken[j] >= 0 && taken[j] <= limit)
+                    for(int sum = 0; sum + taken[j] <= charges; sum++)
+                        if(sums[sum])
+                            next[sum + taken[j]] = true;
+
+            memcpy(sums, next, sizeof(sums));
+        }
+
+        if(!sums[charges])
+            return false;
+    }
+
+    return true;
+}
+
+
+/*
+ * Chooses the orders of the aromatic bonds of the tautomerism from the given one on, so that every atom gets the
+ * double bonds that it needs besides the mobile hydrogens that it can have; then the mobile hydrogens of the atoms are
+ * what the atoms still need, and the groups have to have theirs, and their charges.
+ */
+static inline bool vf2state_choose_tautomer_bonds(VF2State *restrict vf2state, int bond)
+{
+    Tautomerism *restrict tautomerism = vf2state->tautomerism;
+
+    /* the search counts to the iteration limit of the match too */
+    if(unlikely(vf2state->counter == 0 || --vf2state->counter == 0) || QUERY_CANCEL_PENDING())
+        return false;
+
+    if(bond == tautomerism->bondCount)
+    {
+        for(int group = 0; group < tautomerism->groupCount; group++)
+            tautomerism->sums[group] = 0;
+
+        for(int i = 0; i < tautomerism->atomCount; i++)
+        {
+            AtomIdx atom = tautomerism->atoms[i];
+
+            if(tautomerism->groups[atom] >= 0)
+                tautomerism->sums[tautomerism->groups[atom]] += tautomerism->rests[atom];
+        }
+
+        for(int group = 0; group < tautomerism->groupCount; group++)
+            if(tautomerism->sums[group] != tautomerism->groupMobiles[group])
+                return false;
+
+        return vf2state->chargeMode == CHARGE_IGNORE || vf2state_are_tautomer_charges_valid(vf2state);
+    }
+
+    AtomIdx atom0 = tautomerism->bonds[bond][0];
+    AtomIdx atom1 = tautomerism->bonds[bond][1];
+    bool valid = false;
+
+    tautomerism->opens[atom0]--;
+    tautomerism->opens[atom1]--;
+
+    /* as a double bond */
+    if(tautomerism->rests[atom0] > 0 && tautomerism->rests[atom1] > 0)
+    {
+        tautomerism->rests[atom0]--;
+        tautomerism->rests[atom1]--;
+
+        valid = vf2state_choose_tautomer_bonds(vf2state, bond + 1);
+
+        tautomerism->rests[atom0]++;
+        tautomerism->rests[atom1]++;
+    }
+
+    /* as a single bond, if the other bonds and the mobile hydrogens of its atoms can still give them what they need */
+    if(!valid && tautomerism->rests[atom0] <= tautomerism->opens[atom0] + tautomerism->mobiles[atom0] &&
+            tautomerism->rests[atom1] <= tautomerism->opens[atom1] + tautomerism->mobiles[atom1])
+        valid = vf2state_choose_tautomer_bonds(vf2state, bond + 1);
+
+    tautomerism->opens[atom0]++;
+    tautomerism->opens[atom1]++;
+
+    return valid;
+}
+
+
+/*
+ * Tells whether a mapping of a query that stands for its tautomers maps one of them: whether, with the orders that
+ * the mapping gives to the bonds in which the tautomers differ, the aromatic bonds of the tautomerism, the mobile
+ * hydrogens and the charges can be chosen as a tautomer has them.
+ */
+static inline bool vf2state_is_tautomer_valid(VF2State *restrict vf2state)
+{
+    Tautomerism *restrict tautomerism = vf2state->tautomerism;
+    const Molecule *restrict query = vf2state->query;
+    const Molecule *restrict target = vf2state->target;
+
+    for(int i = 0; i < tautomerism->atomCount; i++)
+    {
+        AtomIdx atom = tautomerism->atoms[i];
+        AtomIdx *restrict list = molecule_get_bonded_atom_list(query, atom);
+        MolSize size = molecule_get_bonded_atom_list_size(query, atom);
+
+        int rest = tautomerism->needs[atom];
+
+        for(int j = 0; j < size; j++)
+            if(tautomerism_is_variable(tautomerism, molecule_get_bond(query, atom, list[j])) &&
+                    molecule_get_bond_type(target, molecule_get_bond(target, vf2state->queryCore[atom], vf2state->queryCore[list[j]])) == BOND_DOUBLE)
+                rest--;
+
+        if(rest < 0 || rest > tautomerism->aromatics[atom] + tautomerism->mobiles[atom])
+            return false;
+
+        tautomerism->rests[atom] = rest;
+        tautomerism->opens[atom] = tautomerism->aromatics[atom];
+    }
+
+    return vf2state_choose_tautomer_bonds(vf2state, 0);
+}
+
+
+static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bool tautomers)
 {
     const Molecule *restrict query = vf2state->query;
     const Molecule *restrict target = vf2state->target;
@@ -990,6 +1504,15 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state)
 
     int queryBondCount = query->bondCount;
     int targetBondCount = target->bondCount;
+
+    /*
+     * A mapping that has left a pattern of the orders of the bonds maps a tautomer, unless its charges, which move with
+     * the mobile hydrogens then, do not fit; whether they do, and whether a mapping without patterns maps a tautomer,
+     * is found by choosing what the mapping does not give.
+     */
+    if(tautomers && (vf2state->tautomerism->patternCount == 0 ||
+            (vf2state->chargeMode != CHARGE_IGNORE && !vf2state->tautomerism->fixedCharges)) && !vf2state_is_tautomer_valid(vf2state))
+        return false;
 
     /*
     The goal has been reached, so the query has been mapped to target,
@@ -1044,7 +1567,7 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state)
 }
 
 
-static inline bool vf2state_match_core(VF2State *restrict vf2state)
+static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *restrict vf2state, const bool tautomers, const bool patterns)
 {
     while(true)
     {
@@ -1052,7 +1575,7 @@ static inline bool vf2state_match_core(VF2State *restrict vf2state)
 
         if(unlikely(vf2state->coreLength == vf2state->query->atomCount))
         {
-            if(vf2state_is_match_valid(vf2state))
+            if(vf2state_is_match_valid(vf2state, tautomers))
                 return true;
 
             /* the limit of iterations may have been spent, or the query cancelled, while the sgroups were assigned */
@@ -1071,9 +1594,12 @@ static inline bool vf2state_match_core(VF2State *restrict vf2state)
             if(unlikely(--vf2state->counter == 0) || QUERY_CANCEL_PENDING())
                 return false;
 
-            if(vf2state_is_feasible_pair(vf2state))
+            /* the patterns of the orders of the bonds in which the tautomers differ that have the orders given by the pair */
+            uint64_t pairPattern;
+
+            if(vf2state_is_feasible_pair(vf2state, tautomers, patterns, &pairPattern))
             {
-                vf2state_add_pair(vf2state);
+                vf2state_add_pair(vf2state, patterns, pairPattern);
                 goto recursion_entry;
 
                 recursion_return:
@@ -1089,6 +1615,70 @@ static inline bool vf2state_match_core(VF2State *restrict vf2state)
     }
 
     return false;
+}
+
+
+/* the matcher of the queries that do not stand for their tautomers */
+static inline bool vf2state_match_plain(VF2State *restrict vf2state)
+{
+    return vf2state_match_core(vf2state, false, false);
+}
+
+
+/* the matcher of a query that stands for its tautomers, with its bonds having the orders of one of them */
+static __attribute__((noinline, unused)) bool vf2state_match_tautomer(VF2State *restrict vf2state)
+{
+    return vf2state_match_core(vf2state, true, false);
+}
+
+
+/* the matcher of a query that stands for its tautomers, for all the patterns of their bonds that it is let to start with */
+static __attribute__((noinline, unused)) bool vf2state_match_tautomers(VF2State *restrict vf2state)
+{
+    return vf2state_match_core(vf2state, true, true);
+}
+
+
+/*
+ * Matches a query that stands for its tautomers: with the favourite pattern of the orders of the bonds in which they
+ * differ first, by itself, and then with the other patterns at once; when the patterns are not given, with what the
+ * atoms of the bonds allow.
+ */
+static __attribute__((noinline, unused)) bool vf2state_match_any_tautomer(VF2State *restrict vf2state)
+{
+    Tautomerism *restrict tautomerism = vf2state->tautomerism;
+    uint64_t patterns = tautomerism->patternCount < 64 ? ((uint64_t) 1 << tautomerism->patternCount) - 1 : ~(uint64_t) 0;
+
+    if(tautomerism->patternCount > 0)
+    {
+        if(vf2state->concrete != tautomerism->favourite)
+        {
+            tautomerism_set_bonds(tautomerism, vf2state->query, tautomerism->favourite);
+            vf2state->concrete = tautomerism->favourite;
+        }
+
+        if(vf2state_match_tautomer(vf2state))
+            return true;
+
+        patterns &= ~tautomerism->favourite;
+
+        if(patterns == 0 || unlikely(vf2state->counter == 0) || QUERY_CANCEL_PENDING())
+            return false;
+
+        tautomerism_set_bonds(tautomerism, vf2state->query, 0);
+        vf2state->concrete = 0;
+    }
+
+    vf2state->patterns[0] = patterns;
+
+    if(!vf2state_match_tautomers(vf2state))
+        return false;
+
+    /* a whole mapping leaves the one pattern that has the orders of all the bonds */
+    if(tautomerism->patternCount > 0)
+        tautomerism->favourite = vf2state->patterns[vf2state->coreLength];
+
+    return true;
 }
 
 
@@ -1142,7 +1732,10 @@ static inline bool vf2state_match(VF2State *restrict vf2state, const Molecule *r
     for(int i = 0; i < vf2state->queryAtomCount; i++)
         vf2state->queryCore[i] = UNDEFINED_CORE;
 
-    return vf2state_match_core(vf2state);
+    if(unlikely(vf2state->tautomerism != NULL))
+        return vf2state_match_any_tautomer(vf2state);
+
+    return vf2state_match_plain(vf2state);
 }
 
 
