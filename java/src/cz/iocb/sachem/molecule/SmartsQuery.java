@@ -3,6 +3,7 @@ package cz.iocb.sachem.molecule;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import org.openscience.cdk.AtomRef;
@@ -55,9 +56,10 @@ import cz.iocb.sachem.molecule.Molecule.BondType;
  * bonds that such a bond matches. The configurations are those that a molecule keeps: of an atom with four neighbours
  * (three and a hydrogen or a lone pair), of the middle atom of cumulated double bonds (allene-like), and of a double
  * bond. The parser of CDK gives the atoms of the first kind and the double bonds with the neighbours in their order.
- * It does not look at the allene-like stereo at all, so the order of the neighbours of the ends of the cumulated
- * bonds is read from the text of the pattern here; the stereo of an odd number of cumulated double bonds, whose
- * directions of bonds the parser forgets, is not supported.
+ * It does not look at the stereo of cumulated double bonds at all (of an even number of them, which is allene-like
+ * and told by an atom, and of an odd number, which is told by the directions of bonds as that of a double bond is),
+ * so the order of the neighbours of the ends of such bonds and the directions of the bonds are read from the text of
+ * the pattern here.
  */
 public class SmartsQuery
 {
@@ -220,12 +222,44 @@ public class SmartsQuery
     }
 
 
-    /* a double bond of a pattern whose configuration the pattern asks about */
+    /*
+     * A double bond of a pattern whose configuration the pattern asks about: the bond itself, or the middle one of an
+     * odd number of cumulated double bonds, whose configuration is that of the atoms at their ends.
+     */
     private static final class StereoBond
     {
         private int[] atoms = new int[2];
-        private int[] carriers = new int[2];        /* the neighbours of the atoms that the configuration is told by */
+        private int[] ends = new int[2];            /* the atoms at the ends, and the atoms before them from the bond */
+        private int[] befores = new int[2];
+        private int[] carriers = new int[2];        /* the neighbours of the ends that the configuration is told by */
         private int[][] allowed;                    /* the types of the matched bonds by the configuration */
+        private int configurations;                 /* of cumulated bonds: the configurations asked for, as bits */
+    }
+
+
+    /*
+     * What the text of a pattern says besides what the parser gives.
+     *
+     * The neighbours of the atoms in the order in which the pattern has them as it is written, by which the stereo of
+     * the atoms is told: the atom that an atom follows, then the atoms that close a ring with it and the atoms that
+     * follow it, as they come. A neighbour that the pattern does not have (IMPLICIT) comes where a hydrogen written
+     * inside the atom would: after the atom that the atom follows, or first when it follows none. The parser gives
+     * the order only by the tetrahedral centres that it makes.
+     *
+     * The texts of the bonds, by the atom that a bond is written from and its other atom: the parser forgets the
+     * directions of the bonds once it has made the geometries of the double bonds.
+     */
+    private static final class Notation
+    {
+        private int[][] orders;
+        private final Map<Long, String> bonds = new HashMap<Long, String>();
+        private final Map<Long, String> closures = new HashMap<Long, String>();    /* written where a ring is closed */
+
+
+        private static long key(int from, int to)
+        {
+            return (long) from << 32 | to & 0xffffffffL;
+        }
     }
 
 
@@ -257,11 +291,12 @@ public class SmartsQuery
             + "as a tetrahedral one of an atom with three or four neighbours and as an allene-like one of an atom "
             + "with two";
 
-    private static final String STEREO_ORDER_MESSAGE = "an allene-like stereo of a SMARTS pattern is not supported "
-            + "in a recursive environment, nor in a pattern whose notation is not a common one";
+    private static final String STEREO_ORDER_MESSAGE = "the stereo of cumulated double bonds of this SMARTS pattern "
+            + "cannot be told from its notation";
 
     private static final String STEREO_BOND_MESSAGE = "a direction of a bond of a SMARTS pattern is supported only "
-            + "where it tells the configuration of a double bond that is not cumulated";
+            + "where it tells the configuration of a double bond or of an odd number of cumulated double bonds (there "
+            + "just as a bond going up or down, also with a question mark), and not where it closes a ring";
 
     private static final Node TRUE_NODE = new Node(TRUE);
     private static final Node FALSE_NODE = new Node(FALSE);
@@ -273,8 +308,10 @@ public class SmartsQuery
     private boolean isotopes = false;
     private boolean stereo = false;
     private final boolean strict;
-    private final String text;
     private int nesting = 0;
+
+    /* the texts of the recursive environments, by the patterns that the parser has made of them */
+    private final Map<IAtomContainer, String> environments = new IdentityHashMap<IAtomContainer, String>();
 
     /*
      * The classes of the atoms of the skeleton: the atoms of which the pattern asks the same have one class, and an
@@ -287,10 +324,9 @@ public class SmartsQuery
     public SmartsQuery(String smarts, boolean strict) throws CDKException
     {
         this.strict = strict;
-        this.text = smarts.trim();
 
         IAtomContainer query = new QueryAtomContainer(SilentChemObjectBuilder.getInstance());
-        SmartsResult result = Smarts.parseToResult(query, text);
+        SmartsResult result = Smarts.parseToResult(query, smarts.trim());
 
         if(!result.ok())
             throw new CDKException("cannot parse SMARTS: " + result.getMessage());
@@ -301,7 +337,10 @@ public class SmartsQuery
         if(query.getProperty(CDKConstants.CTAB_SGROUPS) != null)
             throw new CDKException("the extensions of SMARTS patterns are not supported");
 
-        compile(query, false);
+        if(strict)
+            findEnvironments(query, smarts.trim());
+
+        compile(query, false, smarts.trim());
         findClasses();
 
         this.data = serialize();
@@ -975,7 +1014,8 @@ public class SmartsQuery
                 if(++nesting > NESTING_LIMIT)
                     throw new CDKException("the SMARTS pattern is too complex");
 
-                Node node = new Node(RECURSIVE, 0, null, null, compile(expr.subquery(), true));
+                Node node = new Node(RECURSIVE, 0, null, null,
+                        compile(expr.subquery(), true, environments.get(expr.subquery())));
                 nesting--;
 
                 return node;
@@ -1420,8 +1460,9 @@ public class SmartsQuery
      * tetrahedral centres that the parser has made, and the double bonds with a geometry, by the atoms and the bonds
      * of the pattern as it was read. A stereo condition of an atom that says nothing that a molecule keeps is refused.
      */
-    private static void findStereo(IAtomContainer query, int[] kinds, ITetrahedralChirality[] centres,
-            IDoubleBondStereochemistry[] geometries) throws CDKException
+    private static void findStereo(IAtomContainer query, Notation notation, int[] kinds,
+            ITetrahedralChirality[] centres, IDoubleBondStereochemistry[] geometries, StereoBond[] cumulations)
+            throws CDKException
     {
         for(IStereoElement<?, ?> element : query.stereoElements())
         {
@@ -1476,8 +1517,9 @@ public class SmartsQuery
 
         /*
          * The parser forgets the directions of the bonds once it has made the geometries of the double bonds, and it
-         * makes none for cumulated double bonds; so the stereo of an odd number of those, which the directions of the
-         * bonds at their ends give, cannot be looked at.
+         * makes none for cumulated double bonds. An odd number of those has a configuration as a double bond has,
+         * told by the directions of the bonds at the atoms at their ends, which a molecule keeps for the middle one
+         * of them: the directions are taken from the text of the pattern.
          */
         for(IBond bond : query.bonds())
         {
@@ -1491,33 +1533,49 @@ public class SmartsQuery
                     if(first.equals(bond) || !isDouble(first))
                         continue;
 
+                    List<IAtom> chain = new ArrayList<IAtom>();
+                    List<IBond> doubles = new ArrayList<IBond>();
                     IAtom atom = first.getOther(start);
-                    IBond last = first;
-                    int length = 1;
 
-                    while(true)
+                    chain.add(start);
+                    chain.add(atom);
+                    doubles.add(first);
+
+                    while(doubles.size() <= query.getBondCount())
                     {
                         List<IBond> bonds = query.getConnectedBondsList(atom);
 
-                        if(bonds.size() != 2 || length > query.getBondCount())
+                        if(bonds.size() != 2)
                             break;
 
+                        IBond last = doubles.get(doubles.size() - 1);
                         IBond next = bonds.get(0).equals(last) ? bonds.get(1) : bonds.get(0);
 
                         if(!isDouble(next))
                             break;
 
                         atom = next.getOther(atom);
-                        last = next;
-                        length++;
+                        chain.add(atom);
+                        doubles.add(next);
                     }
 
-                    if(length < 3 || length % 2 == 0)
+                    if(doubles.size() < 3 || doubles.size() % 2 == 0)
                         continue;
 
-                    for(IBond other : query.getConnectedBondsList(atom))
-                        if(!other.equals(last) && hasDirection(getExpression(other)))
-                            throw new CDKException(STEREO_BOND_MESSAGE);
+                    /* the bond with a direction at the other end; as the parser does, the last one of them */
+                    IBond other = null;
+
+                    for(IBond candidate : query.getConnectedBondsList(atom))
+                        if(!candidate.equals(doubles.get(doubles.size() - 1)) && hasDirection(getExpression(candidate)))
+                            other = candidate;
+
+                    /* the bonds are come to from both their ends */
+                    if(other == null || query.indexOf(start) > query.indexOf(atom))
+                        continue;
+
+                    IBond middle = doubles.get(doubles.size() / 2);
+
+                    cumulations[query.indexOf(middle)] = getCumulation(query, notation, chain, middle, bond, other);
                 }
             }
         }
@@ -1525,21 +1583,241 @@ public class SmartsQuery
 
 
     /*
-     * The neighbours of the atoms of a pattern in the order in which the pattern has them as it is written, by which
-     * the stereo of the atoms is told: the atom that an atom follows, then the atoms that close a ring with it and
-     * the atoms that follow it, as they come. A neighbour that the pattern does not have (IMPLICIT) comes where a
-     * hydrogen written inside the atom would: after the atom that the atom follows, or first when it follows none.
-     *
-     * The parser does not give the order (only by the tetrahedral centres that it makes), so the text of the pattern
-     * is read here once more, just for its atoms, branches and ring closures, in the way of the parser. Returns null
-     * when what is read is not what the parser has read.
+     * The middle one of an odd number of cumulated double bonds, given by their atoms, with the atoms at their ends
+     * and the configuration that the directions of two bonds of those atoms ask for: both bonds going up or both
+     * down, written from the atoms or both to them, put their other atoms on opposite sides, as the directions of
+     * the bonds at a double bond do.
      */
-    private static int[][] readOrders(String smarts, IAtomContainer query)
+    private static StereoBond getCumulation(IAtomContainer query, Notation notation, List<IAtom> chain, IBond middle,
+            IBond left, IBond right) throws CDKException
     {
+        if(notation == null)
+            throw new CDKException(STEREO_ORDER_MESSAGE);
+
+        StereoBond record = new StereoBond();
+        IBond[] carriers = { left, right };
+        boolean[] up = new boolean[2];
+        boolean[] leaving = new boolean[2];
+        boolean unspecified = false;
+
+        for(int i = 0; i < 2; i++)
+        {
+            IAtom atom = chain.get(i == 0 ? 0 : chain.size() - 1);
+            int end = query.indexOf(atom);
+            int carrier = query.indexOf(carriers[i].getOther(atom));
+
+            /* the direction of a bond is that of the way from the atom that the bond is written from */
+            String text = notation.bonds.get(Notation.key(end, carrier));
+            String closure = notation.closures.get(Notation.key(end, carrier));
+
+            leaving[i] = text != null;
+
+            if(text == null)
+            {
+                text = notation.bonds.get(Notation.key(carrier, end));
+                closure = notation.closures.get(Notation.key(carrier, end));
+            }
+
+            if(text == null || !text.matches("[/\\\\]\\??") || closure != null && !closure.isEmpty())
+                throw new CDKException(STEREO_BOND_MESSAGE);
+
+            up[i] = text.charAt(0) == '/';
+            unspecified |= text.length() > 1;
+
+            record.ends[i] = end;
+            record.befores[i] = query.indexOf(chain.get(i == 0 ? 1 : chain.size() - 2));
+            record.carriers[i] = carrier;
+        }
+
+        record.atoms[0] = query.indexOf(middle.getBegin());
+        record.atoms[1] = query.indexOf(middle.getEnd());
+
+        int configuration = up[0] == up[1] ? IStereoElement.TOGETHER : IStereoElement.OPPOSITE;
+
+        if(leaving[0] != leaving[1])
+            configuration ^= IStereoElement.TOGETHER ^ IStereoElement.OPPOSITE;
+
+        record.configurations = 1 << configuration | (unspecified ? 1 : 0);
+
+        return record;
+    }
+
+
+    /*
+     * Finds the texts of the recursive environments of a pattern. The parser does not tell which part of the text a
+     * pattern of an environment was made of, and it orders the parts of an expression in its own way, so the text is
+     * parsed once more with the first atom of every environment marked by the number of the environment, as the
+     * number of the atom in a reaction, which changes nothing else: what the parser gives is the same, and the
+     * numbers tell the texts. An environment whose text is not found so has none.
+     */
+    private void findEnvironments(IAtomContainer query, String smarts) throws CDKException
+    {
+        if(!smarts.contains("$("))
+            return;
+
+        List<String> texts = new ArrayList<String>();
+        String marked = mark(smarts, texts);
+
+        if(marked == null)
+            return;
+
+        IAtomContainer other = new QueryAtomContainer(SilentChemObjectBuilder.getInstance());
+
+        if(!Smarts.parseToResult(other, marked).ok() || other.getAtomCount() != query.getAtomCount())
+            return;
+
+        for(int i = 0; i < query.getAtomCount(); i++)
+            findEnvironments(getExpression(query.getAtom(i)), getExpression(other.getAtom(i)), texts);
+    }
+
+
+    /* finds the texts of the environments of an expression by the same expression of the marked pattern */
+    private void findEnvironments(Expr expr, Expr marked, List<String> texts) throws CDKException
+    {
+        if(expr.type() != marked.type())
+            return;
+
+        switch(expr.type())
+        {
+            case AND:
+            case OR:
+                findEnvironments(expr.left(), marked.left(), texts);
+                findEnvironments(expr.right(), marked.right(), texts);
+                break;
+
+            case NOT:
+                findEnvironments(expr.left(), marked.left(), texts);
+                break;
+
+            case RECURSIVE:
+            {
+                IAtomContainer query = expr.subquery();
+                IAtomContainer other = marked.subquery();
+
+                if(query.getAtomCount() != other.getAtomCount())
+                    return;
+
+                Integer number = other.getAtom(0).getProperty(CDKConstants.ATOM_ATOM_MAPPING);
+
+                if(number != null && number >= 1 && number <= texts.size())
+                    environments.put(query, texts.get(number - 1));
+
+                for(int i = 0; i < query.getAtomCount(); i++)
+                    findEnvironments(getExpression(query.getAtom(i)), getExpression(other.getAtom(i)), texts);
+
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+
+    /*
+     * The text of a pattern in which the first atom of every recursive environment has the number of the environment,
+     * counted from one; the texts of the environments are added to the given ones in the order of their numbers.
+     * Returns null when an environment cannot be marked.
+     */
+    private static String mark(String smarts, List<String> texts)
+    {
+        StringBuilder result = new StringBuilder();
+        int position = 0;
+
+        for(int start = smarts.indexOf("$("); start >= 0; start = smarts.indexOf("$(", position))
+        {
+            int depth = 1;
+            int end = start + 2;
+
+            for(; end < smarts.length() && depth > 0; end++)
+            {
+                if(smarts.charAt(end) == '(')
+                    depth++;
+                else if(smarts.charAt(end) == ')')
+                    depth--;
+            }
+
+            if(depth > 0)
+                return null;
+
+            String environment = smarts.substring(start + 2, end - 1);
+
+            texts.add(environment);
+
+            int number = texts.size();
+            String inner = mark(environment, texts);
+            int atom = 0;
+
+            if(inner == null)
+                return null;
+
+            result.append(smarts, position, start + 2);
+
+            /* the first atom may be that of a group of components */
+            while(atom < inner.length() && inner.charAt(atom) == '(')
+                atom++;
+
+            result.append(inner, 0, atom);
+
+            if(atom < inner.length() && inner.charAt(atom) == '[')
+            {
+                int close = atom;
+                int brackets = 0;
+
+                for(; close < inner.length(); close++)
+                {
+                    if(inner.charAt(close) == '[')
+                        brackets++;
+                    else if(inner.charAt(close) == ']' && --brackets == 0)
+                        break;
+                }
+
+                if(close == inner.length())
+                    return null;
+
+                /* a number that the atom has already is replaced */
+                int last = close;
+
+                while(last > atom && Character.isDigit(inner.charAt(last - 1)))
+                    last--;
+
+                if(last == close || inner.charAt(last - 1) != ':')
+                    last = close + 1;
+
+                result.append(inner, atom, last - 1).append(':').append(number).append(inner.substring(close));
+            }
+            else if(atom < inner.length() && "*ABCNOPSFIabcnops".indexOf(inner.charAt(atom)) >= 0)
+            {
+                int length = inner.startsWith("Cl", atom) || inner.startsWith("Br", atom) ? 2 : 1;
+
+                result.append('[').append(inner, atom, atom + length).append(':').append(number).append(']')
+                        .append(inner.substring(atom + length));
+            }
+            else
+            {
+                return null;
+            }
+
+            result.append(')');
+            position = end;
+        }
+
+        return result.append(smarts.substring(position)).toString();
+    }
+
+
+    /*
+     * Reads the text of a pattern once more, just for its atoms, bonds, branches and ring closures, in the way of the
+     * parser. Returns null when what is read is not what the parser has read.
+     */
+    private static Notation read(String smarts, IAtomContainer query)
+    {
+        Notation notation = new Notation();
         List<List<Integer>> orders = new ArrayList<List<Integer>>();
         List<Boolean> first = new ArrayList<Boolean>();
         List<Integer> stack = new ArrayList<Integer>();
         Map<Integer, int[]> rings = new HashMap<Integer, int[]>();
+        StringBuilder bond = new StringBuilder();
         int previous = -1;
 
         for(int position = 0; position < smarts.length(); position++)
@@ -1577,6 +1855,7 @@ public class SmartsQuery
             else if(c == '.')
             {
                 previous = -1;
+                bond.setLength(0);
             }
             else if(c == '(')
             {
@@ -1606,7 +1885,11 @@ public class SmartsQuery
             {
                 break;
             }
-            else if("-=#$:@~!/\\&,;?".indexOf(c) < 0)
+            else if("-=#$:@~!/\\&,;?".indexOf(c) >= 0)
+            {
+                bond.append(c);
+            }
+            else
             {
                 return null;
             }
@@ -1622,9 +1905,11 @@ public class SmartsQuery
                 {
                     orders.get(previous).add(index);
                     orders.get(index).add(previous);
+                    notation.bonds.put(Notation.key(previous, index), bond.toString());
                 }
 
                 previous = index;
+                bond.setLength(0);
             }
             else if(ring >= 0)
             {
@@ -1638,21 +1923,27 @@ public class SmartsQuery
                     /* the place is kept for the atom that closes the ring */
                     rings.put(ring, new int[] { previous, orders.get(previous).size() });
                     orders.get(previous).add(NONE);
+                    notation.bonds.put(Notation.key(previous, -1 - ring), bond.toString());
                 }
                 else
                 {
                     orders.get(open[0]).set(open[1], previous);
                     orders.get(previous).add(open[0]);
+                    notation.bonds.put(Notation.key(open[0], previous),
+                            notation.bonds.remove(Notation.key(open[0], -1 - ring)));
+                    notation.closures.put(Notation.key(open[0], previous), bond.toString());
                 }
+
+                bond.setLength(0);
             }
         }
 
         if(orders.size() != query.getAtomCount() || !rings.isEmpty())
             return null;
 
-        int[][] result = new int[orders.size()][];
+        notation.orders = new int[orders.size()][];
 
-        for(int i = 0; i < result.length; i++)
+        for(int i = 0; i < notation.orders.length; i++)
         {
             List<Integer> order = orders.get(i);
             List<Integer> expected = new ArrayList<Integer>();
@@ -1665,10 +1956,10 @@ public class SmartsQuery
                 return null;
 
             order.add(first.get(i) ? 0 : 1, IMPLICIT);
-            result[i] = new int[order.size()];
+            notation.orders[i] = new int[order.size()];
 
-            for(int j = 0; j < result[i].length; j++)
-                result[i][j] = order.get(j);
+            for(int j = 0; j < notation.orders[i].length; j++)
+                notation.orders[i][j] = order.get(j);
         }
 
         /* and they are in the order in which the parser has given them to the tetrahedral centres that it has made */
@@ -1682,9 +1973,9 @@ public class SmartsQuery
             IAtom[] ligands = centre.getLigands();
             int place = 0;
 
-            for(int neighbour : result[index])
+            for(int neighbour : notation.orders[index])
             {
-                if(neighbour == IMPLICIT && result[index].length > ligands.length)
+                if(neighbour == IMPLICIT && notation.orders[index].length > ligands.length)
                     continue;
 
                 int ligand = place < ligands.length ? query.indexOf(ligands[place++]) : -1;
@@ -1694,7 +1985,7 @@ public class SmartsQuery
             }
         }
 
-        return result;
+        return notation;
     }
 
 
@@ -1726,6 +2017,8 @@ public class SmartsQuery
             int carrier = query.indexOf(carriers[i].getOther(atom));
 
             record.atoms[i] = query.indexOf(atom);
+            record.ends[i] = query.indexOf(atom);
+            record.befores[i] = query.indexOf(bond.getOther(atom));
             record.carriers[i] = hydrogen[carrier] ? HYDROGEN : carrier;
         }
 
@@ -1734,7 +2027,7 @@ public class SmartsQuery
 
 
     /* reads a pattern; returns it with its number among the patterns of the query */
-    private Pattern compile(IAtomContainer query, boolean environment) throws CDKException
+    private Pattern compile(IAtomContainer query, boolean environment, String text) throws CDKException
     {
         /* the query is the first pattern, and an environment is numbered after its own environments */
         if(!environment)
@@ -1750,11 +2043,13 @@ public class SmartsQuery
         int[] kinds = new int[count];
         ITetrahedralChirality[] centres = new ITetrahedralChirality[count];
         IDoubleBondStereochemistry[] geometries = new IDoubleBondStereochemistry[query.getBondCount()];
+        StereoBond[] cumulations = new StereoBond[query.getBondCount()];
+        Notation notation = text != null ? read(text, query) : null;
 
         java.util.Arrays.fill(kinds, -1);
 
         if(strict)
-            findStereo(query, kinds, centres, geometries);
+            findStereo(query, notation, kinds, centres, geometries, cumulations);
 
         for(int i = 0; i < count; i++)
         {
@@ -1822,9 +2117,33 @@ public class SmartsQuery
 
             Expr expr = getExpression(bond);
             IDoubleBondStereochemistry geometry = geometries[query.indexOf(bond)];
+            StereoBond cumulation = cumulations[query.indexOf(bond)];
             int[] masks = new int[2];
 
-            if(geometry != null)
+            if(geometry == null && cumulation != null)
+            {
+                /* the middle one of cumulated bonds matches what it matches, in the configurations asked for */
+                if(strict && hasStereo(expr))
+                    throw new CDKException(STEREO_BOND_MESSAGE);
+
+                for(int ring = 0; ring < 2; ring++)
+                    for(int type : BOND_TYPES)
+                        if(matches(expr, type, ring == 1))
+                            masks[ring] |= 1 << type;
+
+                cumulation.allowed = new int[CONFIGURATIONS][2];
+
+                for(int configuration = 0; configuration < CONFIGURATIONS; configuration++)
+                    if((cumulation.configurations >> configuration & 1) != 0)
+                        cumulation.allowed[configuration] = masks.clone();
+
+                for(int i = 0; i < 2; i++)
+                    if(hydrogen[cumulation.carriers[i]])
+                        cumulation.carriers[i] = HYDROGEN;
+
+                stereoBonds.add(cumulation);
+            }
+            else if(geometry != null)
             {
                 /* the bond is mapped by the types of the bonds that it matches in some configuration */
                 StereoBond record = getStereoBond(query, geometry, hydrogen);
@@ -1919,6 +2238,8 @@ public class SmartsQuery
             for(int i = 0; i < 2; i++)
             {
                 record.atoms[i] = positions[record.atoms[i]];
+                record.ends[i] = positions[record.ends[i]];
+                record.befores[i] = positions[record.befores[i]];
 
                 if(record.carriers[i] != HYDROGEN)
                     record.carriers[i] = positions[record.carriers[i]];
@@ -1930,8 +2251,7 @@ public class SmartsQuery
 
         /*
          * The configuration of an allene-like atom is told by the neighbours of the ends of the cumulated bonds in
-         * the order in which the pattern has them as it is written, which only the text of the pattern gives; the
-         * text of a recursive environment is not at hand.
+         * the order in which the pattern has them as it is written, which only the text of the pattern gives.
          */
         boolean allene = false;
 
@@ -1941,10 +2261,10 @@ public class SmartsQuery
 
         if(allene)
         {
-            int[][] orders = environment ? null : readOrders(text, query);
-
-            if(orders == null)
+            if(notation == null)
                 throw new CDKException(STEREO_ORDER_MESSAGE);
+
+            int[][] orders = notation.orders;
 
             pattern.orders = new int[pattern.atoms.length][PLACES];
 
@@ -2379,6 +2699,10 @@ public class SmartsQuery
                 write(stream, bond.atoms[1]);
                 write(stream, bond.carriers[0]);
                 write(stream, bond.carriers[1]);
+                write(stream, bond.ends[0]);
+                write(stream, bond.ends[1]);
+                write(stream, bond.befores[0]);
+                write(stream, bond.befores[1]);
 
                 for(int[] masks : bond.allowed)
                 {

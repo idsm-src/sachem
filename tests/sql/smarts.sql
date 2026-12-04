@@ -237,6 +237,10 @@ $$
         where molecule operator(sachem.@>) sachem.substructure_query(pattern, 'SMARTS', stereo_mode => stereo);
 $$;
 
+insert into configurations values
+    (27, '(Z)-hexa-2,3,4-triene', 'C/C=C=C=C\C'),
+    (28, 'hexa-2,3,4-triene', 'CC=C=C=CC');
+
 -- atoms with four neighbours, of which a hydrogen or a lone pair need not be written; the neighbours are taken in the
 -- order in which the pattern has them
 select pattern, found(pattern)
@@ -275,6 +279,19 @@ select pattern, found(pattern)
             ('C1(C)CC1=[C@AL1]=C(F)Cl'), ('C1C(C)C1=[C@AL1]=C(F)Cl'), ('C1C(C)C1=[C@AL2]=C(F)Cl'),
             ('FC(Cl)=[C@AL1]=C(C1)C1C'), ('FC(Cl)=[C@AL2]=C(C1C)C1')) as patterns (pattern);
 
+-- an odd number of cumulated double bonds has the configurations of a double bond, which the directions of the bonds
+-- at the atoms at their ends tell
+select pattern, found(pattern)
+    from (values ('C/C=C=C=C/C'), ('C/C=C=C=C\C'), ('C\C=C=C=C\C'), ('C(\C)=C=C=C/C'), ('C(=C=C\C)=C/C'),
+            ('CC=C=C=CC'), ('C/?C=C=C=C/C'), ('C/C=C=C=C\?C'), ('[H]/C(C)=C=C=C/C'), ('C/C=C=C=CC'),
+            ('C/C=C=C=C=C/C')) as patterns (pattern);
+
+-- the stereo of cumulated double bonds in recursive environments, also in those that have an environment
+select pattern, found(pattern)
+    from (values ('[$(OC(Cl)=[C@AL1]=C(C)F)]'), ('[$(OC(Cl)=[C@AL2]=C(C)F)]'), ('[$([$(OC(Cl)=[C@AL1]=C(C)F)])]'),
+            ('[$([N;$(OC(Cl)=[C@AL1]=C(C)F)]),$(OC(Cl)=[C@AL2]=C(C)F)]'), ('Cl[$(C(O)=[C@AL1]=C(C)F)]'),
+            ('[$(C/C=C=C=C/C)]'), ('[$(C/C=C=C=C\C)]'), ('[$(C(\C)=C=C=C/C)]=C')) as patterns (pattern);
+
 -- a search that is not strict does not look at any of it
 select pattern, found(pattern, 'IGNORE')
     from (values ('C[C@H](N)C(O)=O'), ('C/C=C\C'), ('OC(Cl)=[C@AL1]=C(C)F'), ('C[C@H](N)')) as patterns (pattern);
@@ -285,9 +302,9 @@ select found('C[C@AL1](N)C(O)=O');
 select found('F[C@TH3](Cl)(Br)I');
 select found('F[Co@OH1](F)(F)(F)(F)F');
 select found('F[P@](F)(F)(F)F');
-select found('C/C=C=C=C/C');
 select found('C1=CCCCCCC/1');
-select found('[$(OC(Cl)=[C@AL1]=C(C)F)]');
+select found('C/C=C=C=C1.C/1');
+select found('C/C=C=C=C/,\C');
 
 -- a molecule is tested by itself as well
 select name, has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS', stereo_mode => 'STRICT') as strict,

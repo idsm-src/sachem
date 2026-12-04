@@ -47,7 +47,7 @@
 
 /* the numbers that a pattern has for an atom and for a bond whose configuration it asks about */
 #define SMARTS_STEREO_ATOM_SIZE     9
-#define SMARTS_STEREO_BOND_SIZE     10
+#define SMARTS_STEREO_BOND_SIZE     14
 
 /* the configurations of an atom or a bond; the two that there are mean what the kind of the atom or the bond says */
 #define SMARTS_CONFIGURATIONS       3
@@ -156,13 +156,16 @@ SmartsStereoAtom;
 
 
 /*
- * A double bond of a pattern whose configuration the pattern asks about: the neighbours of its atoms by which the
- * configuration is told (opposite, together) and the types of the bonds that it matches by the configuration and by
- * whether a bond lies on a cycle.
+ * A double bond of a pattern whose configuration the pattern asks about, or the middle one of an odd number of
+ * cumulated double bonds, for which a molecule keeps their configuration: the atoms at the ends of the bonds, the
+ * neighbours of those by which the configuration is told (opposite, together) and the types of the bonds that the bond
+ * matches by the configuration and by whether a bond lies on a cycle.
  */
 typedef struct
 {
     AtomIdx atoms[2];
+    AtomIdx ends[2];                            /* the atoms at the ends: those of the bond, unless it is cumulated */
+    AtomIdx befores[2];                         /* the neighbours of the ends on the way to the bond */
     int16_t carriers[2];                        /* atoms of the pattern, or SMARTS_HYDROGEN */
     uint16_t allowed[SMARTS_CONFIGURATIONS][2];
     int16_t length;                             /* the pairs that a mapping has when the configuration can be told */
@@ -380,11 +383,13 @@ static inline int smarts_pattern_create(SmartsPattern *restrict pattern, void **
         {
             bond->atoms[e] = (AtomIdx) smarts_read(data, position + e);
             bond->carriers[e] = (int16_t) smarts_read(data, position + 2 + e);
+            bond->ends[e] = (AtomIdx) smarts_read(data, position + 4 + e);
+            bond->befores[e] = (AtomIdx) smarts_read(data, position + 6 + e);
         }
 
         for(int c = 0; c < SMARTS_CONFIGURATIONS; c++)
             for(int r = 0; r < 2; r++)
-                bond->allowed[c][r] = (uint16_t) smarts_read(data, position + 4 + 2 * c + r);
+                bond->allowed[c][r] = (uint16_t) smarts_read(data, position + 8 + 2 * c + r);
 
         bond->length = (int16_t) atomCount;
         position += SMARTS_STEREO_BOND_SIZE;

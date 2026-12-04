@@ -418,6 +418,9 @@ $$
     select coalesce(string_agg(id::text, ' ' order by id), '-') from configurations
         where molecule operator(sachem.@>) sachem.substructure_query(pattern, 'SMARTS', stereo_mode => stereo);
 $$;
+insert into configurations values
+    (27, '(Z)-hexa-2,3,4-triene', 'C/C=C=C=C\C'),
+    (28, 'hexa-2,3,4-triene', 'CC=C=C=CC');
 -- atoms with four neighbours, of which a hydrogen or a lone pair need not be written; the neighbours are taken in the
 -- order in which the pattern has them
 select pattern, found(pattern)
@@ -551,6 +554,44 @@ select pattern, found(pattern)
  FC(Cl)=[C@AL2]=C(C1C)C1 | 26
 (8 rows)
 
+-- an odd number of cumulated double bonds has the configurations of a double bond, which the directions of the bonds
+-- at the atoms at their ends tell
+select pattern, found(pattern)
+    from (values ('C/C=C=C=C/C'), ('C/C=C=C=C\C'), ('C\C=C=C=C\C'), ('C(\C)=C=C=C/C'), ('C(=C=C\C)=C/C'),
+            ('CC=C=C=CC'), ('C/?C=C=C=C/C'), ('C/C=C=C=C\?C'), ('[H]/C(C)=C=C=C/C'), ('C/C=C=C=CC'),
+            ('C/C=C=C=C=C/C')) as patterns (pattern);
+     pattern      |  found   
+------------------+----------
+ C/C=C=C=C/C      | 24
+ C/C=C=C=C\C      | 27
+ C\C=C=C=C\C      | 24
+ C(\C)=C=C=C/C    | 24
+ C(=C=C\C)=C/C    | 24
+ CC=C=C=CC        | 24 27 28
+ C/?C=C=C=C/C     | 24 28
+ C/C=C=C=C\?C     | 27 28
+ [H]/C(C)=C=C=C/C | 27
+ C/C=C=C=CC       | 24 27 28
+ C/C=C=C=C=C/C    | -
+(11 rows)
+
+-- the stereo of cumulated double bonds in recursive environments, also in those that have an environment
+select pattern, found(pattern)
+    from (values ('[$(OC(Cl)=[C@AL1]=C(C)F)]'), ('[$(OC(Cl)=[C@AL2]=C(C)F)]'), ('[$([$(OC(Cl)=[C@AL1]=C(C)F)])]'),
+            ('[$([N;$(OC(Cl)=[C@AL1]=C(C)F)]),$(OC(Cl)=[C@AL2]=C(C)F)]'), ('Cl[$(C(O)=[C@AL1]=C(C)F)]'),
+            ('[$(C/C=C=C=C/C)]'), ('[$(C/C=C=C=C\C)]'), ('[$(C(\C)=C=C=C/C)]=C')) as patterns (pattern);
+                         pattern                          | found 
+----------------------------------------------------------+-------
+ [$(OC(Cl)=[C@AL1]=C(C)F)]                                | 19 25
+ [$(OC(Cl)=[C@AL2]=C(C)F)]                                | 20
+ [$([$(OC(Cl)=[C@AL1]=C(C)F)])]                           | 19 25
+ [$([N;$(OC(Cl)=[C@AL1]=C(C)F)]),$(OC(Cl)=[C@AL2]=C(C)F)] | 20
+ Cl[$(C(O)=[C@AL1]=C(C)F)]                                | 20
+ [$(C/C=C=C=C/C)]                                         | 24
+ [$(C/C=C=C=C\C)]                                         | 27
+ [$(C(\C)=C=C=C/C)]=C                                     | 24
+(8 rows)
+
 -- a search that is not strict does not look at any of it
 select pattern, found(pattern, 'IGNORE')
     from (values ('C[C@H](N)C(O)=O'), ('C/C=C\C'), ('OC(Cl)=[C@AL1]=C(C)F'), ('C[C@H](N)')) as patterns (pattern);
@@ -578,14 +619,14 @@ CONTEXT:  SQL function "found" statement 1
 select found('F[P@](F)(F)(F)F');
 ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: the stereo of an atom of a SMARTS pattern is supported only as a tetrahedral one of an atom with three or four neighbours and as an allene-like one of an atom with two
 CONTEXT:  SQL function "found" statement 1
-select found('C/C=C=C=C/C');
-ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond that is not cumulated
-CONTEXT:  SQL function "found" statement 1
 select found('C1=CCCCCCC/1');
-ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond that is not cumulated
+ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond or of an odd number of cumulated double bonds (there just as a bond going up or down, also with a question mark), and not where it closes a ring
 CONTEXT:  SQL function "found" statement 1
-select found('[$(OC(Cl)=[C@AL1]=C(C)F)]');
-ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: an allene-like stereo of a SMARTS pattern is not supported in a recursive environment, nor in a pattern whose notation is not a common one
+select found('C/C=C=C=C1.C/1');
+ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond or of an odd number of cumulated double bonds (there just as a bond going up or down, also with a question mark), and not where it closes a ring
+CONTEXT:  SQL function "found" statement 1
+select found('C/C=C=C=C/,\C');
+ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond or of an odd number of cumulated double bonds (there just as a bond going up or down, also with a question mark), and not where it closes a ring
 CONTEXT:  SQL function "found" statement 1
 -- a molecule is tested by itself as well
 select name, has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS', stereo_mode => 'STRICT') as strict,

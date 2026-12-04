@@ -761,9 +761,9 @@ static inline void smarts_set_order(VF2State *restrict vf2state, const int16_t *
 
 /*
  * Finds when the matcher of a pattern can tell the configurations that the pattern asks about: a tetrahedral atom and
- * a double bond once they are mapped with their neighbours of the pattern, by the order in which the matcher maps the
- * atoms; an allene-like atom only with the whole pattern, as its neighbours are those of the ends of the cumulated
- * bonds of a molecule.
+ * a double bond (with the atoms at the ends of the bonds that it is cumulated with) once they are mapped with their
+ * neighbours of the pattern, by the order in which the matcher maps the atoms; an allene-like atom only with the whole
+ * pattern, as its neighbours are those of the ends of the cumulated bonds of a molecule.
  */
 static inline void smarts_set_stereo_order(VF2State *restrict vf2state, SmartsPattern *restrict pattern)
 {
@@ -794,6 +794,12 @@ static inline void smarts_set_stereo_order(VF2State *restrict vf2state, SmartsPa
         {
             if(positions[record->atoms[e]] > last)
                 last = positions[record->atoms[e]];
+
+            if(positions[record->ends[e]] > last)
+                last = positions[record->ends[e]];
+
+            if(positions[record->befores[e]] > last)
+                last = positions[record->befores[e]];
 
             if(record->carriers[e] >= 0 && positions[record->carriers[e]] > last)
                 last = positions[record->carriers[e]];
@@ -2102,13 +2108,16 @@ static inline int smarts_get_allene_configuration(const VF2State *restrict vf2st
 /*
  * The configuration that the bond of the molecule to which a double bond of a pattern is mapped has for the neighbours
  * by which the pattern tells it: SMARTS_UNSPECIFIED, BOND_STEREO_OPPOSITE or BOND_STEREO_TOGETHER. A molecule keeps it
- * for the neighbours of the lower indexes of the atoms of the bond, a hydrogen being the last neighbour.
+ * for the neighbours of the lower indexes of the atoms of the bond, a hydrogen being the last neighbour, and for the
+ * middle one of an odd number of cumulated double bonds likewise for the atoms at the ends of those.
  */
 static inline int smarts_get_bond_configuration(const VF2State *restrict vf2state, const SmartsStereoBond *restrict record)
 {
     const Molecule *restrict target = vf2state->target;
-    AtomIdx ends[2] = { vf2state->queryCore[record->atoms[0]], vf2state->queryCore[record->atoms[1]] };
-    uint8_t stereo = molecule_get_bond_stereo(target, molecule_get_bond(target, ends[0], ends[1]));
+    AtomIdx ends[2] = { vf2state->queryCore[record->ends[0]], vf2state->queryCore[record->ends[1]] };
+    AtomIdx befores[2] = { vf2state->queryCore[record->befores[0]], vf2state->queryCore[record->befores[1]] };
+    BondIdx bond = molecule_get_bond(target, vf2state->queryCore[record->atoms[0]], vf2state->queryCore[record->atoms[1]]);
+    uint8_t stereo = molecule_get_bond_stereo(target, bond);
 
     if(stereo != BOND_STEREO_OPPOSITE && stereo != BOND_STEREO_TOGETHER)
         return SMARTS_UNSPECIFIED;
@@ -2126,7 +2135,7 @@ static inline int smarts_get_bond_configuration(const VF2State *restrict vf2stat
             return SMARTS_UNSPECIFIED;
 
         for(int j = 0; j < size; j++)
-            if(list[j] != ends[1 - i])
+            if(list[j] != befores[i])
                 ligands[count++] = list[j];
 
         if(record->carriers[i] == SMARTS_HYDROGEN)
