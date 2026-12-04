@@ -82,8 +82,19 @@ public class SimilarStructureQuery extends Query
 
         ArrayList<Query> subqueries = new ArrayList<Query>(queryMolecule.tautomers.size());
 
+        /*
+         * The tautomers that differ only in what the fingerprint does not tell, like in their hydrogens or charges,
+         * have the same fingerprint, which is searched once.
+         */
+        Set<List<List<Integer>>> fingerprints = new HashSet<List<List<Integer>>>();
+
         for(IAtomContainer molecule : queryMolecule.tautomers)
-            subqueries.add(new SingleSimilarityQuery(molecule));
+        {
+            SingleSimilarityQuery single = new SingleSimilarityQuery(molecule);
+
+            if(fingerprints.add(single.fp))
+                subqueries.add(single);
+        }
 
         this.subquery = new DisjunctionMaxQuery(subqueries, 0);
     }
