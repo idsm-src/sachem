@@ -5,11 +5,35 @@ set search_path = public, sachem;
 
 -- the plans of the conditions: the identifiers alone come from the index, other columns from the table
 explain (costs off) select id from molecules where molfile @> substructure_query('c1ccccc1');
-explain (costs off) select id from molecules where molfile % similarity_query('c1ccccc1', 0.5);
+explain (costs off) select id from molecules where molfile % similarity_query('c1ccccc1', 0.3);
 explain (costs off) select id, molfile from molecules where molfile @> substructure_query('c1ccccc1');
 explain (costs off) select id from molecules where has_substructure(molfile, 'c1ccccc1');
-explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1', 0.5);
+explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1', 0.3);
 explain (costs off) select count(*) from molecules where has_substructure(molfile, 'c1ccccc1') and id > 100000;
+
+-- the planner takes the numbers of the rows that the conditions find from the index: of a substructure condition by
+-- the features of the query, of a similarity condition by a sample of the molecules
+create function estimated(query text) returns bigint language plpgsql as
+$$
+    declare
+        plan json;
+    begin
+        execute 'explain (format json) ' || query into plan;
+        return (plan -> 0 -> 'Plan' ->> 'Plan Rows')::bigint;
+    end
+$$;
+
+select threshold, found, estimated between found / 2 - 10 and found * 2 + 10 as estimated_so,
+        searched between found / 2 - 10 and found * 2 + 10 as searched_so
+    from (select threshold,
+            (select count(*) from molecules where molfile % similarity_query('c1ccccc1', threshold)) as found,
+            estimated(format('select id from molecules where molfile %% similarity_query(''c1ccccc1'', %s)',
+                    threshold)) as estimated,
+            estimated(format('select * from similarity_search(''molecules_index'', ''c1ccccc1'', %s)',
+                    threshold)) as searched
+        from (values (0.5::float4), (0.3), (0.2), (0.1)) as thresholds (threshold)) as estimates;
+
+drop function estimated;
 
 -- the identifiers that an index-only scan returns are those of the rows
 select count(*), sum(id::bigint) from molecules where molfile @> substructure_query('c1ccncc1');

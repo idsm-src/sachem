@@ -13,3 +13,12 @@
 -- version is searched without them and stays as it is, also when it gets new molecules; it has them once it is built
 -- anew (REINDEX).
 ALTER TYPE search_mode ADD VALUE 'SMARTS';
+
+
+-- The planner takes the selectivity of a similarity condition, and the number of the rows of a similarity search over
+-- an index of the access method, from the index, which estimates them by comparing a sample of its molecules with
+-- the query, when the query is known as it is planned.
+CREATE FUNCTION "similarity_selectivity"(internal, oid, internal, integer) RETURNS float8 AS 'MODULE_PATHNAME', 'sachem_similarity_selectivity' LANGUAGE C STABLE STRICT;
+
+ALTER OPERATOR % (text, similarity_query) SET (RESTRICT = "similarity_selectivity");
+ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) SUPPORT "search_support";

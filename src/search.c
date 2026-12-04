@@ -65,6 +65,7 @@ static jmethodID simsearchMethod;
 static jmethodID submatchMethod;
 static jmethodID simmatchMethod;
 static jmethodID subestimateMethod;
+static jmethodID simestimateMethod;
 static jmethodID similarityMethod;
 static jmethodID messagesMethod;
 static jmethodID commitMarksMethod;
@@ -215,6 +216,9 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     subestimateMethod = (*env)->GetMethodID(env, searcherClass, "subestimate", "([BLcz/iocb/sachem/molecule/SearchMode;Lcz/iocb/sachem/molecule/ChargeMode;Lcz/iocb/sachem/molecule/IsotopeMode;Lcz/iocb/sachem/molecule/RadicalMode;Lcz/iocb/sachem/molecule/StereoMode;Lcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;J)J");
+    java_check_exception(__func__);
+
+    simestimateMethod = (*env)->GetMethodID(env, searcherClass, "simestimate", "([BFILcz/iocb/sachem/molecule/AromaticityMode;Lcz/iocb/sachem/molecule/TautomerMode;)J");
     java_check_exception(__func__);
 
     similarityMethod = (*env)->GetStaticMethodID(env, searcherClass, "similarity", "([B[BILcz/iocb/sachem/molecule/AromaticityMode;)F");
@@ -967,6 +971,39 @@ jobject lucene_submatch(const char *molecule, size_t length, VarChar *query, Oid
 
     return subsearch(NULL, molecule, length, query, -1, false, search, charge, isotope, radical, stereo, aromaticity,
             tautomers, matchingLimit, SEARCH_KEYS, 0, 0);
+}
+
+
+/*
+ * Estimates the number of the molecules that a similarity query finds in an index, for the planner; negative when it
+ * cannot be told, like for a query that cannot be read.
+ */
+double lucene_simestimate(jobject lucene, VarChar *query, float4 threshold, int32 radius, Oid aromaticity, Oid tautomers)
+{
+    jbyteArray volatile queryArray = NULL;
+    jlong volatile estimate = -1;
+
+    PG_TRY();
+    {
+        queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
+
+        estimate = (*env)->CallLongMethod(env, lucene, simestimateMethod, queryArray, threshold, radius,
+                convert_enum_value(aromaticityModeTable, aromaticity),
+                convert_enum_value(tautomerModeTable, tautomers));
+
+        java_check_exception(__func__);
+
+        JavaDeleteRef(queryArray);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(queryArray);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return estimate;
 }
 
 

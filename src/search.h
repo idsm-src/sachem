@@ -70,6 +70,7 @@ bool lucene_result_matched(jobject handler);
 
 double lucene_subestimate(jobject lucene, VarChar *query, Oid search, Oid charge, Oid isotope, Oid radical, Oid stereo,
         Oid aromaticity, Oid tautomers, int64 matchingLimit);
+double lucene_simestimate(jobject lucene, VarChar *query, float4 threshold, int32 radius, Oid aromaticity, Oid tautomers);
 
 int64 lucene_result_covered(jobject handler);
 int64 *lucene_result_keys(jobject handler, const char *indexName, uint64 *count);

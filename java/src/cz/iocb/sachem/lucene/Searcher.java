@@ -92,6 +92,8 @@ public class Searcher
 
     private static String lastSubstructureKey = null;
     private static SubstructureQuery lastSubstructureQuery = null;
+    private static String lastSimilarityKey = null;
+    private static SimilarStructureQuery lastSimilarityQuery = null;
 
     /*
      * The searches hold the read lock, whereas opening another version and closing the reader of a version whose
@@ -579,14 +581,69 @@ public class Searcher
     }
 
 
+    /*
+     * The similarity query of the given arguments. The last one is kept, as the last substructure query is: the
+     * planner of the database asks for an estimate of a query right before the query is searched.
+     */
+    private static SimilarStructureQuery getSimilarityQuery(byte[] molecule, float threshold, int depth,
+            AromaticityMode aromaticityMode, TautomerMode tautomerMode)
+            throws IOException, CDKException, TimeoutException
+    {
+        String text = new String(molecule);
+        String key = threshold + " " + depth + " " + aromaticityMode + " " + tautomerMode + " " + text;
+
+        if(!key.equals(lastSimilarityKey))
+        {
+            lastSimilarityKey = null;
+            lastSimilarityQuery = new SimilarStructureQuery(Settings.similarityFieldName, text, threshold, depth,
+                    aromaticityMode, tautomerMode);
+            lastSimilarityKey = key;
+        }
+
+        return lastSimilarityQuery;
+    }
+
+
     public SearchResult simsearch(byte[] molecule, int n, boolean sort, float threshold, int depth,
             AromaticityMode aromaticityMode, TautomerMode tautomerMode, int output)
             throws IOException, CDKException, TimeoutException
     {
-        SimilarStructureQuery query = new SimilarStructureQuery(Settings.similarityFieldName, new String(molecule),
-                threshold, depth, aromaticityMode, tautomerMode);
+        SimilarStructureQuery query = getSimilarityQuery(molecule, threshold, depth, aromaticityMode, tautomerMode);
 
         return search(query, query.name, n, sort, output);
+    }
+
+
+    /*
+     * Estimates the number of the molecules that a similarity query finds in the index, for the planner of the
+     * database, by a sample of the molecules. Returns -1 when it cannot tell, like for a query that cannot be read,
+     * which the search itself reports then.
+     */
+    public long simestimate(byte[] molecule, float threshold, int depth, AromaticityMode aromaticityMode,
+            TautomerMode tautomerMode)
+    {
+        try
+        {
+            SimilarStructureQuery query = getSimilarityQuery(molecule, threshold, depth, aromaticityMode,
+                    tautomerMode);
+
+            lock.readLock().lock();
+
+            try
+            {
+                IndexSearcher index = getSearcher();
+
+                return Math.round(query.estimate(index) * index.getIndexReader().numDocs());
+            }
+            finally
+            {
+                lock.readLock().unlock();
+            }
+        }
+        catch(Exception e)
+        {
+            return -1;
+        }
     }
 
 

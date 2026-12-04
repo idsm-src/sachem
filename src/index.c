@@ -2814,55 +2814,168 @@ static double estimate_substructure(Relation index, VarChar *query, Oid search, 
 
 
 /*
- * Estimates the fraction of the rows of a table that a substructure query on the given column finds, by an index of
- * the access method on that column, as the planner has it for the table. Negative when it cannot be told. Like the
- * statistics of a column, the estimate is for those who may read the table.
+ * Estimates the number of the documents that a similarity query finds in an index, for the planner, as the number of
+ * those that a substructure query finds is estimated; the index compares a sample of its molecules with the query.
  */
-static double estimate_selectivity(PlannerInfo *root, Node *column, VarChar *query, Oid search, Oid charge, Oid isotope,
-        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+static double estimate_similarity(Relation index, VarChar *query, float4 threshold, int32 radius, Oid aromaticity,
+        Oid tautomers)
+{
+    static struct
+    {
+        Oid index;
+        uint64 generation;
+        Oid modes[2];
+        float4 threshold;
+        int32 radius;
+        Size length;
+        char *query;
+        double estimate;
+    }
+    last = { .index = InvalidOid };
+
+    SachemBatch *batch = find_batch(index);
+    SachemMetaPage meta;
+
+    if((batch != NULL && batch->count > 0) || !try_read_meta_page(index, &meta, NULL))
+        return -1;
+
+    Oid modes[2] = { aromaticity, tautomers };
+    Size length = VARSIZE(query) - VARHDRSZ;
+
+    if(last.index == RelationGetRelid(index) && last.generation == meta.generation && last.threshold == threshold &&
+            last.radius == radius && last.length == length && memcmp(last.modes, modes, sizeof(modes)) == 0 &&
+            memcmp(last.query, VARDATA(query), length) == 0)
+        return last.estimate;
+
+    char *path = get_directory_path(&meta);
+
+    if(!directory_exists(path))
+        return -1;
+
+    jobject lucene = lucene_open(get_directory_name(&meta), path, get_options(index).threads, true, meta.generation);
+    double estimate;
+
+    PG_TRY();
+    {
+        estimate = lucene_simestimate(lucene, query, threshold, radius, aromaticity, tautomers);
+    }
+    PG_FINALLY();
+    {
+        lucene_free(lucene);
+    }
+    PG_END_TRY();
+
+    last.index = InvalidOid;
+
+    if(last.query != NULL)
+        pfree(last.query);
+
+    last.query = (char *) MemoryContextAlloc(TopMemoryContext, Max(length, 1));
+    memcpy(last.query, VARDATA(query), length);
+    memcpy(last.modes, modes, sizeof(modes));
+
+    last.length = length;
+    last.threshold = threshold;
+    last.radius = radius;
+    last.generation = meta.generation;
+    last.estimate = estimate;
+    last.index = RelationGetRelid(index);
+
+    return estimate;
+}
+
+
+/*
+ * Finds an index of the access method on the given column of a table, as the planner has it for the table, by which
+ * the conditions on the column are estimated; InvalidOid when there is none. Like the statistics of a column, the
+ * estimates are for those who may read the table.
+ */
+static Oid find_estimating_index(PlannerInfo *root, Node *column, RelOptInfo **rel)
 {
     if(IsA(column, RelabelType))
         column = (Node *) ((RelabelType *) column)->arg;
 
     if(root == NULL || !IsA(column, Var) || ((Var *) column)->varlevelsup != 0)
-        return -1;
+        return InvalidOid;
 
     Var *var = (Var *) column;
 
     if(var->varno <= 0 || var->varno >= root->simple_rel_array_size || root->simple_rel_array[var->varno] == NULL)
-        return -1;
+        return InvalidOid;
 
-    RelOptInfo *rel = root->simple_rel_array[var->varno];
+    *rel = root->simple_rel_array[var->varno];
     RangeTblEntry *entry = planner_rt_fetch(var->varno, root);
 
     if(entry->rtekind != RTE_RELATION || pg_class_aclcheck(entry->relid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
-        return -1;
+        return InvalidOid;
 
     ListCell *cell;
 
-    foreach(cell, rel->indexlist)
+    foreach(cell, (*rel)->indexlist)
     {
         IndexOptInfo *info = (IndexOptInfo *) lfirst(cell);
 
-        if(info->amcostestimate != sachem_costestimate || info->hypothetical || info->indpred != NIL ||
-                info->indexkeys[0] != var->varattno)
-            continue;
-
-        lucene_search_init();
-
-        Relation index = index_open(info->indexoid, NoLock);
-        double estimate = estimate_substructure(index, query, search, charge, isotope, radical, stereo, aromaticity,
-                tautomers, matchingLimit);
-
-        index_close(index, NoLock);
-
-        if(estimate < 0)
-            return -1;
-
-        return Min(estimate / Max(Max(rel->tuples, estimate), 1), 1);
+        if(info->amcostestimate == sachem_costestimate && !info->hypothetical && info->indpred == NIL &&
+                info->indexkeys[0] == var->varattno)
+            return info->indexoid;
     }
 
-    return -1;
+    return InvalidOid;
+}
+
+
+/*
+ * Estimates the fraction of the rows of a table that a substructure query on the given column finds, by an index of
+ * the access method on that column. Negative when it cannot be told.
+ */
+static double estimate_selectivity(PlannerInfo *root, Node *column, VarChar *query, Oid search, Oid charge, Oid isotope,
+        Oid radical, Oid stereo, Oid aromaticity, Oid tautomers, int64 matchingLimit)
+{
+    RelOptInfo *rel = NULL;
+    Oid indexoid = find_estimating_index(root, column, &rel);
+
+    if(!OidIsValid(indexoid))
+        return -1;
+
+    lucene_search_init();
+
+    Relation index = index_open(indexoid, NoLock);
+    double estimate = estimate_substructure(index, query, search, charge, isotope, radical, stereo, aromaticity,
+            tautomers, matchingLimit);
+
+    index_close(index, NoLock);
+
+    if(estimate < 0)
+        return -1;
+
+    return Min(estimate / Max(Max(rel->tuples, estimate), 1), 1);
+}
+
+
+/*
+ * Estimates the fraction of the rows of a table that a similarity query on the given column finds, by an index of the
+ * access method on that column. Negative when it cannot be told.
+ */
+static double estimate_similarity_selectivity(PlannerInfo *root, Node *column, VarChar *query, float4 threshold,
+        int32 radius, Oid aromaticity, Oid tautomers)
+{
+    RelOptInfo *rel = NULL;
+    Oid indexoid = find_estimating_index(root, column, &rel);
+
+    if(!OidIsValid(indexoid))
+        return -1;
+
+    lucene_search_init();
+
+    Relation index = index_open(indexoid, NoLock);
+    double estimate = estimate_similarity(index, query, threshold, radius, aromaticity, tautomers);
+
+    index_close(index, NoLock);
+
+    if(estimate < 0)
+        return -1;
+
+    return Min(estimate / Max(Max(rel->tuples, estimate), 1), 1);
 }
 
 
@@ -2903,9 +3016,44 @@ Datum sachem_substructure_selectivity(PG_FUNCTION_ARGS)
 
 
 /*
- * The planner support function of substructure_search: the number of the rows that a call returns is estimated by the
- * index, when the call names an index of the access method and its arguments are known when it is planned. The planner
- * takes a thousand rows for a call otherwise, whatever the query is.
+ * The selectivity of the similarity operator, which the planner asks for a condition "column % query".
+ */
+PG_FUNCTION_INFO_V1(sachem_similarity_selectivity);
+Datum sachem_similarity_selectivity(PG_FUNCTION_ARGS)
+{
+    PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+    List *args = (List *) PG_GETARG_POINTER(2);
+    double selectivity = -1;
+
+    if(list_length(args) == 2 && IsA(lsecond(args), Const) && !((Const *) lsecond(args))->constisnull)
+    {
+        HeapTupleHeader query = DatumGetHeapTupleHeader(((Const *) lsecond(args))->constvalue);
+        Datum values[5];
+        bool known = true;
+
+        for(int i = 0; i < 5; i++)
+        {
+            bool isnull;
+            values[i] = GetAttributeByNum(query, i + 1, &isnull);
+
+            if(isnull)
+                known = false;
+        }
+
+        if(known)
+            selectivity = estimate_similarity_selectivity(root, (Node *) linitial(args), DatumGetVarCharP(values[0]),
+                    DatumGetFloat4(values[1]), DatumGetInt32(values[2]), DatumGetObjectId(values[3]),
+                    DatumGetObjectId(values[4]));
+    }
+
+    PG_RETURN_FLOAT8(selectivity >= 0 ? selectivity : PREDICATE_SELECTIVITY);
+}
+
+
+/*
+ * The planner support function of substructure_search and similarity_search: the number of the rows that a call
+ * returns is estimated by the index, when the call names an index of the access method and its arguments are known
+ * when it is planned. The planner takes a thousand rows for a call otherwise, whatever the query is.
  */
 PG_FUNCTION_INFO_V1(sachem_search_support);
 Datum sachem_search_support(PG_FUNCTION_ARGS)
@@ -2917,7 +3065,13 @@ Datum sachem_search_support(PG_FUNCTION_ARGS)
 
     SupportRequestRows *rows = (SupportRequestRows *) request;
 
-    if(!IsA(rows->node, FuncExpr) || list_length(((FuncExpr *) rows->node)->args) != 12)
+    if(!IsA(rows->node, FuncExpr))
+        PG_RETURN_POINTER(NULL);
+
+    /* a substructure search has twelve arguments, a similarity search eight */
+    int size = list_length(((FuncExpr *) rows->node)->args);
+
+    if(size != 12 && size != 8)
         PG_RETURN_POINTER(NULL);
 
     Datum values[12];
@@ -2941,17 +3095,23 @@ Datum sachem_search_support(PG_FUNCTION_ARGS)
     if(index == NULL)
         PG_RETURN_POINTER(NULL);
 
-    double estimate = estimate_substructure(index, DatumGetVarCharP(values[1]), DatumGetObjectId(values[2]),
-            DatumGetObjectId(values[3]), DatumGetObjectId(values[4]), DatumGetObjectId(values[5]),
-            DatumGetObjectId(values[6]), DatumGetObjectId(values[7]), DatumGetObjectId(values[8]),
-            DatumGetInt64(values[11]));
+    double estimate;
+
+    if(size == 12)
+        estimate = estimate_substructure(index, DatumGetVarCharP(values[1]), DatumGetObjectId(values[2]),
+                DatumGetObjectId(values[3]), DatumGetObjectId(values[4]), DatumGetObjectId(values[5]),
+                DatumGetObjectId(values[6]), DatumGetObjectId(values[7]), DatumGetObjectId(values[8]),
+                DatumGetInt64(values[11]));
+    else
+        estimate = estimate_similarity(index, DatumGetVarCharP(values[1]), DatumGetFloat4(values[2]),
+                DatumGetInt32(values[3]), DatumGetObjectId(values[4]), DatumGetObjectId(values[5]));
 
     relation_close(index, NoLock);
 
     if(estimate < 0)
         PG_RETURN_POINTER(NULL);
 
-    int32 topn = DatumGetInt32(values[9]);
+    int32 topn = DatumGetInt32(values[size == 12 ? 9 : 6]);
 
     if(topn >= 0)
         estimate = Min(estimate, topn);
@@ -3169,6 +3329,28 @@ Datum sachem_query_support(PG_FUNCTION_ARGS)
                         DatumGetVarCharP(values[1]), DatumGetObjectId(values[2]), DatumGetObjectId(values[3]),
                         DatumGetObjectId(values[4]), DatumGetObjectId(values[5]), DatumGetObjectId(values[6]),
                         DatumGetObjectId(values[7]), DatumGetObjectId(values[8]), DatumGetInt64(values[9]));
+        }
+
+        /* a call of is_similar on a column of a table, with the query and its arguments known */
+        if(!selectivity->is_join && name != NULL && strcmp(name, "is_similar") == 0 && list_length(selectivity->args) == 6)
+        {
+            Datum values[6];
+            bool known = true;
+
+            for(int i = 1; i < 6; i++)
+            {
+                Node *argument = (Node *) list_nth(selectivity->args, i);
+
+                if(IsA(argument, Const) && !((Const *) argument)->constisnull)
+                    values[i] = ((Const *) argument)->constvalue;
+                else
+                    known = false;
+            }
+
+            if(known)
+                estimate = estimate_similarity_selectivity(selectivity->root, (Node *) linitial(selectivity->args),
+                        DatumGetVarCharP(values[1]), DatumGetFloat4(values[2]), DatumGetInt32(values[3]),
+                        DatumGetObjectId(values[4]), DatumGetObjectId(values[5]));
         }
 
         selectivity->selectivity = estimate >= 0 ? estimate : PREDICATE_SELECTIVITY;

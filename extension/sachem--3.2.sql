@@ -286,11 +286,13 @@ CREATE FUNCTION "matches_substructure_query"(text, substructure_query) RETURNS b
 CREATE FUNCTION "matches_similarity_query"(text, similarity_query) RETURNS boolean AS 'MODULE_PATHNAME', 'sachem_matches_similarity_query' LANGUAGE C IMMUTABLE STRICT PARALLEL RESTRICTED COST 10000;
 
 -- The planner takes the selectivity of a substructure condition from the index of the column, when the query is known
--- as the condition is planned, and a small fraction otherwise.
+-- as the condition is planned, and a small fraction otherwise. So it takes that of a similarity condition, which the
+-- index estimates by comparing a sample of its molecules with the query.
 CREATE FUNCTION "substructure_selectivity"(internal, oid, internal, integer) RETURNS float8 AS 'MODULE_PATHNAME', 'sachem_substructure_selectivity' LANGUAGE C STABLE STRICT;
+CREATE FUNCTION "similarity_selectivity"(internal, oid, internal, integer) RETURNS float8 AS 'MODULE_PATHNAME', 'sachem_similarity_selectivity' LANGUAGE C STABLE STRICT;
 
 CREATE OPERATOR @> (LEFTARG = text, RIGHTARG = substructure_query, FUNCTION = "matches_substructure_query", RESTRICT = "substructure_selectivity", JOIN = contjoinsel);
-CREATE OPERATOR % (LEFTARG = text, RIGHTARG = similarity_query, FUNCTION = "matches_similarity_query", RESTRICT = contsel, JOIN = contjoinsel);
+CREATE OPERATOR % (LEFTARG = text, RIGHTARG = similarity_query, FUNCTION = "matches_similarity_query", RESTRICT = "similarity_selectivity", JOIN = contjoinsel);
 
 CREATE OPERATOR CLASS molfile_ops DEFAULT FOR TYPE text USING sachem AS
     OPERATOR 1 @> (text, substructure_query),
@@ -315,9 +317,10 @@ CREATE FUNCTION "is_similar"(molecule text, query varchar, threshold float4 = 0.
 -- rows. Like the search functions, it requires the privilege to read the table.
 CREATE FUNCTION "index_messages"(varchar) RETURNS TABLE (compound int, address tid, message varchar) AS 'MODULE_PATHNAME', 'sachem_index_messages' LANGUAGE C STABLE STRICT PARALLEL RESTRICTED;
 
--- The planner takes a thousand rows for every call of a search function. For substructure_search over an index of the
--- access method, the support function estimates the rows by the index, when the arguments of the call are known as the
--- query is planned.
+-- The planner takes a thousand rows for every call of a search function. For substructure_search and similarity_search
+-- over an index of the access method, the support function estimates the rows by the index, when the arguments of the
+-- call are known as the query is planned.
 CREATE FUNCTION "search_support"(internal) RETURNS internal AS 'MODULE_PATHNAME', 'sachem_search_support' LANGUAGE C STRICT;
 
 ALTER FUNCTION "substructure_search"(varchar, varchar, search_mode, charge_mode, isotope_mode, radical_mode, stereo_mode, aromaticity_mode, tautomer_mode, int, boolean, bigint) SUPPORT "search_support";
+ALTER FUNCTION "similarity_search"(varchar, varchar, float4, int, aromaticity_mode, tautomer_mode, int, boolean) SUPPORT "search_support";

@@ -60,7 +60,11 @@ public class SimilarStructureQuery extends Query
     private final float threshold;
     private final int similarityRadius;
     private final Query subquery;
+    private final List<SingleSimilarityQuery> singles = new ArrayList<SingleSimilarityQuery>();
     final String name;
+
+    /* the number of the molecules of an index that an estimate compares with the query */
+    private static final int sampleSize = 2000;
 
 
     public SimilarStructureQuery(String field, String query, float threshold, int similarityRadius,
@@ -93,10 +97,63 @@ public class SimilarStructureQuery extends Query
             SingleSimilarityQuery single = new SingleSimilarityQuery(molecule);
 
             if(fingerprints.add(single.fp))
+            {
                 subqueries.add(single);
+                singles.add(single);
+            }
         }
 
         this.subquery = new DisjunctionMaxQuery(subqueries, 0);
+    }
+
+
+    /*
+     * Estimates the fraction of the molecules of an index that the query finds, by a sample of them: molecules of
+     * the largest segment taken at even distances are compared with the query as a search compares them. A query that
+     * finds none of them is taken to find half a molecule of so many, so the least estimate is as fine as the sample
+     * is large.
+     */
+    public double estimate(IndexSearcher searcher) throws IOException
+    {
+        LeafReaderContext sample = null;
+
+        for(LeafReaderContext context : searcher.getIndexReader().leaves())
+            if(sample == null || context.reader().maxDoc() > sample.reader().maxDoc())
+                sample = context;
+
+        if(sample == null)
+            return 0;
+
+        BinaryDocValues values = DocValues.getBinary(sample.reader(), field);
+        int limit = sample.reader().maxDoc();
+        int step = Math.max(limit / sampleSize, 1);
+        int compared = 0;
+        int found = 0;
+
+        for(int doc = step / 2; doc < limit; doc += step)
+        {
+            /* a document of a molecule that could not be indexed has no fingerprint */
+            if(!values.advanceExact(doc))
+                continue;
+
+            BytesRef data = values.binaryValue();
+
+            compared++;
+
+            for(SingleSimilarityQuery single : singles)
+            {
+                if(single.getSimilarity(data) >= threshold)
+                {
+                    found++;
+                    break;
+                }
+            }
+        }
+
+        if(compared == 0)
+            return 0;
+
+        return Math.max(found, 0.5) / compared;
     }
 
 
@@ -160,6 +217,52 @@ public class SimilarStructureQuery extends Query
 
             this.fp = IOCBFingerprint.getSimilarityFingerprint(molecule, similarityRadius);
             this.fpSize = fp.stream().map(i -> i.size()).reduce(0, Integer::sum);
+        }
+
+
+        /*
+         * The similarity of the query and a molecule of an index, given by the fingerprint that the index keeps for
+         * it: the bits of the fingerprints of the two that they share, of the bits that either has, by the radii
+         * of the fingerprint of the query.
+         */
+        float getSimilarity(BytesRef data)
+        {
+            int offset = data.offset;
+            int dbSize = 0;
+            int shared = 0;
+
+            for(List<Integer> iteration : fp)
+            {
+                int size = 0;
+
+                for(int b = 0; b < Integer.BYTES; b++)
+                    size |= Byte.toUnsignedInt(data.bytes[offset + b]) << (b * 8);
+
+                for(int idx = 0, i = 1; i <= size; i++)
+                {
+                    int value = 0;
+
+                    for(int b = 0; b < 4; b++)
+                        value |= Byte.toUnsignedInt(data.bytes[offset + i * Integer.BYTES + b]) << (b * 8);
+
+                    while(idx < iteration.size() && iteration.get(idx) < value)
+                        idx++;
+
+                    if(idx == iteration.size())
+                        break;
+
+                    if(iteration.get(idx) == value)
+                    {
+                        shared++;
+                        idx++;
+                    }
+                }
+
+                offset += (size + 1) * Integer.BYTES;
+                dbSize += size;
+            }
+
+            return shared / (float) (fpSize + dbSize - shared);
         }
 
 
@@ -355,45 +458,8 @@ public class SimilarStructureQuery extends Query
                         throw new QueryCancelException();
 
                     molDocValue.advanceExact(docID);
-                    BytesRef data = molDocValue.binaryValue();
 
-                    int offset = data.offset;
-                    int dbSize = 0;
-                    int shared = 0;
-
-                    for(List<Integer> iteration : fp)
-                    {
-                        int size = 0;
-
-                        for(int b = 0; b < Integer.BYTES; b++)
-                            size |= Byte.toUnsignedInt(data.bytes[offset + b]) << (b * 8);
-
-                        for(int idx = 0, i = 1; i <= size; i++)
-                        {
-                            int value = 0;
-
-                            for(int b = 0; b < 4; b++)
-                                value |= Byte.toUnsignedInt(data.bytes[offset + i * Integer.BYTES + b]) << (b * 8);
-
-                            while(idx < iteration.size() && iteration.get(idx) < value)
-                                idx++;
-
-                            if(idx == iteration.size())
-                                break;
-
-                            if(iteration.get(idx) == value)
-                            {
-                                shared++;
-                                idx++;
-                            }
-                        }
-
-                        offset += (size + 1) * Integer.BYTES;
-                        dbSize += size;
-                    }
-
-
-                    float similarity = shared / (float) (fpSize + dbSize - shared);
+                    float similarity = getSimilarity(molDocValue.binaryValue());
 
                     if(similarity < threshold)
                         return false;

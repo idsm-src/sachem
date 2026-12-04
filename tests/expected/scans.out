@@ -10,11 +10,11 @@ explain (costs off) select id from molecules where molfile @> substructure_query
    Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
 (2 rows)
 
-explain (costs off) select id from molecules where molfile % similarity_query('c1ccccc1', 0.5);
+explain (costs off) select id from molecules where molfile % similarity_query('c1ccccc1', 0.3);
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
  Index Only Scan using molecules_index on molecules
-   Index Cond: (molfile % '(c1ccccc1,0.5,1,AUTO,IGNORE)'::similarity_query)
+   Index Cond: (molfile % '(c1ccccc1,0.3,1,AUTO,IGNORE)'::similarity_query)
 (2 rows)
 
 explain (costs off) select id, molfile from molecules where molfile @> substructure_query('c1ccccc1');
@@ -31,11 +31,11 @@ explain (costs off) select id from molecules where has_substructure(molfile, 'c1
    Index Cond: (molfile @> '(c1ccccc1,SUBSTRUCTURE,DEFAULT_AS_ANY,IGNORE,IGNORE,IGNORE,AUTO,IGNORE,0)'::substructure_query)
 (2 rows)
 
-explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1', 0.5);
+explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1', 0.3);
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
  Index Only Scan using molecules_index on molecules
-   Index Cond: (molfile % '(c1ccccc1,0.5,1,AUTO,IGNORE)'::similarity_query)
+   Index Cond: (molfile % '(c1ccccc1,0.3,1,AUTO,IGNORE)'::similarity_query)
 (2 rows)
 
 explain (costs off) select count(*) from molecules where has_substructure(molfile, 'c1ccccc1') and id > 100000;
@@ -47,6 +47,35 @@ explain (costs off) select count(*) from molecules where has_substructure(molfil
          Filter: (id > 100000)
 (4 rows)
 
+-- the planner takes the numbers of the rows that the conditions find from the index: of a substructure condition by
+-- the features of the query, of a similarity condition by a sample of the molecules
+create function estimated(query text) returns bigint language plpgsql as
+$$
+    declare
+        plan json;
+    begin
+        execute 'explain (format json) ' || query into plan;
+        return (plan -> 0 -> 'Plan' ->> 'Plan Rows')::bigint;
+    end
+$$;
+select threshold, found, estimated between found / 2 - 10 and found * 2 + 10 as estimated_so,
+        searched between found / 2 - 10 and found * 2 + 10 as searched_so
+    from (select threshold,
+            (select count(*) from molecules where molfile % similarity_query('c1ccccc1', threshold)) as found,
+            estimated(format('select id from molecules where molfile %% similarity_query(''c1ccccc1'', %s)',
+                    threshold)) as estimated,
+            estimated(format('select * from similarity_search(''molecules_index'', ''c1ccccc1'', %s)',
+                    threshold)) as searched
+        from (values (0.5::float4), (0.3), (0.2), (0.1)) as thresholds (threshold)) as estimates;
+ threshold | found | estimated_so | searched_so 
+-----------+-------+--------------+-------------
+       0.5 |     0 | t            | t
+       0.3 |   102 | t            | t
+       0.2 |   970 | t            | t
+       0.1 |  1924 | t            | t
+(4 rows)
+
+drop function estimated;
 -- the identifiers that an index-only scan returns are those of the rows
 select count(*), sum(id::bigint) from molecules where molfile @> substructure_query('c1ccncc1');
  count |     sum     
