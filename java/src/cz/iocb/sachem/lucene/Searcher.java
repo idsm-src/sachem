@@ -97,6 +97,9 @@ public class Searcher
      * The searches hold the read lock, whereas opening another version and closing the reader of a version whose
      * directory was deleted (by the watcher thread) hold the write lock, so that no reader is closed under a search.
      */
+    /* the least number of the molecules of a part of a segment that is searched by a task of its own */
+    private static final int partSize = 25000;
+
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
     private Path path;
@@ -167,7 +170,8 @@ public class Searcher
                 if(newThreadCount > 1)
                     newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
 
-                IndexSearcher newSearcher = createSearcher(DirectoryReader.open(newFolder), newExecutor);
+                IndexSearcher newSearcher = createSearcher(DirectoryReader.open(newFolder), newExecutor,
+                        newThreadCount);
 
                 folder = newFolder;
                 executor = newExecutor;
@@ -195,7 +199,7 @@ public class Searcher
     }
 
 
-    private static IndexSearcher createSearcher(DirectoryReader reader, ExecutorService executor)
+    private static IndexSearcher createSearcher(DirectoryReader reader, ExecutorService executor, int threads)
     {
         IndexSearcher searcher = new IndexSearcher(reader, executor)
         {
@@ -203,11 +207,25 @@ public class Searcher
              * Every segment is searched by a task of its own. By default, segments of up to 250000 molecules are
              * joined into one task, by which an index of smaller segments is searched by fewer threads than it has
              * segments and threads.
+             *
+             * A segment that has more molecules than a thread would have, were the molecules of the index shared
+             * out among the threads evenly, is searched in parts of no more molecules than that, each by a task of
+             * its own: so an index of fewer segments than threads, or one with a segment much larger than the
+             * others, is searched by all the threads as well. A part is not made smaller than partSize, as every
+             * task looks the features of the query up in its segment for itself.
              */
             @Override
             protected LeafSlice[] slices(List<LeafReaderContext> leaves)
             {
-                return slices(leaves, Integer.MAX_VALUE, 1, false);
+                long molecules = 0;
+
+                for(LeafReaderContext leaf : leaves)
+                    molecules += leaf.reader().maxDoc();
+
+                if(threads <= 1 || molecules <= partSize)
+                    return slices(leaves, Integer.MAX_VALUE, 1, false);
+
+                return slices(leaves, (int) Math.max((molecules + threads - 1) / threads, partSize), 1, true);
             }
         };
 
@@ -228,7 +246,7 @@ public class Searcher
 
         if(changed != null)
         {
-            searcher = createSearcher(changed, executor);
+            searcher = createSearcher(changed, executor, threadCount);
             reader.close();
         }
 
@@ -595,7 +613,7 @@ public class Searcher
 
             try(DirectoryReader reader = DirectoryReader.open(memory))
             {
-                return createSearcher(reader, null).search(query,
+                return createSearcher(reader, null, 0).search(query,
                         new ResultCollectorManager(name, Settings.idFieldName, null));
             }
         }
