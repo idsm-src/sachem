@@ -495,9 +495,10 @@ public class MoleculeCreator
     /*
      * A molfile with query bonds is read into a QueryAtomContainer, whose atoms and bonds have no index, which the
      * kekulization and the aromaticity perception of CDK need, and whose query bonds have no order. Both therefore work
-     * on a container of the atoms and the bonds of a molecule in which a single bond stands for each query bond, so that
-     * its atoms keep their valence. The container refers to the same atoms and other bonds, so what the kekulization and
-     * the perception set holds for the molecule, whose rings are aromatic then also when it has a query bond.
+     * on a container of the atoms and the bonds of a molecule in which a single bond stands for each query bond, so
+     * that its atoms keep their valence. The container refers to the same atoms and other bonds, so what the
+     * kekulization and the perception set holds for the molecule, whose rings are aromatic then also when it has a
+     * query bond.
      */
     private static IAtomContainer withPlainBonds(IAtomContainer molecule)
     {
@@ -547,26 +548,98 @@ public class MoleculeCreator
     }
 
 
+    /*
+     * Gives the aromatic bonds that have no order, as a molfile or SMILES gives them, the orders of a Kekule
+     * structure. The kekulization of CDK takes every bond between two atoms that still need a double bond for one
+     * that may become double, so a single bond between two aromatic rings, like the two of biphenylene, could come out
+     * as a double bond, depending on the order of the bonds. It is therefore given the bonds without an order alone:
+     * the other bonds of their atoms are counted as hydrogens, which leaves the valences of the atoms as they are. A
+     * molecule that has no such structure keeps its bonds without orders.
+     */
     private static void kekulize(IAtomContainer molecule)
     {
-        List<IBond> unset = new LinkedList<IBond>();
+        List<IBond> unset = new ArrayList<IBond>();
 
         for(IBond bond : molecule.bonds())
             if(bond.getOrder() == Order.UNSET && bond.isAromatic())
                 unset.add(bond);
 
-        if(!unset.isEmpty())
+        if(unset.isEmpty())
+            return;
+
+
+        /* what the bonds that keep their orders add to the valences of their atoms, as the kekulization counts them */
+        int[] valences = new int[molecule.getAtomCount()];
+        boolean[] excluded = new boolean[molecule.getAtomCount()];
+
+        for(IBond bond : molecule.bonds())
         {
-            try
+            if(bond.getOrder() == Order.UNSET && bond.isAromatic())
+                continue;
+
+            int order = bond.getOrder() != null ? bond.getOrder().numeric() : 1;
+
+            for(IAtom atom : new IAtom[] { bond.getBegin(), bond.getEnd() })
             {
-                Kekulization.kekulize(molecule);
-            }
-            catch(CDKException e)
-            {
-                for(IBond bond : unset)
-                    bond.setOrder(Order.UNSET);
+                int index = molecule.indexOf(atom);
+
+                valences[index] += order == 2 ? 2 : 1;
+
+                /* an atom of a triple bond gets no double bond */
+                if(order > 2)
+                    excluded[index] = true;
             }
         }
+
+
+        IAtomContainer container = new AtomContainer();
+        int[] positions = new int[molecule.getAtomCount()];
+        Arrays.fill(positions, -1);
+
+        for(IBond bond : unset)
+        {
+            for(IAtom atom : new IAtom[] { bond.getBegin(), bond.getEnd() })
+            {
+                int index = molecule.indexOf(atom);
+
+                if(positions[index] >= 0)
+                    continue;
+
+                Integer hydrogens = atom.getImplicitHydrogenCount();
+                IAtom copy = container.getBuilder().newInstance(IAtom.class);
+
+                copy.setAtomicNumber(atom.getAtomicNumber());
+                copy.setFormalCharge(atom.getFormalCharge());
+                copy.setImplicitHydrogenCount(hydrogens != null ? Integer.valueOf(hydrogens + valences[index]) : null);
+                copy.setIsAromatic(atom.isAromatic() && !excluded[index]);
+
+                positions[index] = container.getAtomCount();
+                container.addAtom(copy);
+            }
+        }
+
+        for(IBond bond : unset)
+        {
+            IBond copy = container.getBuilder().newInstance(IBond.class,
+                    container.getAtom(positions[molecule.indexOf(bond.getBegin())]),
+                    container.getAtom(positions[molecule.indexOf(bond.getEnd())]), Order.UNSET);
+
+            copy.setIsAromatic(true);
+            container.addBond(copy);
+        }
+
+
+        try
+        {
+            Kekulization.kekulize(container);
+        }
+        catch(CDKException e)
+        {
+            return;
+        }
+
+        for(int i = 0; i < unset.size(); i++)
+            unset.get(i).setOrder(container.getBond(i).getOrder());
     }
 
 
