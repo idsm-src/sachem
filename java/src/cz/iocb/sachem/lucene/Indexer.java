@@ -134,6 +134,12 @@ public class Indexer
     private FieldType similarityType;
 
     /*
+     * Whether the documents get the size of their substructure fingerprint as a point of the field. Nothing reads
+     * it, so an index that is built now is without it; an index whose documents have it gets it for its new ones.
+     */
+    private boolean substructureSized;
+
+    /*
      * A molecule is indexed by one of the threads from its molfile to its document in the index: the thread that
      * gives the molecules only queues them, so an index is built by as many processors as the machine has.
      *
@@ -326,12 +332,14 @@ public class Indexer
     /*
      * An index keeps how a field is indexed, and refuses documents indexing it another way. An index made by a version
      * that indexed the fingerprints as text fields is therefore extended by such fields; it gets the fields without
-     * the frequencies, the positions and the norms once it is built anew.
+     * the frequencies, the positions and the norms once it is built anew. So it is with the sizes of the
+     * substructure fingerprints, which the documents of an older version have as points.
      */
     private void selectFingerprintTypes() throws IOException
     {
         substructureType = fingerprintType;
         similarityType = fingerprintType;
+        substructureSized = false;
 
         if(!DirectoryReader.indexExists(folder))
             return;
@@ -340,8 +348,11 @@ public class Indexer
         {
             FieldInfos infos = FieldInfos.getMergedFieldInfos(reader);
 
-            substructureType = getFingerprintType(infos.fieldInfo(Settings.substructureFieldName));
+            FieldInfo substructure = infos.fieldInfo(Settings.substructureFieldName);
+
+            substructureType = getFingerprintType(substructure);
             similarityType = getFingerprintType(infos.fieldInfo(Settings.similarityFieldName));
+            substructureSized = substructure != null && substructure.getPointDimensionCount() > 0;
         }
     }
 
@@ -653,7 +664,10 @@ public class Indexer
         int[] subFp = IOCBFingerprint.getSubstructureFingerprint(molecule);
 
         document.add(new BinaryDocValuesField(Settings.substructureFieldName, new BytesRef(binary)));
-        document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
+
+        if(substructureSized)
+            document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
+
         document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
 
         /*
