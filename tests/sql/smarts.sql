@@ -1,6 +1,7 @@
 --
 -- Searches for SMARTS patterns: what the conditions of the atoms and the bonds of a pattern mean, on a few molecules
--- made for it, and that the search functions over both kinds of indexes and the operator find the same compounds.
+-- made for it, the stereo included, and that the search functions over both kinds of indexes and the operator find the
+-- same compounds.
 --
 set search_path = public, sachem;
 
@@ -91,9 +92,10 @@ select pattern, found(pattern)
     from (values ('[Na+].[O-]'), ('([Na+]).([O-])'), ('([Na+].[O-])'), ('(C).(C)'), ('(C.C)'), ('(O).(O)'), ('O.O'))
         as patterns (pattern);
 
--- the stereo of a pattern is not looked at
-select pattern, found(pattern)
-    from (values ('C[C@H](N)C(O)=O'), ('C[C@@H](N)C(O)=O'), ('CC(N)C(O)=O')) as patterns (pattern);
+-- the stereo of a pattern is looked at only in a strict search
+select pattern, found(pattern), found(pattern, 'STRICT') as strict
+    from (values ('C[C@H](N)C(O)=O'), ('C[C@@H](N)C(O)=O'), ('C[C@@?H](N)C(O)=O'), ('CC(N)C(O)=O'))
+        as patterns (pattern);
 
 -- what is not supported, or no pattern
 select found('C((');
@@ -101,8 +103,6 @@ select found('[^2]');
 select found('[2H]O');
 select found('[H][H]');
 select found('C>>N');
-select found('C[C@H](N)C(O)=O', stereo => 'STRICT');
-select found('CC(N)C(O)=O', stereo => 'STRICT');
 select found('NC=O', tautomer => 'INCHI');
 
 -- a molecule is tested by itself as well, without an index, and the function over the index gives what the operator
@@ -132,5 +132,167 @@ select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f 
             from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS')) o
     order by p.id;
 
+-- and likewise with the stereo of the patterns looked at
+select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+    from (values (1, 'N[C@@H](C)C(=O)O'), (2, 'N[C@H](C)C(=O)O'), (3, 'N[C@@?H](C)C(=O)O'), (4, 'NC(C)C(=O)O'),
+                (5, 'C[C@H](O)C'), (6, 'c[C@H](C)N'), (7, 'C/C=C/C'), (8, 'C/C=C\C'), (9, 'C/C=C/?C'), (10, 'CC=CC'),
+                (11, '[#6]/[#6]=[#6]/[#6]=O'), (12, 'C[S@](=O)C'), (13, '[C@@]1(C)(O)CCCC1'),
+                (14, '[$([C@@H](O)(C)C)]'))
+            as p (id, pattern),
+        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
+            from substructure_search('molecules_config', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
+                'STRICT')) f,
+        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
+            from substructure_search('molecules_index', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
+                'STRICT')) i,
+        lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
+            from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS', stereo_mode => 'STRICT')) o
+    order by p.id;
+
 drop function found;
 drop table shapes;
+
+
+--
+-- The stereo of the patterns, in strict searches: the molecules have an atom or a bond in both configurations and
+-- without any.
+--
+create table configurations (id int primary key, name varchar not null, molecule text not null);
+
+insert into configurations values
+    (1, 'L-alanine', 'C[C@H](N)C(O)=O'),
+    (2, 'D-alanine', 'C[C@@H](N)C(O)=O'),
+    (3, 'alanine', 'CC(N)C(O)=O'),
+    (4, 'bromochlorofluoroiodomethane', 'F[C@](Cl)(Br)I'),
+    (5, 'its mirror image', 'F[C@@](Cl)(Br)I'),
+    (6, 'the same without stereo', 'FC(Cl)(Br)I'),
+    (7, 'ethyl methyl sulfoxide', 'C[S@](=O)CC'),
+    (8, 'its mirror image', 'C[S@@](=O)CC'),
+    (9, 'trans-1,2-dimethylcyclohexane', 'C[C@H]1CCCC[C@@H]1C'),
+    (10, 'cis-1,2-dimethylcyclohexane', 'C[C@H]1CCCC[C@H]1C'),
+    (11, '(E)-but-2-ene', 'C/C=C/C'),
+    (12, '(Z)-but-2-ene', 'C/C=C\C'),
+    (13, 'but-2-ene', 'CC=CC'),
+    (14, '(E)-1-chloro-2-fluoroethene', 'F/C=C/Cl'),
+    (15, '(Z)-1-chloro-2-fluoroethene', 'F/C=C\Cl'),
+    (16, '(E)-acetaldoxime', 'C/C=N/O'),
+    (17, '(Z)-acetaldoxime', 'C/C=N\O'),
+    (18, '(2E,4Z)-hexa-2,4-diene', 'C/C=C/C=C\C'),
+    (19, 'an allene', 'OC(Cl)=[C@]=C(C)F'),
+    (20, 'its mirror image', 'OC(Cl)=[C@@]=C(C)F'),
+    (21, 'the same without stereo', 'OC(Cl)=C=C(C)F'),
+    (22, '1-chlorobuta-1,2-diene', 'CC=[C@]=CCl'),
+    (23, 'its mirror image', 'CC=[C@@]=CCl'),
+    (24, '(E)-hexa-2,3,4-triene', 'C/C=C=C=C/C');
+
+-- allenes given by the places of their atoms in space: the neighbours of one end of the cumulated double bonds lie in
+-- the plane xy, those of the other end in the plane xz; the second one has an end in a ring
+insert into configurations values (25, 'an allene in space', $$
+  test
+
+  7  6  0  0  0  0  0  0  0  0999 V2000
+   -1.3000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.3000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+   -2.0000    1.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0
+   -2.0000   -1.0000    0.0000 Cl  0  0  0  0  0  0  0  0  0  0  0  0
+    2.0000    0.0000    1.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.0000    0.0000   -1.0000 F   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  2  0
+  2  3  2  0
+  1  4  1  0
+  1  5  1  0
+  3  6  1  0
+  3  7  1  0
+M  END
+$$);
+insert into configurations values (26, 'an allene with a ring in space', $$
+  test
+
+  8  8  0  0  0  0  0  0  0  0999 V2000
+   -1.3000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.3000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+   -2.0000    1.0000    0.0000 F   0  0  0  0  0  0  0  0  0  0  0  0
+   -2.0000   -1.0000    0.0000 Cl  0  0  0  0  0  0  0  0  0  0  0  0
+    2.0000    0.0000    0.7500 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.0000    0.0000   -0.7500 C   0  0  0  0  0  0  0  0  0  0  0  0
+    2.9000    0.0000   -1.6000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  2  0
+  2  3  2  0
+  1  4  1  0
+  1  5  1  0
+  3  6  1  0
+  3  7  1  0
+  6  7  1  0
+  7  8  1  0
+M  END
+$$);
+
+create index configurations_index on configurations using sachem (molecule) include (id);
+
+create function found(pattern varchar, stereo stereo_mode = 'STRICT') returns varchar language sql as
+$$
+    select coalesce(string_agg(id::text, ' ' order by id), '-') from configurations
+        where molecule operator(sachem.@>) sachem.substructure_query(pattern, 'SMARTS', stereo_mode => stereo);
+$$;
+
+-- atoms with four neighbours, of which a hydrogen or a lone pair need not be written; the neighbours are taken in the
+-- order in which the pattern has them
+select pattern, found(pattern)
+    from (values ('C[C@H](N)C(O)=O'), ('C[C@@H](N)C(O)=O'), ('N[C@@H](C)C(O)=O'), ('[C@@H](C)(N)C(O)=O'),
+            ('C[C@](N)C(O)=O'), ('C[C@]([H])(N)C(O)=O'), ('[H][C@](C)(N)C(O)=O'), ('C[C@TH1H](N)C(O)=O'),
+            ('C[C@TH2H](N)C(O)=O'), ('CC(N)C(O)=O'), ('F[C@](Cl)(Br)I'), ('Cl[C@](F)(Br)I'), ('F[C@](Cl)Br'),
+            ('F[C@](Cl)I'), ('[C@](Cl)(Br)I'), ('C[S@](=O)CC'), ('O=[S@](C)CC'), ('C[C@H]1CCCC[C@@H]1C'),
+            ('C[C@@H]1CCCC[C@H]1C'), ('C[C@H]1CCCC[C@H]1C'), ('C[C@@H]1CCCC[C@@H]1C'), ('C[C@H]1CCCCC1C'))
+        as patterns (pattern);
+
+-- a configuration or none, not a configuration, either configuration, and the configuration of an atom of a recursive
+-- environment
+select pattern, found(pattern)
+    from (values ('C[C@?H](N)C(O)=O'), ('C[C@@?H](N)C(O)=O'), ('C[C;!@;H1](N)C(O)=O'), ('C[C;@,@@;H1](N)C(O)=O'),
+            ('C[C;!@;!@@;H1](N)C(O)=O'), ('F[C@?](Cl)(Br)I'), ('F[C@,Si@@](Cl)(Br)I'), ('F[$([C@](Cl)(Br)I)]'),
+            ('[$([C@](F)(Cl)(Br)I)]'), ('C[S@?](=O)CC')) as patterns (pattern);
+
+-- double bonds: the directions of the bonds at a double bond say on which sides of it the neighbours are
+select pattern, found(pattern)
+    from (values ('C/C=C/C'), ('C/C=C\C'), ('C(/C)=C/C'), ('C(\C)=C/C'), ('CC=CC'), ('C/?C=C/C'), ('C/C=C\?C'),
+            ('C/C=C!/C'), ('C/C=C!/!\C'), ('C/C=C/,\C'), ('F/C=C/Cl'), ('Cl\C=C\F'), ('F/C=C\Cl'),
+            ('[H]/C(F)=C/Cl'), ('[H]/C(F)=C(/[H])Cl'), ('F/C=C'), ('C/C=N/O'), ('C/C=N\O'), ('C/C=C/C=C\C'),
+            ('C/C=C\C=C\C'), ('C/C=C/C=C/C'), ('[$(C/C=C\C)]C')) as patterns (pattern);
+
+-- allenes: the neighbours of the ends of the cumulated double bonds are taken end by end
+select pattern, found(pattern)
+    from (values ('OC(Cl)=[C@AL1]=C(C)F'), ('OC(Cl)=[C@AL2]=C(C)F'), ('OC(Cl)=[C@]=C(C)F'), ('OC(Cl)=[C@@]=C(C)F'),
+            ('ClC(O)=[C@AL1]=C(C)F'), ('ClC(O)=[C@AL2]=C(F)C'), ('FC(C)=[C@AL1]=C(O)Cl'), ('OC(=[C@AL1]=C(C)F)Cl'),
+            ('OC(Cl)=[C@?]=C(C)F'), ('OC(Cl)=[C;!@AL1]=C(C)F'), ('OC(Cl)=C=C(C)F'), ('OC=[C@AL1]=C(C)F'),
+            ('ClC=[C@AL1]=C(C)F'), ('C=[C@AL1]=C(C)F'), ('CC=[C@AL1]=CCl'), ('C(C)=[C@AL1]=CCl'),
+            ('[H]C(C)=[C@AL1]=C([H])Cl'), ('CC([H])=[C@AL1]=C([H])Cl')) as patterns (pattern);
+
+-- a neighbour that closes a ring with an end comes where the ring closure is written
+select pattern, found(pattern)
+    from (values ('FC(Cl)=[C@AL1]=C1CC1C'), ('FC(Cl)=[C@AL2]=C1CC1C'), ('CC1CC1=[C@AL1]=C(F)Cl'),
+            ('C1(C)CC1=[C@AL1]=C(F)Cl'), ('C1C(C)C1=[C@AL1]=C(F)Cl'), ('C1C(C)C1=[C@AL2]=C(F)Cl'),
+            ('FC(Cl)=[C@AL1]=C(C1)C1C'), ('FC(Cl)=[C@AL2]=C(C1C)C1')) as patterns (pattern);
+
+-- a search that is not strict does not look at any of it
+select pattern, found(pattern, 'IGNORE')
+    from (values ('C[C@H](N)C(O)=O'), ('C/C=C\C'), ('OC(Cl)=[C@AL1]=C(C)F'), ('C[C@H](N)')) as patterns (pattern);
+
+-- the stereo that is not supported
+select found('C[C@H](N)');
+select found('C[C@AL1](N)C(O)=O');
+select found('F[C@TH3](Cl)(Br)I');
+select found('F[Co@OH1](F)(F)(F)(F)F');
+select found('F[P@](F)(F)(F)F');
+select found('C/C=C=C=C/C');
+select found('C1=CCCCCCC/1');
+select found('[$(OC(Cl)=[C@AL1]=C(C)F)]');
+
+-- a molecule is tested by itself as well
+select name, has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS', stereo_mode => 'STRICT') as strict,
+        has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS') as plain
+    from configurations where id in (1, 2, 3) order by id;
+
+drop function found;
+drop table configurations;

@@ -15,6 +15,13 @@
  * unsaturation of an aromatic atom count its aromatic bonds as single ones and add a double bond when the atom needs one
  * by its element, charge and other bonds, as the kekulization does. The hydrogens are not told apart as implicit and
  * explicit ones either: an atom has its hydrogens, and its neighbours are its other atoms.
+ *
+ * A pattern may ask about the stereo: an atom or a bond of a molecule has one of three configurations for an atom or a
+ * bond of the pattern (none, when the molecule says none, or one of the two that there are, told by the order in which
+ * the pattern has the neighbours), which is known only once the atom or the bond is mapped with those neighbours. So
+ * such an atom has, besides the expression that holds whenever it holds for some configuration, by which the atom is
+ * mapped, an expression for each configuration, which a mapping is checked by as soon as it tells the configuration; and
+ * such a bond has the types of the bonds that it matches in each configuration.
  */
 
 #ifndef SMARTS_H__
@@ -34,8 +41,33 @@
 #define SMARTS_NO                   1
 #define SMARTS_YES                  2
 
-/* the numbers that a pattern has for an atom: its elements, the root of its expression, exactness and weight */
+/* the numbers that a pattern starts with, and those that it has for an atom: its elements, the root of its expression, exactness and weight */
+#define SMARTS_HEADER_SIZE          8
 #define SMARTS_ATOM_SIZE            19
+
+/* the numbers that a pattern has for an atom and for a bond whose configuration it asks about */
+#define SMARTS_STEREO_ATOM_SIZE     9
+#define SMARTS_STEREO_BOND_SIZE     10
+
+/* the configurations of an atom or a bond; the two that there are mean what the kind of the atom or the bond says */
+#define SMARTS_CONFIGURATIONS       3
+#define SMARTS_UNSPECIFIED          0
+
+/* the kinds of the atoms that have a configuration */
+#define SMARTS_TETRAHEDRAL          0
+#define SMARTS_ALLENE               1
+
+/* what stands for a neighbour that is no atom of the pattern: one that the pattern does not have, and a hydrogen */
+#define SMARTS_IMPLICIT             (-1)
+#define SMARTS_HYDROGEN             (-2)
+
+/* the neighbours that an atom of a pattern has places for in their order, and what stands for a place without any */
+#define SMARTS_PLACES               4
+#define SMARTS_NONE                 (-3)
+
+/* what stands for an expression that never holds, and for one that holds whenever the atom matches at all */
+#define SMARTS_NEVER                (-1)
+#define SMARTS_ALWAYS               (-2)
 
 
 typedef enum
@@ -106,6 +138,38 @@ typedef struct
 SmartsBond;
 
 
+/*
+ * An atom of a pattern whose configuration the pattern asks about. A tetrahedral one has its four neighbours in the
+ * order of the pattern, and its configurations are the anticlockwise and the clockwise order of the last three seen from
+ * the first one; an allene-like one is the middle atom of cumulated double bonds, whose configurations are those of the
+ * four neighbours of their ends, taken end by end, each end having its neighbours in the order of the pattern.
+ */
+typedef struct
+{
+    AtomIdx atom;
+    int16_t kind;
+    int16_t ligands[4];                         /* atoms of the pattern, SMARTS_IMPLICIT or SMARTS_HYDROGEN */
+    int16_t roots[SMARTS_CONFIGURATIONS];       /* the expression to meet by the configuration, or SMARTS_NEVER, SMARTS_ALWAYS */
+    int16_t length;                             /* the pairs that a mapping has when the configuration can be told */
+}
+SmartsStereoAtom;
+
+
+/*
+ * A double bond of a pattern whose configuration the pattern asks about: the neighbours of its atoms by which the
+ * configuration is told (opposite, together) and the types of the bonds that it matches by the configuration and by
+ * whether a bond lies on a cycle.
+ */
+typedef struct
+{
+    AtomIdx atoms[2];
+    int16_t carriers[2];                        /* atoms of the pattern, or SMARTS_HYDROGEN */
+    uint16_t allowed[SMARTS_CONFIGURATIONS][2];
+    int16_t length;                             /* the pairs that a mapping has when the configuration can be told */
+}
+SmartsStereoBond;
+
+
 struct VF2State;
 
 
@@ -113,11 +177,16 @@ typedef struct
 {
     int atomCount;
     int bondCount;
+    int stereoAtomCount;
+    int stereoBondCount;
 
     SmartsAtom *restrict atoms;
     SmartsBond *restrict bonds;         /* by the bonds of the molecule of the pattern */
     SmartsNode *restrict nodes;
     int16_t *restrict weights;          /* the atoms of the least weights are mapped first */
+    SmartsStereoAtom *restrict stereoAtoms;
+    SmartsStereoBond *restrict stereoBonds;
+    int16_t *restrict orders;           /* by atoms: the neighbours in the order of the pattern as it was written, when an atom is allene-like */
 
     struct VF2State *state;             /* the matcher of a recursive environment */
 }
@@ -186,26 +255,34 @@ static inline size_t smarts_aligned_size(size_t size)
 }
 
 
-/* the number of the numbers that the description of a pattern takes, the bytes of its molecule included */
-static inline int smarts_pattern_length(const uint8_t *restrict data, int offset, bool components)
+/* the number of the numbers that the description of a pattern has before the bytes of its molecule */
+static inline int smarts_pattern_molecule_offset(const uint8_t *restrict data, int offset, bool components)
 {
     int atomCount = smarts_read(data, offset);
     int bondCount = smarts_read(data, offset + 1);
     int nodeCount = smarts_read(data, offset + 2);
+    int stereoAtomCount = smarts_read(data, offset + 5);
+    int stereoBondCount = smarts_read(data, offset + 6);
+    bool ordered = smarts_read(data, offset + 7) != 0;
+
+    return SMARTS_HEADER_SIZE + SMARTS_ATOM_SIZE * atomCount + 2 * bondCount + 4 * nodeCount + (components ? atomCount : 0) +
+            SMARTS_STEREO_ATOM_SIZE * stereoAtomCount + SMARTS_STEREO_BOND_SIZE * stereoBondCount + (ordered ? SMARTS_PLACES * atomCount : 0);
+}
+
+
+/* the number of the numbers that the description of a pattern takes, the bytes of its molecule included */
+static inline int smarts_pattern_length(const uint8_t *restrict data, int offset, bool components)
+{
     int moleculeLength = smarts_read(data, offset + 3) << 16 | smarts_read(data, offset + 4);
 
-    return 5 + SMARTS_ATOM_SIZE * atomCount + 2 * bondCount + 4 * nodeCount + (components ? atomCount : 0) + (moleculeLength + 1) / 2;
+    return smarts_pattern_molecule_offset(data, offset, components) + (moleculeLength + 1) / 2;
 }
 
 
 /* where the molecule of a pattern is in the description */
 static inline const uint8_t *smarts_pattern_molecule(const uint8_t *restrict data, int offset, bool components)
 {
-    int atomCount = smarts_read(data, offset);
-    int bondCount = smarts_read(data, offset + 1);
-    int nodeCount = smarts_read(data, offset + 2);
-
-    return data + 2 * (offset + 5 + SMARTS_ATOM_SIZE * atomCount + 2 * bondCount + 4 * nodeCount + (components ? atomCount : 0));
+    return data + 2 * (offset + smarts_pattern_molecule_offset(data, offset, components));
 }
 
 
@@ -216,15 +293,23 @@ static inline int smarts_pattern_create(SmartsPattern *restrict pattern, void **
     int atomCount = smarts_read(data, offset);
     int bondCount = smarts_read(data, offset + 1);
     int nodeCount = smarts_read(data, offset + 2);
+    int stereoAtomCount = smarts_read(data, offset + 5);
+    int stereoBondCount = smarts_read(data, offset + 6);
+    bool ordered = smarts_read(data, offset + 7) != 0;
     int length = smarts_pattern_length(data, offset, components != NULL);
-    int position = offset + 5;
+    int position = offset + SMARTS_HEADER_SIZE;
 
     pattern->atomCount = atomCount;
     pattern->bondCount = bondCount;
+    pattern->stereoAtomCount = stereoAtomCount;
+    pattern->stereoBondCount = stereoBondCount;
     pattern->atoms = (SmartsAtom *) smarts_alloc(memory, atomCount * sizeof(SmartsAtom));
     pattern->bonds = (SmartsBond *) smarts_alloc(memory, bondCount * sizeof(SmartsBond));
     pattern->nodes = (SmartsNode *) smarts_alloc(memory, nodeCount * sizeof(SmartsNode));
     pattern->weights = (int16_t *) smarts_alloc(memory, atomCount * sizeof(int16_t));
+    pattern->stereoAtoms = (SmartsStereoAtom *) smarts_alloc(memory, stereoAtomCount * sizeof(SmartsStereoAtom));
+    pattern->stereoBonds = (SmartsStereoBond *) smarts_alloc(memory, stereoBondCount * sizeof(SmartsStereoBond));
+    pattern->orders = NULL;
     pattern->state = NULL;
 
     for(int i = 0; i < atomCount; i++)
@@ -266,6 +351,51 @@ static inline int smarts_pattern_create(SmartsPattern *restrict pattern, void **
 
         for(int i = 0; i < atomCount; i++)
             (*components)[i] = (int16_t) smarts_read(data, position + i);
+
+        position += atomCount;
+    }
+
+    for(int i = 0; i < stereoAtomCount; i++)
+    {
+        SmartsStereoAtom *restrict atom = pattern->stereoAtoms + i;
+
+        atom->atom = (AtomIdx) smarts_read(data, position);
+        atom->kind = (int16_t) smarts_read(data, position + 1);
+
+        for(int l = 0; l < 4; l++)
+            atom->ligands[l] = (int16_t) smarts_read(data, position + 2 + l);
+
+        for(int c = 0; c < SMARTS_CONFIGURATIONS; c++)
+            atom->roots[c] = (int16_t) smarts_read(data, position + 6 + c);
+
+        atom->length = (int16_t) atomCount;
+        position += SMARTS_STEREO_ATOM_SIZE;
+    }
+
+    for(int i = 0; i < stereoBondCount; i++)
+    {
+        SmartsStereoBond *restrict bond = pattern->stereoBonds + i;
+
+        for(int e = 0; e < 2; e++)
+        {
+            bond->atoms[e] = (AtomIdx) smarts_read(data, position + e);
+            bond->carriers[e] = (int16_t) smarts_read(data, position + 2 + e);
+        }
+
+        for(int c = 0; c < SMARTS_CONFIGURATIONS; c++)
+            for(int r = 0; r < 2; r++)
+                bond->allowed[c][r] = (uint16_t) smarts_read(data, position + 4 + 2 * c + r);
+
+        bond->length = (int16_t) atomCount;
+        position += SMARTS_STEREO_BOND_SIZE;
+    }
+
+    if(ordered)
+    {
+        pattern->orders = (int16_t *) smarts_alloc(memory, SMARTS_PLACES * atomCount * sizeof(int16_t));
+
+        for(int i = 0; i < SMARTS_PLACES * atomCount; i++)
+            pattern->orders[i] = (int16_t) smarts_read(data, position + i);
     }
 
     return offset + length;
@@ -278,9 +408,14 @@ static inline size_t smarts_pattern_mem_size(const uint8_t *restrict data, int o
     int atomCount = smarts_read(data, offset);
     int bondCount = smarts_read(data, offset + 1);
     int nodeCount = smarts_read(data, offset + 2);
+    int stereoAtomCount = smarts_read(data, offset + 5);
+    int stereoBondCount = smarts_read(data, offset + 6);
+    bool ordered = smarts_read(data, offset + 7) != 0;
 
     return smarts_aligned_size(atomCount * sizeof(SmartsAtom)) + smarts_aligned_size(bondCount * sizeof(SmartsBond)) +
             smarts_aligned_size(nodeCount * sizeof(SmartsNode)) + smarts_aligned_size(atomCount * sizeof(int16_t)) +
+            smarts_aligned_size(stereoAtomCount * sizeof(SmartsStereoAtom)) + smarts_aligned_size(stereoBondCount * sizeof(SmartsStereoBond)) +
+            (ordered ? smarts_aligned_size(SMARTS_PLACES * atomCount * sizeof(int16_t)) : 0) +
             (components ? smarts_aligned_size(atomCount * sizeof(int16_t)) : 0);
 }
 

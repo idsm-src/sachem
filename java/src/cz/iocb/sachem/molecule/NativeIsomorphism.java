@@ -41,15 +41,16 @@ public class NativeIsomorphism
 
     /*
      * A matcher of a query that is a SMARTS pattern: a molecule matches when the pattern can be mapped to it. The
-     * pattern says by itself what it asks of the charges and the isotopes of the atoms, so the matcher is told only
-     * whether to read them from the molecules.
+     * pattern says by itself what it asks of the charges, the isotopes and the stereo of the atoms and the bonds, so
+     * the matcher is told only whether to read them from the molecules.
      */
     public NativeIsomorphism(SmartsQuery smarts)
     {
         implementation = create(smarts.getMolecule(), null, null, smarts.getData(), SearchMode.SUBSTRUCTURE.ordinal(),
                 (smarts.usesCharges() ? ChargeMode.DEFAULT_AS_ANY : ChargeMode.IGNORE).ordinal(),
                 (smarts.usesIsotopes() ? IsotopeMode.DEFAULT_AS_ANY : IsotopeMode.IGNORE).ordinal(),
-                RadicalMode.IGNORE.ordinal(), StereoMode.IGNORE.ordinal());
+                RadicalMode.IGNORE.ordinal(),
+                (smarts.hasStereo() ? StereoMode.STRICT : StereoMode.IGNORE).ordinal());
     }
 
 

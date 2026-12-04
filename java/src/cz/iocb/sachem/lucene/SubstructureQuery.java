@@ -90,18 +90,15 @@ public class SubstructureQuery extends Query
 
         /*
          * A SMARTS pattern says by itself what it asks of the atoms and the bonds of a molecule, so the modes that
-         * say how a molecule of a query is taken do not apply to it; its tautomers cannot be made at all.
+         * say how a molecule of a query is taken do not apply to it, but the one that says whether the stereo is
+         * looked at; its tautomers cannot be made at all.
          */
         if(searchMode == SearchMode.SMARTS)
         {
             if(tautomerMode != TautomerMode.IGNORE)
                 throw new CDKException("the tautomers of a SMARTS pattern cannot be searched");
 
-            SmartsQuery smarts = new SmartsQuery(query);
-
-            if(stereoMode == StereoMode.STRICT && smarts.hasStereo())
-                throw new CDKException("the stereo of a SMARTS pattern is not supported");
-
+            SmartsQuery smarts = new SmartsQuery(query, stereoMode == StereoMode.STRICT);
             SingleSubstructureQuery single = new SingleSubstructureQuery(smarts);
 
             this.name = "";

@@ -463,6 +463,51 @@ static inline void smarts_set_order(VF2State *restrict vf2state, const int16_t *
 }
 
 
+/*
+ * Finds when the matcher of a pattern can tell the configurations that the pattern asks about: a tetrahedral atom and
+ * a double bond once they are mapped with their neighbours of the pattern, by the order in which the matcher maps the
+ * atoms; an allene-like atom only with the whole pattern, as its neighbours are those of the ends of the cumulated
+ * bonds of a molecule.
+ */
+static inline void smarts_set_stereo_order(VF2State *restrict vf2state, SmartsPattern *restrict pattern)
+{
+    int queryAtomCount = vf2state->queryAtomCount;
+    int16_t positions[queryAtomCount];
+
+    for(int i = 0; i < queryAtomCount; i++)
+        positions[vf2state->queryOrder[i]] = (int16_t) i;
+
+    for(int i = 0; i < pattern->stereoAtomCount; i++)
+    {
+        SmartsStereoAtom *restrict record = pattern->stereoAtoms + i;
+        int16_t last = positions[record->atom];
+
+        for(int l = 0; l < 4; l++)
+            if(record->ligands[l] >= 0 && positions[record->ligands[l]] > last)
+                last = positions[record->ligands[l]];
+
+        record->length = record->kind == SMARTS_TETRAHEDRAL ? last + 1 : queryAtomCount;
+    }
+
+    for(int i = 0; i < pattern->stereoBondCount; i++)
+    {
+        SmartsStereoBond *restrict record = pattern->stereoBonds + i;
+        int16_t last = positions[record->atoms[0]];
+
+        for(int e = 0; e < 2; e++)
+        {
+            if(positions[record->atoms[e]] > last)
+                last = positions[record->atoms[e]];
+
+            if(record->carriers[e] >= 0 && positions[record->carriers[e]] > last)
+                last = positions[record->carriers[e]];
+        }
+
+        record->length = last + 1;
+    }
+}
+
+
 /* the memory that the patterns of a SMARTS query take, with the matchers and the molecules of its environments */
 static inline size_t smarts_mem_size(const uint8_t *restrict data)
 {
@@ -543,6 +588,7 @@ static inline Smarts *smarts_create(void *memory, const uint8_t *restrict data, 
         pattern->state->pattern = pattern;
 
         smarts_set_order(pattern->state, pattern->weights, p > 0);
+        smarts_set_stereo_order(pattern->state, pattern);
     }
 
     if(smarts->components != NULL)
@@ -1730,6 +1776,300 @@ static inline bool vf2state_are_components_valid(const VF2State *restrict vf2sta
 }
 
 
+/*
+ * The configuration that the atom of the molecule to which a tetrahedral atom of a pattern is mapped has in the order
+ * in which the pattern has the neighbours of the atom: SMARTS_UNSPECIFIED, 1 for the anticlockwise order and 2 for the
+ * clockwise one. A neighbour that the pattern does not have is the neighbour of the atom of the molecule that is left;
+ * the hydrogen or the lone pair of an atom of three neighbours is its last neighbour, as in the stored configuration.
+ */
+static inline int smarts_get_tetrahedral_configuration(const VF2State *restrict vf2state, const SmartsStereoAtom *restrict record)
+{
+    const Molecule *restrict target = vf2state->target;
+    AtomIdx centre = vf2state->queryCore[record->atom];
+    uint8_t stereo = molecule_get_atom_stereo(target, centre);
+
+    if(stereo != TETRAHEDRAL_STEREO_CLOCKWISE && stereo != TETRAHEDRAL_STEREO_ANTI_CLOCKWISE)
+        return SMARTS_UNSPECIFIED;
+
+    MolSize size = molecule_get_bonded_atom_list_size(target, centre);
+    const AtomIdx *restrict neighbours = molecule_get_bonded_atom_list(target, centre);
+
+    if(size != 3 && size != 4)
+        return SMARTS_UNSPECIFIED;
+
+    /* the neighbours of the atom to which no neighbour of the atom of the pattern is mapped */
+    AtomIdx rest = MAX_ATOM_IDX;
+    int restCount = 0;
+
+    for(int i = 0; i < size; i++)
+    {
+        bool mapped = false;
+
+        for(int l = 0; l < 4; l++)
+            if(record->ligands[l] >= 0 && vf2state->queryCore[record->ligands[l]] == neighbours[i])
+                mapped = true;
+
+        if(!mapped)
+        {
+            rest = neighbours[i];
+            restCount++;
+        }
+    }
+
+    AtomIdx atoms[4];
+    int missing = 0;
+
+    for(int l = 0; l < 4; l++)
+    {
+        if(record->ligands[l] >= 0)
+        {
+            atoms[l] = vf2state->queryCore[record->ligands[l]];
+        }
+        else if(record->ligands[l] == SMARTS_IMPLICIT && restCount == 1)
+        {
+            atoms[l] = rest;
+            restCount = 0;
+        }
+        else
+        {
+            atoms[l] = MAX_ATOM_IDX;
+            missing++;
+        }
+    }
+
+    /* the stored configuration is one of four neighbours of which at most one is no atom */
+    if(missing > 1 || restCount > 0)
+        return SMARTS_UNSPECIFIED;
+
+    return normalize_atom_stereo(atoms, stereo) == TETRAHEDRAL_STEREO_ANTI_CLOCKWISE ? 1 : 2;
+}
+
+
+/* the place that an atom, or what stands for one, has among the neighbours of an atom of a pattern; negative when it has none */
+static inline int smarts_get_place(const SmartsPattern *pattern, AtomIdx atom, int neighbour)
+{
+    for(int i = 0; i < SMARTS_PLACES; i++)
+        if(pattern->orders[SMARTS_PLACES * atom + i] == neighbour)
+            return i;
+
+    return -1;
+}
+
+
+/*
+ * The configuration that the atom of the molecule to which an allene-like atom of a pattern is mapped has: the atom is
+ * to be the middle atom of cumulated double bonds, whose configuration a molecule keeps by the neighbours of the atoms
+ * at their ends, each end having its neighbour of the lower index first. The pattern has the neighbours of the atom
+ * that is mapped to an end in the order in which it was written: a neighbour of the end to which a neighbour of that
+ * atom is mapped has the place of that neighbour; a hydrogen of the end has the place of the hydrogen of the atom,
+ * and where the pattern has none, as any other neighbour of the end, the place of the neighbour that the pattern does
+ * not have. Two neighbours of an end that would have the same place are in no order, and so is anything when the
+ * pattern does not reach an end: the configuration is not specified then.
+ */
+static inline int smarts_get_allene_configuration(const VF2State *restrict vf2state, const SmartsStereoAtom *restrict record)
+{
+    const Molecule *restrict target = vf2state->target;
+    const SmartsPattern *pattern = vf2state->pattern;
+    AtomIdx centre = vf2state->queryCore[record->atom];
+    uint8_t stereo = molecule_get_atom_stereo(target, centre);
+
+    if(stereo != TETRAHEDRAL_STEREO_CLOCKWISE && stereo != TETRAHEDRAL_STEREO_ANTI_CLOCKWISE)
+        return SMARTS_UNSPECIFIED;
+
+    if(molecule_get_bonded_atom_list_size(target, centre) != 2 || pattern->orders == NULL)
+        return SMARTS_UNSPECIFIED;
+
+    AtomIdx places[4];
+
+    for(int i = 0; i < 2; i++)
+    {
+        AtomIdx atom = centre;
+        AtomIdx terminal = molecule_get_bonded_atom_list(target, centre)[i];
+        AtomIdx ligands[2] = { MAX_ATOM_IDX, MAX_ATOM_IDX };
+        int length = 0;
+
+        while(true)
+        {
+            /* cumulated bonds that make a cycle have no ends */
+            if(molecule_get_bond_type(target, molecule_get_bond(target, atom, terminal)) != BOND_DOUBLE || length++ > target->atomCount)
+                return SMARTS_UNSPECIFIED;
+
+            MolSize size = molecule_get_bonded_atom_list_size(target, terminal);
+            const AtomIdx *restrict list = molecule_get_bonded_atom_list(target, terminal);
+
+            if(size == 3)
+            {
+                int count = 0;
+
+                for(int j = 0; j < 3; j++)
+                    if(list[j] != atom)
+                        ligands[count++] = list[j];
+
+                break;
+            }
+            else if(size == 2)
+            {
+                AtomIdx next = list[0] == atom ? list[1] : list[0];
+
+                if(molecule_get_bond_type(target, molecule_get_bond(target, terminal, next)) != BOND_DOUBLE)
+                {
+                    ligands[0] = next;
+                    break;
+                }
+
+                atom = terminal;
+                terminal = next;
+            }
+            else
+            {
+                return SMARTS_UNSPECIFIED;
+            }
+        }
+
+        AtomIdx end = vf2state->targetCore[terminal];
+
+        if(end == UNDEFINED_CORE)
+            return SMARTS_UNSPECIFIED;
+
+        if(ligands[0] > ligands[1])
+            swap_idx(ligands + 0, ligands + 1);
+
+        for(int j = 0; j < 2; j++)
+        {
+            int place = -1;
+
+            if(ligands[j] == MAX_ATOM_IDX)
+                place = smarts_get_place(pattern, end, SMARTS_HYDROGEN);
+            else if(vf2state->targetCore[ligands[j]] != UNDEFINED_CORE)
+                place = smarts_get_place(pattern, end, vf2state->targetCore[ligands[j]]);
+
+            if(place < 0)
+                place = smarts_get_place(pattern, end, SMARTS_IMPLICIT);
+
+            places[2 * i + j] = (AtomIdx) place;
+        }
+
+        if(places[2 * i] < 0 || places[2 * i + 1] < 0 || places[2 * i] == places[2 * i + 1])
+            return SMARTS_UNSPECIFIED;
+    }
+
+    /* the stored value says the opposite of the order of the last three neighbours seen from the first one */
+    return normalize_bond_stereo(places, stereo) == TETRAHEDRAL_STEREO_CLOCKWISE ? 1 : 2;
+}
+
+
+/*
+ * The configuration that the bond of the molecule to which a double bond of a pattern is mapped has for the neighbours
+ * by which the pattern tells it: SMARTS_UNSPECIFIED, BOND_STEREO_OPPOSITE or BOND_STEREO_TOGETHER. A molecule keeps it
+ * for the neighbours of the lower indexes of the atoms of the bond, a hydrogen being the last neighbour.
+ */
+static inline int smarts_get_bond_configuration(const VF2State *restrict vf2state, const SmartsStereoBond *restrict record)
+{
+    const Molecule *restrict target = vf2state->target;
+    AtomIdx ends[2] = { vf2state->queryCore[record->atoms[0]], vf2state->queryCore[record->atoms[1]] };
+    uint8_t stereo = molecule_get_bond_stereo(target, molecule_get_bond(target, ends[0], ends[1]));
+
+    if(stereo != BOND_STEREO_OPPOSITE && stereo != BOND_STEREO_TOGETHER)
+        return SMARTS_UNSPECIFIED;
+
+    AtomIdx atoms[4];
+
+    for(int i = 0; i < 2; i++)
+    {
+        MolSize size = molecule_get_bonded_atom_list_size(target, ends[i]);
+        const AtomIdx *restrict list = molecule_get_bonded_atom_list(target, ends[i]);
+        AtomIdx ligands[2] = { MAX_ATOM_IDX, MAX_ATOM_IDX };
+        int count = 0;
+
+        if(size != 2 && size != 3)
+            return SMARTS_UNSPECIFIED;
+
+        for(int j = 0; j < size; j++)
+            if(list[j] != ends[1 - i])
+                ligands[count++] = list[j];
+
+        if(record->carriers[i] == SMARTS_HYDROGEN)
+        {
+            /* the hydrogen of an atom that has one other neighbour */
+            if(count != 1)
+                return SMARTS_UNSPECIFIED;
+
+            atoms[2 * i] = MAX_ATOM_IDX;
+            atoms[2 * i + 1] = ligands[0];
+        }
+        else
+        {
+            AtomIdx carrier = vf2state->queryCore[record->carriers[i]];
+
+            if(carrier != ligands[0] && carrier != ligands[1])
+                return SMARTS_UNSPECIFIED;
+
+            atoms[2 * i] = carrier;
+            atoms[2 * i + 1] = carrier == ligands[0] ? ligands[1] : ligands[0];
+        }
+    }
+
+    return normalize_bond_stereo(atoms, stereo);
+}
+
+
+/*
+ * Tells whether the atoms and the bonds of a pattern whose configurations a mapping tells since its last pair are
+ * mapped to atoms and bonds of the configurations that they ask for. The mappings that extend a mapping that maps such
+ * an atom or a bond to another configuration are not looked for so.
+ */
+static inline bool smarts_is_stereo_valid(const VF2State *restrict vf2state)
+{
+    const SmartsPattern *pattern = vf2state->pattern;
+    const Molecule *restrict target = vf2state->target;
+    Smarts *smarts = vf2state->smarts;
+
+    if(likely(pattern->stereoAtomCount == 0 && pattern->stereoBondCount == 0))
+        return true;
+
+    /* a molecule read without its stereo says none */
+    bool known = target->atomStereo != NULL && target->bondStereo != NULL;
+
+    for(int i = 0; i < pattern->stereoAtomCount; i++)
+    {
+        const SmartsStereoAtom *restrict record = pattern->stereoAtoms + i;
+        int configuration = SMARTS_UNSPECIFIED;
+
+        if(record->length != vf2state->coreLength)
+            continue;
+
+        if(known)
+            configuration = record->kind == SMARTS_TETRAHEDRAL ? smarts_get_tetrahedral_configuration(vf2state, record) :
+                    smarts_get_allene_configuration(vf2state, record);
+
+        int16_t root = record->roots[configuration];
+
+        if(root == SMARTS_NEVER)
+            return false;
+
+        if(root != SMARTS_ALWAYS && !smarts_evaluate(smarts, pattern, root, vf2state->queryCore[record->atom]))
+            return false;
+    }
+
+    for(int i = 0; i < pattern->stereoBondCount; i++)
+    {
+        const SmartsStereoBond *restrict record = pattern->stereoBonds + i;
+
+        if(record->length != vf2state->coreLength)
+            continue;
+
+        const uint16_t *allowed = record->allowed[known ? smarts_get_bond_configuration(vf2state, record) : SMARTS_UNSPECIFIED];
+        BondIdx bond = molecule_get_bond(target, vf2state->queryCore[record->atoms[0]], vf2state->queryCore[record->atoms[1]]);
+        uint8_t type = molecule_get_bond_type(target, bond);
+
+        if(!(allowed[allowed[0] == allowed[1] ? 0 : smarts_is_ring_bond(smarts, bond)] >> type & 1))
+            return false;
+    }
+
+    return true;
+}
+
+
 static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bool tautomers, const bool smarts)
 {
     const Molecule *restrict query = vf2state->query;
@@ -1846,7 +2186,10 @@ static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *
             if(vf2state_is_feasible_pair(vf2state, tautomers, patterns, smarts, &pairPattern))
             {
                 vf2state_add_pair(vf2state, patterns, pairPattern);
-                goto recursion_entry;
+
+                /* a pair that tells a configuration that the pattern does not ask for is taken back at once */
+                if(!smarts || smarts_is_stereo_valid(vf2state))
+                    goto recursion_entry;
 
                 recursion_return:
 
@@ -1920,7 +2263,9 @@ static __attribute__((noinline, unused)) bool smarts_match_environment(VF2State 
     if(vf2state_is_feasible_pair(vf2state, false, false, true, &pairPattern))
     {
         vf2state_add_pair(vf2state, false, 0);
-        result = vf2state_match_core(vf2state, false, false, true, 1);
+
+        if(smarts_is_stereo_valid(vf2state))
+            result = vf2state_match_core(vf2state, false, false, true, 1);
 
         /* the pairs of a mapping that was found are taken back, as the search takes back those that led nowhere */
         while(vf2state->coreLength > 0)

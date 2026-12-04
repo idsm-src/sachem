@@ -3,7 +3,8 @@
 
 
 -- The version 3.2 takes a query that is a SMARTS pattern: a substructure search whose search mode says so matches the
--- pattern with the molecules, the other modes of the query not applying to it.
+-- pattern with the molecules. The other modes of the query do not apply to it, but the stereo mode: the stereo of the
+-- pattern is looked at in a strict search only.
 --
 -- An index written by this version keeps the kinds of the atoms of its molecules, by which a search for a pattern
 -- selects its candidates. An index built by an older version is searched without them and stays as it is, also when it
