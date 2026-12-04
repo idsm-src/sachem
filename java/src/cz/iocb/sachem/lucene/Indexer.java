@@ -117,6 +117,9 @@ public class Indexer
     /* what the queue of the molecules gets for each thread to end it */
     private static final IndexItem end = new IndexItem(Long.MIN_VALUE, Long.MIN_VALUE, null);
 
+    /* the bits of a fingerprint field of a document of a run, whose bits the run keeps */
+    private static final int[] noBits = new int[0];
+
     private FSDirectory folder;
     private IndexWriter indexer;
     private int segments;
@@ -152,6 +155,16 @@ public class Indexer
     private Thread[] threads;
     private ArrayBlockingQueue<IndexItem> queue;
     private Semaphore writers;
+
+    /*
+     * An index of an access method that is built anew has no documents to mind and gets none removed, so its
+     * threads do not hand their documents to the writer one by one: each collects them into runs, which keep the
+     * bits of the fingerprints out of the writer and become segments of the index as wholes (see FingerprintRun).
+     * A thread may take so much memory, and so many documents, for a run.
+     */
+    private boolean runs;
+    private long runBytes;
+    private int runDocuments;
 
     /* the failure that ends the indexing, and whether the molecules that still wait are to be given up */
     private volatile Throwable exception;
@@ -190,6 +203,8 @@ public class Indexer
 
         try
         {
+            runs = tids && !changes && !DirectoryReader.indexExists(folder);
+
             selectFingerprintTypes();
 
             MergePolicy policy = changes ? createChangePolicy(maxSegments) : new BalancedMergePolicy();
@@ -235,6 +250,10 @@ public class Indexer
             indexer = new IndexWriter(folder, config);
             segments = maxSegments;
 
+            /* the threads share what the index may keep in the memory */
+            runBytes = bufferSize > 0 ? (long) (bufferSize * 1024 * 1024 / cores) : Long.MAX_VALUE;
+            runDocuments = bufferedDocs > 0 ? Math.max(bufferedDocs / cores, 1) : 0;
+
             queue = new ArrayBlockingQueue<IndexItem>(waitingMolecules * cores);
             writers = new Semaphore(writing);
             threads = new Thread[cores];
@@ -271,6 +290,8 @@ public class Indexer
      */
     private void index()
     {
+        FingerprintRun run = runs ? new FingerprintRun(indexer, runBytes, runDocuments) : null;
+
         while(true)
         {
             try
@@ -278,31 +299,61 @@ public class Indexer
                 IndexItem item = queue.take();
 
                 if(item == end)
+                {
+                    endRun(run);
                     return;
+                }
 
                 if(exception != null || abandoned)
                     continue;
 
-                Document document = createDocument(item);
+                int[][] fingerprints = run != null ? new int[FingerprintRun.fields.length][] : null;
+                Document document = createDocument(item, fingerprints);
 
-                if(document != null)
+                if(document == null)
+                    continue;
+
+                if(run != null)
                 {
-                    writers.acquireUninterruptibly();
+                    run.add(document, fingerprints);
+                    continue;
+                }
 
-                    try
-                    {
-                        indexer.addDocument(document);
-                    }
-                    finally
-                    {
-                        writers.release();
-                    }
+                writers.acquireUninterruptibly();
+
+                try
+                {
+                    indexer.addDocument(document);
+                }
+                finally
+                {
+                    writers.release();
                 }
             }
             catch(Throwable e)
             {
                 recordException(e);
             }
+        }
+    }
+
+
+    /* writes the last run of a thread into the index, or gives it up when the indexing has failed or is given up */
+    private void endRun(FingerprintRun run)
+    {
+        if(run == null)
+            return;
+
+        try
+        {
+            if(exception == null && !abandoned)
+                run.flush();
+            else
+                run.discard();
+        }
+        catch(Throwable e)
+        {
+            recordException(e);
         }
     }
 
@@ -414,6 +465,8 @@ public class Indexer
 
     public void delete(long key) throws IOException
     {
+        checkNoRuns();
+
         if(tids)
             indexer.deleteDocuments(LongPoint.newExactQuery(Settings.tidFieldName, key));
         else
@@ -468,7 +521,17 @@ public class Indexer
      */
     public void deleteAll(long[] keys) throws IOException
     {
+        checkNoRuns();
+
         indexer.deleteDocuments(LongPoint.newSetQuery(Settings.tidFieldName, keys));
+    }
+
+
+    /* the documents of the runs of the threads are not in the index yet, so a removal would miss them */
+    private void checkNoRuns() throws IOException
+    {
+        if(runs)
+            throw new IOException("documents cannot be removed from an index that is being built");
     }
 
 
@@ -562,7 +625,7 @@ public class Indexer
         indexer.substructureType = fingerprintType;
         indexer.similarityType = fingerprintType;
 
-        return indexer.createDocument(new IndexItem(0, noId, molfile));
+        return indexer.createDocument(new IndexItem(0, noId, molfile), null);
     }
 
 
@@ -606,7 +669,7 @@ public class Indexer
      * that cannot be indexed is left out: an index of an access method gets the document that says why, any other
      * index gets none (null is returned).
      */
-    private Document createDocument(IndexItem item)
+    private Document createDocument(IndexItem item, int[][] fingerprints)
     {
         String error;
 
@@ -629,7 +692,7 @@ public class Indexer
 
             try
             {
-                Document document = createDocument(item.key, item.id, binary, warning);
+                Document document = createDocument(item.key, item.id, binary, warning, fingerprints);
 
                 if(warning != null)
                     messages.add(new Message(item.key, warning));
@@ -653,7 +716,12 @@ public class Indexer
     }
 
 
-    private Document createDocument(long key, long id, byte[] binary, String warning)
+    /*
+     * The document of a molecule. When a place for the fingerprints is given, the bits of the substructure and of the
+     * similarity fingerprint are put there, in the order of the fields of a run, and the fields of the document have
+     * no terms: the document is one of a run then.
+     */
+    private Document createDocument(long key, long id, byte[] binary, String warning, int[][] fingerprints)
     {
         Document document = createKeyDocument(key, id, warning, Settings.warningKind);
 
@@ -668,7 +736,8 @@ public class Indexer
         if(substructureSized)
             document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
 
-        document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
+        document.add(new Field(Settings.substructureFieldName,
+                new FingerprintTokenStream(fingerprints == null ? subFp : noBits), substructureType));
 
         /*
          * The kinds of the atoms, of the molecule as a matcher of a pattern takes it: with the charges of its atoms;
@@ -719,7 +788,8 @@ public class Indexer
             simBits[count++] = bit;
 
 
-        document.add(new Field(Settings.similarityFieldName, new FingerprintTokenStream(simBits), similarityType));
+        document.add(new Field(Settings.similarityFieldName,
+                new FingerprintTokenStream(fingerprints == null ? simBits : noBits), similarityType));
         document.add(new BinaryDocValuesField(Settings.similarityFieldName, new BytesRef(array)));
 
         for(int size = 0, i = 0; i < simFp.size(); i++)
@@ -727,6 +797,12 @@ public class Indexer
             size += simFp.get(i).size();
             document.add(new IntPoint(Settings.similarityFieldName, size));
             size += SimilarStructureQuery.iterationSizeOffset;
+        }
+
+        if(fingerprints != null)
+        {
+            fingerprints[0] = subFp;
+            fingerprints[1] = simBits;
         }
 
         return document;

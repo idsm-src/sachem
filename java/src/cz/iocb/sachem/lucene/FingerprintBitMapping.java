@@ -42,6 +42,37 @@ public final class FingerprintBitMapping
     }
 
 
+    /*
+     * A number of a bit by which the bits are ordered as their terms are in an index, which orders the terms by
+     * their bytes: the characters of a term from its first one, each as its place among the characters.
+     */
+    static final long getKey(int bit)
+    {
+        long key = 0;
+
+        for(int i = 0; i < length; i++)
+        {
+            int value = bit >>> 6 * i & 0x3f;
+
+            key = key << 6 | (value < 52 ? value + 12 : value < 62 ? value - 50 : value - 62);
+        }
+
+        return key;
+    }
+
+
+    /* writes the bytes of the term of the bit that has the given key */
+    static final void writeKey(long key, byte[] bytes)
+    {
+        for(int i = 0; i < length; i++)
+        {
+            int place = (int) (key >>> 6 * (length - 1 - i)) & 0x3f;
+
+            bytes[i] = (byte) b64str[place == 0 ? 62 : place == 1 ? 63 : place < 12 ? place + 50 : place - 12];
+        }
+    }
+
+
     /* writes the bytes that the text of a bit has as a term of an index */
     static final void write(int bit, byte[] bytes)
     {
