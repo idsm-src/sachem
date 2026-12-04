@@ -23,7 +23,7 @@ static EnumValue isotopeModeTable[3 + 1];
 static EnumValue radicalModeTable[3 + 1];
 static EnumValue stereoModeTable[2 + 1];
 static EnumValue aromaticityModeTable[3 + 1];
-static EnumValue tautomerModeTable[2 + 1];
+static EnumValue tautomerModeTable[3 + 1];
 
 typedef struct
 {
@@ -44,7 +44,7 @@ static const EnumDefinition enumDefinitions[] =
     { radicalModeTable, "radical_mode", "cz/iocb/sachem/molecule/RadicalMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3, 3 },
     { stereoModeTable, "stereo_mode", "cz/iocb/sachem/molecule/StereoMode", { "IGNORE", "STRICT" }, 2, 2 },
     { aromaticityModeTable, "aromaticity_mode", "cz/iocb/sachem/molecule/AromaticityMode", { "PRESERVE", "DETECT", "AUTO" }, 3, 3 },
-    { tautomerModeTable, "tautomer_mode", "cz/iocb/sachem/molecule/TautomerMode", { "IGNORE", "INCHI" }, 2, 2 }
+    { tautomerModeTable, "tautomer_mode", "cz/iocb/sachem/molecule/TautomerMode", { "IGNORE", "INCHI", "INCHI_ALL_HYDROGENS" }, 3, 2 }
 };
 
 /* the type search_mode of the extension whose enum values the OIDs in the tables are */
@@ -855,7 +855,7 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
         handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
                 aromaticity, tautomerMode, matchingLimit, output, probe, pages);
 
-        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
+        if(tautomers != tautomerModeTable[0].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
             elog(WARNING, "tautomers cannot be generated: %s", message);
 
@@ -1038,7 +1038,7 @@ static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLe
         handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
                 convert_enum_value(tautomerModeTable, tautomers), output);
 
-        if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
+        if(tautomers != tautomerModeTable[0].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
             elog(WARNING, "tautomers cannot be generated: %s", message);
 

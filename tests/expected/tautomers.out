@@ -129,6 +129,26 @@ select query, found(query) as ignore, found(query, tautomer => 'INCHI') as inchi
  [H]N([H])C=O  | 10                                           | 10
 (19 rows)
 
+-- hydrogens that a query has written as atoms: they stay on their atoms, or, when the mode says so, move with the
+-- others, and the atoms of their tautomeric group have to have so many hydrogens in the tautomer that is found
+select query, found(query, tautomer => 'INCHI') as inchi, found(query, tautomer => 'INCHI_ALL_HYDROGENS') as all,
+        found(query, 'EXACT', tautomer => 'INCHI_ALL_HYDROGENS') as exact
+    from (values ('NC=O'), ('[H]NC=O'), ('[H]N([H])C=O'), ('[H]OC=N'), ('[H]OC=N[H]'), ('CC(=O)N([H])[H]'),
+            ('[H]n1cnc(C)c1'), ('Cc1c[nH]cn1'), ('[H]N([H])C(N)=N'), ('[H]C([H])([H])C(N)=O')) as queries (query);
+        query         |    inchi    |     all     | exact 
+----------------------+-------------+-------------+-------
+ NC=O                 | 10 11 12 27 | 10 11 12 27 | -
+ [H]NC=O              | 10 11 27    | 10 11 27    | -
+ [H]N([H])C=O         | 10          | 10 11       | -
+ [H]OC=N              | 11          | 10 11 27    | -
+ [H]OC=N[H]           | 11          | 10 11       | -
+ CC(=O)N([H])[H]      | 10          | 10 11       | 10 11
+ [H]n1cnc(C)c1        | 15          | 15 16       | 15 16
+ Cc1c[nH]cn1          | 15 16 17    | 15 16 17    | 15 16
+ [H]N([H])C(N)=N      | 31 32       | 31 32       | 31
+ [H]C([H])([H])C(N)=O | 10 11 12    | 10 11 12    | 10 11
+(10 rows)
+
 -- the charges, of which some move with the mobile hydrogens
 select query, found(query, charge => 'IGNORE', tautomer => 'INCHI') as ignore,
         found(query, charge => 'DEFAULT_AS_UNCHARGED', tautomer => 'INCHI') as uncharged,

@@ -15,6 +15,13 @@
 ALTER TYPE search_mode ADD VALUE 'SMARTS';
 
 
+-- A search with tautomers takes a hydrogen that the query has written as an atom for one that stays on its atom. The
+-- tautomer mode INCHI_ALL_HYDROGENS lets such hydrogens of the atoms of the tautomeric groups move as the others do:
+-- the atoms of a group then have to have, in the tautomer that is found, as many hydrogens as the query has written
+-- for the atoms of the group.
+ALTER TYPE tautomer_mode ADD VALUE 'INCHI_ALL_HYDROGENS';
+
+
 -- The planner takes the selectivity of a similarity condition, and the number of the rows of a similarity search over
 -- an index of the access method, from the index, which estimates them by comparing a sample of its molecules with
 -- the query, when the query is known as it is planned.

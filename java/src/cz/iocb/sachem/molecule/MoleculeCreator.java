@@ -20,8 +20,11 @@ import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import org.openscience.cdk.CDKConstants;
 import org.openscience.cdk.aromaticity.Aromaticity;
@@ -190,6 +193,27 @@ public class MoleculeCreator
                 try
                 {
                     InChITools inchi = new InChITools(molecule, INCHI_QUERY_MODE, true);
+
+                    /*
+                     * The hydrogens of the atoms of the tautomeric groups that the query has written as atoms move
+                     * with the others, when the mode says so: they are taken from their atoms, and the tautomers
+                     * get them back where their atoms have hydrogens. A search of whole molecules counts the
+                     * hydrogens of an atom however they are written, so it needs none of them back.
+                     */
+                    Map<IAtom, Integer> written = null;
+
+                    if(tautomerMode == TautomerMode.INCHI_ALL_HYDROGENS)
+                    {
+                        written = takeWrittenHydrogens(molecule, inchi.getTautomericGroups());
+
+                        if(written.isEmpty())
+                            written = null;
+                        else
+                            inchi = new InChITools(molecule, INCHI_QUERY_MODE, true);
+                    }
+
+                    boolean placed = written != null && !exact;
+
                     resetStereo &= !inchi.getStereoAtoms().isEmpty() || !inchi.getStereoBonds().isEmpty();
 
                     if(stereoMode == StereoMode.STRICT)
@@ -198,7 +222,7 @@ public class MoleculeCreator
                     InChITautomerGenerator generator = new InChITautomerGenerator(molecule, inchi.getTautomericBonds(),
                             inchi.getTautomericGroups());
 
-                    if(unified && !resetStereo && !(exact && hasUncountedHydrogen(molecule))
+                    if(unified && !resetStereo && !placed && !(exact && hasUncountedHydrogen(molecule))
                             && (stereoMode != StereoMode.STRICT
                                     || hasTautomerIndependentStereo(molecule, inchi.getTautomericBonds())))
                     {
@@ -259,7 +283,11 @@ public class MoleculeCreator
                             }
                         }
 
-                        queries.add(tautomer);
+                        if(placed)
+                            queries.addAll(placeWrittenHydrogens(tautomer, molecule, inchi.getTautomericGroups(),
+                                    written));
+                        else
+                            queries.add(tautomer);
                     }
                 }
                 catch(InChIException e)
@@ -270,6 +298,170 @@ public class MoleculeCreator
         }
 
         return new QueryMolecule(name, queries, tautomerisms);
+    }
+
+
+    /*
+     * Takes the hydrogens that are written as atoms from the atoms of the tautomeric groups of a molecule, which have
+     * them as hydrogens that are not written then. Only the plain hydrogens are taken, and none that the stereo of
+     * the molecule is told by. Returns the numbers of the hydrogens taken, by their atoms.
+     */
+    private static Map<IAtom, Integer> takeWrittenHydrogens(IAtomContainer molecule,
+            List<InChITools.TautomericGroup> groups)
+    {
+        Set<IAtom> kept = new HashSet<IAtom>();
+
+        for(IStereoElement<?, ?> element : molecule.stereoElements())
+        {
+            for(Object carrier : element.getCarriers())
+            {
+                if(carrier instanceof IAtom)
+                    kept.add((IAtom) carrier);
+                else if(carrier instanceof IBond)
+                    for(IAtom atom : ((IBond) carrier).atoms())
+                        kept.add(atom);
+            }
+        }
+
+        Map<IAtom, List<IAtom>> hydrogens = new LinkedHashMap<IAtom, List<IAtom>>();
+
+        for(InChITools.TautomericGroup group : groups)
+        {
+            for(int index : group.atoms)
+            {
+                IAtom atom = molecule.getAtom(index);
+                List<IAtom> taken = new ArrayList<IAtom>();
+
+                if(atom.getImplicitHydrogenCount() == null)
+                    continue;
+
+                for(IAtom neighbour : molecule.getConnectedAtomsList(atom))
+                    if(isPlainHydrogen(molecule, neighbour) && !kept.contains(neighbour))
+                        taken.add(neighbour);
+
+                if(!taken.isEmpty())
+                    hydrogens.put(atom, taken);
+            }
+        }
+
+        Map<IAtom, Integer> result = new LinkedHashMap<IAtom, Integer>();
+
+        for(Map.Entry<IAtom, List<IAtom>> entry : hydrogens.entrySet())
+        {
+            for(IAtom hydrogen : entry.getValue())
+                molecule.removeAtom(hydrogen);
+
+            IAtom atom = entry.getKey();
+
+            atom.setImplicitHydrogenCount(atom.getImplicitHydrogenCount() + entry.getValue().size());
+            result.put(atom, entry.getValue().size());
+        }
+
+        return result;
+    }
+
+
+    /*
+     * Gives a tautomer of a molecule back the hydrogens that were written as atoms and taken from the atoms of its
+     * tautomeric groups: the atoms of a group get as many of their hydrogens written as atoms as the atoms of the
+     * group had in the molecule together, in every way in which the hydrogens that the atoms have in the tautomer
+     * allow it. The tautomer has the atoms of the molecule, in their order.
+     */
+    private static List<IAtomContainer> placeWrittenHydrogens(IAtomContainer tautomer, IAtomContainer molecule,
+            List<InChITools.TautomericGroup> groups, Map<IAtom, Integer> written) throws CDKException
+    {
+        List<IAtomContainer> result = new ArrayList<IAtomContainer>();
+
+        result.add(tautomer);
+
+        for(InChITools.TautomericGroup group : groups)
+        {
+            int count = 0;
+
+            for(int index : group.atoms)
+                count += written.getOrDefault(molecule.getAtom(index), 0);
+
+            if(count == 0)
+                continue;
+
+            List<IAtomContainer> placed = new ArrayList<IAtomContainer>();
+
+            for(IAtomContainer variant : result)
+                placeWrittenHydrogens(variant, group.atoms, 0, count, placed);
+
+            result = placed;
+        }
+
+        return result;
+    }
+
+
+    /*
+     * Adds the copies of a molecule in which the atoms from the given one on have the given number of their
+     * hydrogens written as atoms together.
+     */
+    private static void placeWrittenHydrogens(IAtomContainer molecule, List<Integer> atoms, int position, int count,
+            List<IAtomContainer> result) throws CDKException
+    {
+        if(position == atoms.size())
+        {
+            if(count == 0)
+                result.add(molecule);
+
+            return;
+        }
+
+        int hydrogens = molecule.getAtom(atoms.get(position)).getImplicitHydrogenCount();
+
+        for(int placed = 0; placed <= Math.min(count, hydrogens); placed++)
+        {
+            IAtomContainer variant = molecule;
+
+            if(placed > 0)
+            {
+                try
+                {
+                    variant = molecule.clone();
+                }
+                catch(CloneNotSupportedException e)
+                {
+                    throw new CDKException("molecule cloning is not supported", e);
+                }
+
+                IAtom atom = variant.getAtom(atoms.get(position));
+
+                atom.setImplicitHydrogenCount(hydrogens - placed);
+
+                /* a hydrogen is among the last atoms of a molecule */
+                for(int i = 0; i < placed; i++)
+                {
+                    IAtom hydrogen = variant.getBuilder().newInstance(IAtom.class, "H");
+
+                    hydrogen.setImplicitHydrogenCount(0);
+                    variant.addAtom(hydrogen);
+                    variant.addBond(variant.getBuilder().newInstance(IBond.class, atom, hydrogen, IBond.Order.SINGLE));
+                }
+            }
+
+            placeWrittenHydrogens(variant, atoms, position + 1, count - placed, result);
+        }
+    }
+
+
+    /* tells whether an atom is a hydrogen of one atom that has no charge, isotope or radical of its own */
+    private static boolean isPlainHydrogen(IAtomContainer molecule, IAtom atom)
+    {
+        if(atom instanceof IPseudoAtom || atom.getAtomicNumber() == null || atom.getAtomicNumber() != 1)
+            return false;
+
+        if(atom.getFormalCharge() != null && atom.getFormalCharge() != 0 || atom.getMassNumber() != null
+                || atom.getProperty(CDKConstants.SPIN_MULTIPLICITY) != null)
+            return false;
+
+        List<IAtom> neighbours = molecule.getConnectedAtomsList(atom);
+
+        return neighbours.size() == 1 && !(neighbours.get(0) instanceof IPseudoAtom)
+                && neighbours.get(0).getAtomicNumber() != null && neighbours.get(0).getAtomicNumber() != 1;
     }
 
 

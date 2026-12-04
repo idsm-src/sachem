@@ -69,6 +69,13 @@ select query, found(query) as ignore, found(query, tautomer => 'INCHI') as inchi
             ('Cc1c[nH]cn1'), ('O=c1cccc[nH]1'), ('Oc1ccccn1'), ('NC(N)=N'), ('C[N+](=O)[O-]'), ('NC(=O)N'), ('OC(=O)C'),
             ('O=C1C=CC=CC1'), ('*C(*)=O'), ('[H]OC=N'), ('[H]N([H])C=O')) as queries (query);
 
+-- hydrogens that a query has written as atoms: they stay on their atoms, or, when the mode says so, move with the
+-- others, and the atoms of their tautomeric group have to have so many hydrogens in the tautomer that is found
+select query, found(query, tautomer => 'INCHI') as inchi, found(query, tautomer => 'INCHI_ALL_HYDROGENS') as all,
+        found(query, 'EXACT', tautomer => 'INCHI_ALL_HYDROGENS') as exact
+    from (values ('NC=O'), ('[H]NC=O'), ('[H]N([H])C=O'), ('[H]OC=N'), ('[H]OC=N[H]'), ('CC(=O)N([H])[H]'),
+            ('[H]n1cnc(C)c1'), ('Cc1c[nH]cn1'), ('[H]N([H])C(N)=N'), ('[H]C([H])([H])C(N)=O')) as queries (query);
+
 -- the charges, of which some move with the mobile hydrogens
 select query, found(query, charge => 'IGNORE', tautomer => 'INCHI') as ignore,
         found(query, charge => 'DEFAULT_AS_UNCHARGED', tautomer => 'INCHI') as uncharged,
