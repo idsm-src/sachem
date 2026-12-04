@@ -137,6 +137,7 @@ typedef struct
     bool fixedCharges;                  /* whether no charge moves with the mobile hydrogens */
     bool known;                         /* whether the patterns of all the parts are given */
     bool single;                        /* whether no part has more patterns than one */
+    bool varied;                        /* whether a bond with the order of a favourite pattern has met a bond of the other order */
     uint64_t version;                   /* the number of the changes of the favourite patterns, from one on */
 
     /* by the parts */
@@ -672,6 +673,7 @@ static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restr
     tautomerism->fixedCharges = tautomerism_read(data, 4);
     tautomerism->known = true;
     tautomerism->single = true;
+    tautomerism->varied = false;
     tautomerism->version = 1;
     tautomerism->patterns = (uint64_t *) alloc_memory_zero(&memory, query->bondCount * sizeof(uint64_t));
     tautomerism->favourites = (uint64_t *) alloc_memory(&memory, partCount * sizeof(uint64_t));
@@ -982,7 +984,7 @@ static inline bool vf2state_atom_matches(const VF2State *restrict vf2state, Atom
  * query with the bonds in which the tautomers differ having the type of such bonds, which keeps the patterns of their
  * orders (tautomers and patterns).
  */
-static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, AtomIdx qIdx1, AtomIdx qIdx2, AtomIdx tIdx1, AtomIdx tIdx2, const bool patterns, uint64_t *restrict pattern, bool *restrict variable)
+static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, AtomIdx qIdx1, AtomIdx qIdx2, AtomIdx tIdx1, AtomIdx tIdx2, const bool tautomers, const bool patterns, uint64_t *restrict pattern, bool *restrict variable)
 {
     BondIdx queryBond = molecule_get_bond(vf2state->query, qIdx1, qIdx2);
     BondIdx targetbond = molecule_get_bond(vf2state->target, tIdx1, tIdx2);
@@ -1016,8 +1018,16 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
         return targetbondType == BOND_SINGLE || targetbondType == BOND_AROMATIC;
     else if(queryBondType == BOND_DOUBLE_OR_AROMATIC)
         return targetbondType == BOND_DOUBLE || targetbondType == BOND_AROMATIC;
-    else
-        return false;
+
+    /*
+     * A bond in which the tautomers differ, which has the order of the favourite pattern of its part now, and a bond
+     * that has the other order: a tautomer of another pattern would match here.
+     */
+    if(tautomers && !patterns && (targetbondType == BOND_SINGLE || targetbondType == BOND_DOUBLE) &&
+            tautomerism_is_variable(vf2state->tautomerism, queryBond))
+        vf2state->tautomerism->varied = true;
+
+    return false;
 }
 
 
@@ -1112,7 +1122,7 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
                         molecule_get_bond(vf2state->query, vf2state->queryIdx, other1), targetBond))
                     return false;
             }
-            else if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
+            else if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, tautomers, patterns, &pattern, &variable))
             {
                 return false;
             }
@@ -1170,7 +1180,7 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
             {
                 AtomIdx other1 = vf2state->targetCore[other2];
 
-                if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
+                if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, tautomers, patterns, &pattern, &variable))
                     return false;
             }
         }
@@ -2391,11 +2401,18 @@ static __attribute__((noinline, unused)) bool vf2state_match_any_tautomer(VF2Sta
             vf2state->concrete = tautomerism->version;
         }
 
+        tautomerism->varied = false;
+
         if(vf2state_match_tautomer(vf2state))
             return true;
 
-        /* when no part has another pattern, the favourite patterns are all that there are */
-        if(tautomerism->single || unlikely(vf2state->counter == 0) || QUERY_CANCEL_PENDING())
+        /*
+         * The other patterns differ from the favourite ones only in the orders of the bonds. So when the search has
+         * met no bond of the molecule that has the other order than a bond of the query had, it would have gone the
+         * same way with any pattern, and no tautomer matches; and when no part has another pattern, the favourite
+         * patterns are all that there are.
+         */
+        if(!tautomerism->varied || tautomerism->single || unlikely(vf2state->counter == 0) || QUERY_CANCEL_PENDING())
             return false;
 
         tautomerism_set_bonds(tautomerism, vf2state->query, false);
