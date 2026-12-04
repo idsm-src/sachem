@@ -94,3 +94,41 @@ select name, molecule @> substructure_query('C=C') as alkene, has_substructure(m
 
 drop function found;
 drop table special;
+
+--
+-- Query bonds: a bond of a query that stands for a few types matches a bond of any of them, and a bond of a molecule
+-- that stands for the same types itself.
+--
+create function butane(middle int) returns text language sql as
+$$
+    select E'\n  butane\n\n  4  3  0  0  0  0  0  0  0  0999 V2000\n'
+            || repeat(E'    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n', 4)
+            || E'  1  2  1  0\n  2  3' || lpad(middle::text, 3) || E'  0\n  3  4  1  0\nM  END\n';
+$$;
+
+create table bonds (id int primary key, name varchar not null, molecule text not null);
+
+insert into bonds values
+    (1, 'butane', 'CCCC'),
+    (2, 'but-2-ene', 'CC=CC'),
+    (3, 'but-2-yne', 'CC#CC'),
+    (4, 'biphenyl', 'c1ccccc1-c1ccccc1'),
+    (5, 'benzene', 'c1ccccc1'),
+    (6, 'cyclohexene', 'C1=CCCCC1'),
+    (7, 'o-xylene', 'Cc1ccccc1C'),
+    (8, 'with a single or double bond', butane(5)),
+    (9, 'with a single or aromatic bond', butane(6)),
+    (10, 'with a double or aromatic bond', butane(7)),
+    (11, 'with any bond', butane(8));
+
+create index bonds_index on bonds using sachem (molecule) include (id);
+
+select name, (select coalesce(string_agg(id::text, ' ' order by id), '-') from bonds
+            where molecule operator(sachem.@>) sachem.substructure_query(query)) as found,
+        (select coalesce(string_agg(id::text, ' ' order by id), '-') from bonds
+            where has_substructure(molecule, query)) as tested
+    from (values ('single or double', butane(5)), ('single or aromatic', butane(6)), ('double or aromatic', butane(7)),
+            ('any', butane(8)), ('single', butane(1)), ('double', butane(2))) as queries (name, query);
+
+drop table bonds;
+drop function butane;

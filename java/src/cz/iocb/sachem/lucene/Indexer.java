@@ -3,6 +3,7 @@ package cz.iocb.sachem.lucene;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -655,9 +656,23 @@ public class Indexer
         document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
         document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
 
-        /* the kinds of the atoms, of the molecule as a matcher of a pattern takes it: with the charges of its atoms */
-        int[] kinds = AtomKinds.getKinds(
-                new BinaryMolecule(binary, null, false, true, false, false, false, false, false, false, false));
+        /*
+         * The kinds of the atoms, of the molecule as a matcher of a pattern takes it: with the charges of its atoms;
+         * and the marks of the molecule. A molecule that has no kind has no mark either, so that the molecules that
+         * have the field are those that have kinds.
+         */
+        BinaryMolecule kindMolecule = new BinaryMolecule(binary, null, false, true, false, false, true, false, false,
+                false, false);
+        int[] kinds = AtomKinds.getKinds(kindMolecule);
+
+        if(kinds.length > 0)
+        {
+            int[] marks = AtomKinds.getMarks(kindMolecule);
+            int count = kinds.length;
+
+            kinds = Arrays.copyOf(kinds, count + marks.length);
+            System.arraycopy(marks, 0, kinds, count, marks.length);
+        }
 
         document.add(new Field(Settings.atomKindFieldName, new FingerprintTokenStream(kinds), fingerprintType));
 

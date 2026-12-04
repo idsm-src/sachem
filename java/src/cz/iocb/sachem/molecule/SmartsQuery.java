@@ -388,6 +388,35 @@ public class SmartsQuery
     }
 
 
+    /*
+     * The number of the atoms of the pattern that only an atom with a configuration matches: a molecule matching the
+     * pattern has so many atoms with a configuration at least.
+     */
+    public int getConfiguredAtomCount()
+    {
+        int count = 0;
+
+        for(StereoAtom atom : patterns.get(0).stereoAtoms)
+            if(atom.conditions[0].operation == FALSE)
+                count++;
+
+        return count;
+    }
+
+
+    /* the number of the bonds of the pattern that only a bond with a configuration matches */
+    public int getConfiguredBondCount()
+    {
+        int count = 0;
+
+        for(StereoBond bond : patterns.get(0).stereoBonds)
+            if(bond.allowed[0][0] == 0 && bond.allowed[0][1] == 0)
+                count++;
+
+        return count;
+    }
+
+
     /* the atoms of the skeleton, which are the first atoms of its molecule (the others are hydrogens) */
     public int getAtomCount()
     {

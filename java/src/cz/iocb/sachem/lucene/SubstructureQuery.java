@@ -43,6 +43,7 @@ import cz.iocb.sachem.molecule.BinaryMolecule;
 import cz.iocb.sachem.molecule.BinaryMoleculeBuilder;
 import cz.iocb.sachem.molecule.ChargeMode;
 import cz.iocb.sachem.molecule.IsotopeMode;
+import cz.iocb.sachem.molecule.Molecule.BondType;
 import cz.iocb.sachem.molecule.MoleculeCreator;
 import cz.iocb.sachem.molecule.MoleculeCreator.QueryMolecule;
 import cz.iocb.sachem.molecule.NativeIsomorphism;
@@ -284,6 +285,13 @@ public class SubstructureQuery extends Query
         private final SmartsQuery smarts;
         private final Map<Integer, Long> kindClasses = new ConcurrentHashMap<Integer, Long>();
 
+        /*
+         * The features of the fingerprint of a query that has query bonds, bonds that stand for a few types, when
+         * the subgraphs of the fingerprint go through such bonds with every type that they stand for; null for
+         * another query. A molecule that has a query bond itself need not have them.
+         */
+        private final Features variedFeatures;
+
         /* the frequencies of the features of the fingerprint in the last sample segment that was asked about */
         private Object sampleKey = null;
         private int[] sampleFrequencies = null;
@@ -329,6 +337,56 @@ public class SubstructureQuery extends Query
 
             this.molecule = new BinaryMolecule(moleculeData);
             this.features = IOCBFingerprint.getSubstructureFeatures(molecule, tautomerism);
+            this.variedFeatures = getVariedFeatures(tautomerism);
+        }
+
+
+        /*
+         * The features of the fingerprint of a query that is searched as a substructure and has query bonds, with
+         * the types that the bonds stand for; null when there is no such bond, or no such feature.
+         */
+        private Features getVariedFeatures(Tautomerism tautomerism)
+        {
+            if(searchMode != SearchMode.SUBSTRUCTURE || tautomerism != null)
+                return null;
+
+            int[][] types = new int[molecule.getBondCount()][];
+            boolean varied = false;
+
+            for(int bond = 0; bond < types.length; bond++)
+            {
+                switch(molecule.getBondType(bond))
+                {
+                    case BondType.SINGLE_OR_DOUBLE:
+                        types[bond] = new int[] { BondType.SINGLE, BondType.DOUBLE };
+                        break;
+
+                    case BondType.SINGLE_OR_AROMATIC:
+                        types[bond] = new int[] { BondType.SINGLE, BondType.AROMATIC };
+                        break;
+
+                    case BondType.DOUBLE_OR_AROMATIC:
+                        types[bond] = new int[] { BondType.DOUBLE, BondType.AROMATIC };
+                        break;
+
+                    case BondType.ANY:
+                        types[bond] = new int[] { BondType.SINGLE, BondType.DOUBLE, BondType.TRIPLE,
+                                BondType.QUADRUPLE, BondType.QUINTUPLE, BondType.SEXTUPLE, BondType.AROMATIC };
+                        break;
+
+                    default:
+                        continue;
+                }
+
+                varied = true;
+            }
+
+            if(!varied)
+                return null;
+
+            Features result = IOCBFingerprint.getSubstructureFeatures(molecule, new int[0][], types);
+
+            return result.bits.length > 0 ? result : null;
         }
 
 
@@ -345,6 +403,7 @@ public class SubstructureQuery extends Query
             this.moleculeData = smarts.getMolecule();
             this.tautomerismData = null;
             this.restH = null;
+            this.variedFeatures = null;
 
             this.molecule = new BinaryMolecule(moleculeData);
 
@@ -426,6 +485,16 @@ public class SubstructureQuery extends Query
             if(sampleFrequencies != null && key != null && key == sampleKey)
                 return sampleFrequencies;
 
+            sampleFrequencies = getSampleFrequencies(sample, features);
+            sampleKey = key;
+
+            return sampleFrequencies;
+        }
+
+
+        /* the frequencies of the given features in a sample segment */
+        private int[] getSampleFrequencies(LeafReaderContext sample, Features features) throws IOException
+        {
             int[] frequencies = new int[features.bits.length];
             Terms terms = sample.reader().terms(field);
 
@@ -446,9 +515,6 @@ public class SubstructureQuery extends Query
                     frequencies[index] = (int) Math.min(frequency, limit);
                 }
             }
-
-            sampleKey = key;
-            sampleFrequencies = frequencies;
 
             return frequencies;
         }
@@ -483,6 +549,10 @@ public class SubstructureQuery extends Query
                     continue;
 
                 int kind = FingerprintBitMapping.read(term.bytes, term.offset);
+
+                if(AtomKinds.isMark(kind))
+                    continue;
+
                 Long classes = kindClasses.get(kind);
 
                 if(classes == null)
@@ -551,10 +621,13 @@ public class SubstructureQuery extends Query
 
             /*
              * The terms of the bits of the features of the fingerprint, from the rarest feature, and the atoms of the
-             * query each of the features covers.
+             * query each of the features covers; and the same of the features of a query with query bonds that go
+             * through such bonds.
              */
             private final BytesRef[][] terms;
             private final int[][] atoms;
+            private final BytesRef[][] variedTerms;
+            private final int[][] variedAtoms;
 
 
             public SingleSubstructureWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException
@@ -565,6 +638,22 @@ public class SubstructureQuery extends Query
                 this.allWeight = features.bits.length == 0 || smarts != null ? new FieldExistsQuery(field)
                         .createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, boost) : null;
 
+                LeafReaderContext sample = getSample(searcher);
+
+                if(variedFeatures != null)
+                {
+                    int[] order = getOrder(variedFeatures,
+                            sample != null ? getSampleFrequencies(sample, variedFeatures) : null);
+
+                    this.variedTerms = getTerms(variedFeatures, order);
+                    this.variedAtoms = getAtoms(variedFeatures, order);
+                }
+                else
+                {
+                    this.variedTerms = null;
+                    this.variedAtoms = null;
+                }
+
                 if(features.bits.length == 0)
                 {
                     this.terms = null;
@@ -572,34 +661,61 @@ public class SubstructureQuery extends Query
                     return;
                 }
 
+                int[] order = getOrder(features, sample != null ? getSampleFrequencies(sample) : null);
+
+                this.terms = getTerms(features, order);
+                this.atoms = getAtoms(features, order);
+            }
+
+
+            /*
+             * The order of features by their frequencies in the sample segment, from the rarest one, which decides
+             * only how well the selected features screen, not what is found.
+             */
+            private int[] getOrder(Features features, int[] frequencies)
+            {
                 int size = features.bits.length;
                 Integer[] order = new Integer[size];
-
-                /* the features are ordered by their frequencies in the sample segment, which decides only how well
-                   the selected features screen, not what is found */
-                LeafReaderContext sample = getSample(searcher);
-                int[] frequencies = sample != null ? getSampleFrequencies(sample) : new int[size];
 
                 for(int i = 0; i < size; i++)
                     order[i] = i;
 
-                Arrays.sort(order, Comparator.comparingInt(i -> frequencies[i]));
+                if(frequencies != null)
+                    Arrays.sort(order, Comparator.comparingInt(i -> frequencies[i]));
 
+                return Arrays.stream(order).mapToInt(Integer::intValue).toArray();
+            }
+
+
+            /* the terms of the bits of features, in an order of the features */
+            private BytesRef[][] getTerms(Features features, int[] order)
+            {
                 FingerprintBitMapping mapping = new FingerprintBitMapping();
+                BytesRef[][] result = new BytesRef[order.length][];
 
-                this.terms = new BytesRef[size][];
-                this.atoms = new int[size][];
-
-                for(int i = 0; i < size; i++)
+                for(int i = 0; i < order.length; i++)
                 {
                     int[] bits = features.bits[order[i]];
 
-                    this.terms[i] = new BytesRef[bits.length];
-                    this.atoms[i] = features.atoms[order[i]];
+                    result[i] = new BytesRef[bits.length];
 
                     for(int j = 0; j < bits.length; j++)
-                        this.terms[i][j] = new BytesRef(mapping.bitAsString(bits[j]));
+                        result[i][j] = new BytesRef(mapping.bitAsString(bits[j]));
                 }
+
+                return result;
+            }
+
+
+            /* the atoms of the query that features cover, in an order of the features */
+            private int[][] getAtoms(Features features, int[] order)
+            {
+                int[][] result = new int[order.length][];
+
+                for(int i = 0; i < order.length; i++)
+                    result[i] = features.atoms[order[i]];
+
+                return result;
             }
 
 
@@ -607,10 +723,15 @@ public class SubstructureQuery extends Query
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException
             {
                 DocIdSetIterator candidates;
+                TermsEnum marks = variedTerms != null ? getMarks(context) : null;
 
                 if(smarts != null)
                 {
                     candidates = selectPatternCandidates(context);
+                }
+                else if(marks != null)
+                {
+                    candidates = selectVariedCandidates(context, marks);
                 }
                 else if(allWeight != null)
                 {
@@ -658,10 +779,69 @@ public class SubstructureQuery extends Query
             {
                 List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>();
 
-                if(!selectFeatures(context, selected) || selected.isEmpty())
+                if(!selectFeatures(context, selected, terms, atoms) || selected.isEmpty())
                     return null;
 
                 return selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected);
+            }
+
+
+            /*
+             * Gives the molecules of a segment that can match a query with query bonds, in a segment whose molecules
+             * have their marks: those that have the selected features of the fingerprint that go through the query
+             * bonds, with the bonds of the types that they stand for, and, of the molecules that have a query bond
+             * themselves, which a query bond matches as it is, those that have the selected features that do not go
+             * through such bonds.
+             */
+            private DocIdSetIterator selectVariedCandidates(LeafReaderContext context, TermsEnum marks)
+                    throws IOException
+            {
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                List<DocIdSetIterator> parts = new ArrayList<DocIdSetIterator>();
+                List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>();
+
+                if(selectFeatures(context, selected, variedTerms, variedAtoms) && !selected.isEmpty())
+                    parts.add(selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected));
+
+                if(marks.seekExact(new BytesRef(mapping.bitAsString(AtomKinds.getQueryBondMark()))))
+                {
+                    selected = new ArrayList<DocIdSetIterator>();
+                    selected.add(marks.postings(null, PostingsEnum.NONE));
+
+                    if(terms == null || selectFeatures(context, selected, terms, atoms))
+                        parts.add(selected.size() == 1 ? selected.get(0)
+                                : ConjunctionUtils.intersectIterators(selected));
+                }
+
+                if(parts.isEmpty())
+                    return null;
+
+                return parts.size() == 1 ? parts.get(0) : new UnionIterator(parts);
+            }
+
+
+            /*
+             * Gives the terms of the field of the kinds of atoms of a segment in which every molecule that has the
+             * kinds of its atoms has its marks, and every molecule with a fingerprint has the kinds (the molecules
+             * indexed by an older version have no kinds, or no marks); null for another segment.
+             */
+            private TermsEnum getMarks(LeafReaderContext context) throws IOException
+            {
+                Terms kinds = context.reader().terms(Settings.atomKindFieldName);
+                Terms bits = context.reader().terms(field);
+
+                if(kinds == null || bits == null || kinds.getDocCount() <= 0
+                        || kinds.getDocCount() != bits.getDocCount())
+                    return null;
+
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                TermsEnum termsEnum = kinds.iterator();
+
+                if(!termsEnum.seekExact(new BytesRef(mapping.bitAsString(AtomKinds.getMark())))
+                        || termsEnum.docFreq() != kinds.getDocCount())
+                    return null;
+
+                return termsEnum;
             }
 
 
@@ -674,10 +854,13 @@ public class SubstructureQuery extends Query
             {
                 List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>();
 
-                if(terms != null && !selectFeatures(context, selected))
+                if(terms != null && !selectFeatures(context, selected, terms, atoms))
                     return null;
 
                 if(!selectKinds(context, selected))
+                    return null;
+
+                if(!selectStereo(context, selected))
                     return null;
 
                 if(selected.isEmpty())
@@ -765,11 +948,51 @@ public class SubstructureQuery extends Query
 
 
             /*
-             * Selects the molecules of a segment that have the selected features of the fingerprint; returns false
-             * when the segment has no molecule that has them all.
+             * Selects, for a SMARTS pattern with atoms or bonds that only an atom or a bond with a configuration
+             * matches, the molecules of a segment that are marked to have so many of them; returns false when the
+             * segment has no such molecule. A segment is asked only when its molecules have their marks.
              */
-            private boolean selectFeatures(LeafReaderContext context, List<DocIdSetIterator> selected)
-                    throws IOException
+            private boolean selectStereo(LeafReaderContext context, List<DocIdSetIterator> selected) throws IOException
+            {
+                int atoms = smarts.getConfiguredAtomCount();
+                int bonds = smarts.getConfiguredBondCount();
+
+                if(atoms == 0 && bonds == 0)
+                    return true;
+
+                FingerprintBitMapping mapping = new FingerprintBitMapping();
+                TermsEnum termsEnum = getMarks(context);
+
+                if(termsEnum == null)
+                    return true;
+
+                if(atoms > 0)
+                {
+                    if(!termsEnum.seekExact(new BytesRef(mapping.bitAsString(AtomKinds.getStereoAtomMark(atoms)))))
+                        return false;
+
+                    selected.add(termsEnum.postings(null, PostingsEnum.NONE));
+                }
+
+                if(bonds > 0)
+                {
+                    if(!termsEnum.seekExact(new BytesRef(mapping.bitAsString(AtomKinds.getStereoBondMark(bonds)))))
+                        return false;
+
+                    selected.add(termsEnum.postings(null, PostingsEnum.NONE));
+                }
+
+                return true;
+            }
+
+
+            /*
+             * Selects the molecules of a segment that have the selected features of the given ones (their terms,
+             * from the rarest feature, and the atoms of the query that they cover); returns false when the segment
+             * has no molecule that has them all.
+             */
+            private boolean selectFeatures(LeafReaderContext context, List<DocIdSetIterator> selected,
+                    BytesRef[][] terms, int[][] atoms) throws IOException
             {
                 final int maxSize = 32;
                 final int atomCoverage = 2;
