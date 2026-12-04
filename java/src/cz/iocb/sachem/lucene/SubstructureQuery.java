@@ -29,6 +29,7 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BitSetIterator;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.openscience.cdk.CDKConstants;
@@ -72,6 +73,28 @@ public class SubstructureQuery extends Query
     private final Query subquery;
     private final ArrayList<SingleSubstructureQuery> singles;
     final String name;
+
+    /*
+     * What an estimate may read of an index: the molecules that have the rarest of the features that select the
+     * candidates of a query, which a search has to read all, and the candidates that it matches with the query; and
+     * the iterations that matching a candidate may take, after which the candidate is taken to match.
+     */
+    private static final long estimateCost = 50000;
+    private static final long estimateIterations = 10000;
+
+    /*
+     * The candidates that an estimate matches: so many at first, and more and more of them as long as fewer than so
+     * many of those matched do match.
+     */
+    private static final int[] estimateMatches = { 32, 256, 2048 };
+    private static final int estimateFewFound = 8;
+
+    /* the parts of a segment that an estimate reads when it may not read it whole */
+    private static final int estimateParts = 8;
+
+    /* the last estimate, with the key of the reader of the index that it holds for */
+    private Object estimateKey = null;
+    private double estimateValue;
 
 
     public SubstructureQuery(String field, String query, SearchMode searchMode, ChargeMode chargeMode,
@@ -140,12 +163,26 @@ public class SubstructureQuery extends Query
 
 
     /*
-     * Estimates the fraction of the molecules of an index that the query finds. No more molecules match a query than
-     * have the rarest of its fingerprint features, whose frequency is taken from the largest segment, as a sample of
-     * the index; the molecules that a query is searched as are counted together.
+     * Estimates the fraction of the molecules of an index that the query finds, for the planner of the database and
+     * for a search that only probes the index.
+     *
+     * No more molecules match a query than have the rarest of its fingerprint features, whose frequency is taken from
+     * the largest segment, as a sample of the index. That bound is close for a query that many molecules match, but
+     * a query that few molecules match has mostly features that many more molecules have. So the candidates of the
+     * query are counted as a search selects them, by the features together, and some of them are matched with the
+     * query (see SingleSubstructureQuery.estimate): in the whole index when the query has so few candidates that it
+     * costs little, in a sample of it otherwise, where the bound still holds. The molecules that a query is searched
+     * as are counted together. The last estimate is kept: the planner asks for it, and then a search that probes
+     * does.
      */
-    public double estimate(IndexSearcher searcher) throws IOException
+    public synchronized double estimate(IndexSearcher searcher) throws IOException
     {
+        IndexReader.CacheHelper helper = searcher.getIndexReader().getReaderCacheHelper();
+        Object key = helper != null ? helper.getKey() : null;
+
+        if(estimateKey != null && key == estimateKey)
+            return estimateValue;
+
         LeafReaderContext sample = getSample(searcher);
 
         if(sample == null)
@@ -168,13 +205,15 @@ public class SubstructureQuery extends Query
                 for(long frequency : kinds.frequencies)
                     least = Math.min(least, frequency);
 
-            if(least == Long.MAX_VALUE)
-                return 1;
+            double bound = least == Long.MAX_VALUE ? 1 : least / (double) sample.reader().maxDoc();
 
-            fraction += least / (double) sample.reader().maxDoc();
+            fraction += single.estimate(searcher, Math.max(estimateCost / singles.size(), 1), bound);
         }
 
-        return Math.min(fraction, 1);
+        estimateValue = Math.min(fraction, 1);
+        estimateKey = key;
+
+        return estimateValue;
     }
 
 
@@ -576,6 +615,161 @@ public class SubstructureQuery extends Query
         }
 
 
+        /*
+         * Estimates the fraction of the molecules of an index that the query finds, by its candidates.
+         *
+         * The candidates are selected in the segments as a search selects them, from the largest segment, and are
+         * counted. Reading them costs as much as reading the molecules that have the rarest of the selecting
+         * features, so the given cost says how many such molecules may be read: a segment that has more of them is
+         * read only in a few parts spread over it, in which there are about so many of them, and the segments after
+         * it are not read at all. A query that has few candidates is thus counted in the whole index, as a search of
+         * it reads little more. Then some of the candidates, spread evenly among those counted, are matched with
+         * the query, and the candidates are taken to match as often as these do; when few of them match, more
+         * candidates are matched, as a query whose candidates seldom match would be taken to find nothing. A query
+         * none of whose matched candidates matches is taken to find half a molecule among so many candidates; an
+         * exact search, which finds the records of one molecule however many candidates it has, half a molecule
+         * among all of them.
+         *
+         * The estimate of a query counted in a part of the index is no more than the given bound, which was taken
+         * from a sample of the index as well; a query counted in the whole index needs no bound.
+         */
+        double estimate(IndexSearcher searcher, long cost, double bound) throws IOException
+        {
+            SingleSubstructureWeight weight = new SingleSubstructureWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, 1);
+
+            List<LeafReaderContext> leaves = new ArrayList<LeafReaderContext>(searcher.getIndexReader().leaves());
+            leaves.sort(Comparator.comparingInt((LeafReaderContext leaf) -> leaf.reader().maxDoc()).reversed());
+
+            List<LeafReaderContext> read = new ArrayList<LeafReaderContext>();
+            List<int[]> candidates = new ArrayList<int[]>();
+            List<Integer> counts = new ArrayList<Integer>();
+            boolean whole = true;
+            double molecules = 0;
+            long total = 0;
+
+            for(LeafReaderContext leaf : leaves)
+            {
+                int limit = leaf.reader().maxDoc();
+
+                if(limit == 0)
+                    continue;
+
+                if(cost <= 0)
+                {
+                    whole = false;
+                    break;
+                }
+
+                DocIdSetIterator iterator = weight.getCandidates(leaf);
+                int parts = 1;
+                int size = limit;
+
+                if(iterator != null)
+                {
+                    long needed = Math.max(iterator.cost(), 1);
+
+                    if(needed > cost)
+                    {
+                        parts = estimateParts;
+                        size = (int) Math.max(limit * (double) cost / needed / parts, 1);
+                        whole = false;
+                    }
+
+                    cost -= Math.min(needed, cost);
+                }
+
+                Bits live = leaf.reader().getLiveDocs();
+                int[] docs = new int[16];
+                int count = 0;
+                int doc = -1;
+
+                for(int part = 0; part < parts && iterator != null && doc != DocIdSetIterator.NO_MORE_DOCS; part++)
+                {
+                    int begin = (int) ((long) limit * part / parts);
+                    int end = Math.min(begin + size, limit);
+
+                    if(doc < begin)
+                        doc = iterator.advance(begin);
+
+                    for(; doc < end; doc = iterator.nextDoc())
+                    {
+                        if(live != null && !live.get(doc))
+                            continue;
+
+                        if(count == docs.length)
+                            docs = Arrays.copyOf(docs, 2 * count);
+
+                        docs[count++] = doc;
+                    }
+                }
+
+                /* of the molecules that were read, so many are not deleted as of the whole segment */
+                molecules += Math.min((double) size * parts, limit) * leaf.reader().numDocs() / limit;
+                total += count;
+
+                read.add(leaf);
+                candidates.add(docs);
+                counts.add(count);
+            }
+
+            if(molecules <= 0)
+                return 0;
+
+            int[] matches = null;
+
+            for(int number : estimateMatches)
+                if(matches == null || matches[1] < estimateFewFound && matches[0] < total)
+                    matches = match(weight, read, candidates, counts, total, number);
+
+            double found = 0.5;
+
+            if(matches[1] > 0)
+                found = total * (double) matches[1] / matches[0];
+            else if(matches[0] > 0 && searchMode != SearchMode.EXACT)
+                found = total * 0.5 / matches[0];
+
+            double fraction = found / molecules;
+
+            return whole ? Math.min(fraction, 1) : Math.min(fraction, bound);
+        }
+
+
+        /*
+         * Matches so many of the given candidates of the given segments with the query, spread evenly among them;
+         * returns how many of them were matched and how many of those match.
+         */
+        private int[] match(SingleSubstructureWeight weight, List<LeafReaderContext> segments, List<int[]> candidates,
+                List<Integer> counts, long total, int number) throws IOException
+        {
+            long step = Math.max((total + number - 1) / number, 1);
+            long limit = iterationLimit > 0 ? Math.min(iterationLimit, estimateIterations) : estimateIterations;
+            long index = 0;
+            int matched = 0;
+            int found = 0;
+
+            for(int i = 0; i < segments.size(); i++)
+            {
+                SingleSubstructureWeight.SingleSubstructureScorer scorer = null;
+
+                for(int j = 0; j < counts.get(i); j++)
+                {
+                    if(index++ % step != step / 2)
+                        continue;
+
+                    if(scorer == null)
+                        scorer = weight.new SingleSubstructureScorer(segments.get(i), DocIdSetIterator.empty());
+
+                    matched++;
+
+                    if(scorer.isValid(candidates.get(i)[j], limit))
+                        found++;
+                }
+            }
+
+            return new int[] { matched, found };
+        }
+
+
         @Override
         public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException
         {
@@ -722,31 +916,33 @@ public class SubstructureQuery extends Query
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) throws IOException
             {
-                DocIdSetIterator candidates;
-                TermsEnum marks = variedTerms != null ? getMarks(context) : null;
-
-                if(smarts != null)
-                {
-                    candidates = selectPatternCandidates(context);
-                }
-                else if(marks != null)
-                {
-                    candidates = selectVariedCandidates(context, marks);
-                }
-                else if(allWeight != null)
-                {
-                    Scorer scorer = allWeight.scorer(context);
-                    candidates = scorer != null ? scorer.iterator() : null;
-                }
-                else
-                {
-                    candidates = selectCandidates(context);
-                }
+                DocIdSetIterator candidates = getCandidates(context);
 
                 if(candidates == null)
                     return null;
 
                 return new DefaultScorerSupplier(new SingleSubstructureScorer(context, candidates));
+            }
+
+
+            /* gives the molecules of a segment that can match the query, by what the segment keeps of them */
+            DocIdSetIterator getCandidates(LeafReaderContext context) throws IOException
+            {
+                TermsEnum marks = variedTerms != null ? getMarks(context) : null;
+
+                if(smarts != null)
+                    return selectPatternCandidates(context);
+
+                if(marks != null)
+                    return selectVariedCandidates(context, marks);
+
+                if(allWeight != null)
+                {
+                    Scorer scorer = allWeight.scorer(context);
+                    return scorer != null ? scorer.iterator() : null;
+                }
+
+                return selectCandidates(context);
             }
 
 
@@ -1092,13 +1288,25 @@ public class SubstructureQuery extends Query
 
                 boolean isValid() throws IOException
                 {
-                    molDocValue.advanceExact(docID);
+                    return isValid(docID, iterationLimit);
+                }
+
+
+                /*
+                 * Matches a molecule of the segment with the query; the molecules are to be given in their order. A
+                 * molecule that the limit of the iterations does not let decide is taken to match.
+                 */
+                boolean isValid(int molecule, long limit) throws IOException
+                {
+                    if(!molDocValue.advanceExact(molecule))
+                        return false;
+
                     BytesRef ref = molDocValue.binaryValue();
                     byte[] target = Arrays.copyOfRange(ref.bytes, ref.offset, ref.offset + ref.length);
 
                     try
                     {
-                        score = isomorphism.match(target, iterationLimit);
+                        score = isomorphism.match(target, limit);
 
                         if(score == Float.NEGATIVE_INFINITY)
                             throw new RuntimeException();

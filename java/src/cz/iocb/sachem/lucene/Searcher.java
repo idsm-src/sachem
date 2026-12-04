@@ -549,8 +549,8 @@ public class Searcher
 
     /*
      * Estimates the number of the molecules that a substructure query finds in the index, for the planner of the
-     * database: cheaply, by the frequencies of the fingerprint bits of the query. Returns -1 when it cannot tell,
-     * like for a query that cannot be read, which the search itself reports then.
+     * database: by the candidates of the query, some of which are matched with it (see SubstructureQuery.estimate).
+     * Returns -1 when it cannot tell, like for a query that cannot be read, which the search itself reports then.
      */
     public long subestimate(byte[] molecule, SearchMode searchMode, ChargeMode chargeMode, IsotopeMode isotopeMode,
             RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode, TautomerMode tautomerMode,

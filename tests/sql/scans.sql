@@ -12,7 +12,8 @@ explain (costs off) select id from molecules where is_similar(molfile, 'c1ccccc1
 explain (costs off) select count(*) from molecules where has_substructure(molfile, 'c1ccccc1') and id > 100000;
 
 -- the planner takes the numbers of the rows that the conditions find from the index: of a substructure condition by
--- the features of the query, of a similarity condition by a sample of the molecules
+-- the candidates of the query, some of which the index matches with it, of a similarity condition by a sample of the
+-- molecules
 create function estimated(query text) returns bigint language plpgsql as
 $$
     declare
@@ -32,6 +33,17 @@ select threshold, found, estimated between found / 2 - 10 and found * 2 + 10 as 
             estimated(format('select * from similarity_search(''molecules_index'', ''c1ccccc1'', %s)',
                     threshold)) as searched
         from (values (0.5::float4), (0.3), (0.2), (0.1)) as thresholds (threshold)) as estimates;
+
+-- a query that few of the molecules having its rarest feature match, like an anion among the acids
+select query, mode, found, estimated between found / 2 and found * 2 + 1 as estimated_so
+    from (select query, mode,
+            (select count(*) from molecules where molfile @> substructure_query(query, mode)) as found,
+            estimated(format('select id from molecules where molfile @> substructure_query(%L, %L)', query,
+                    mode)) as estimated
+        from (values ('c1ccccc1', 'SUBSTRUCTURE'::search_mode), ('CC(=O)Oc1ccccc1', 'SUBSTRUCTURE'),
+                ('OC(=O)c1ccccc1O', 'SUBSTRUCTURE'), ('[O-]C(=O)C', 'SUBSTRUCTURE'), ('C[N+](C)(C)C', 'SUBSTRUCTURE'),
+                ('[nH]', 'SMARTS'), ('[CX3](=O)[OX2H1]', 'SMARTS'), ('CCO', 'EXACT')) as queries (query, mode))
+            as estimates;
 
 drop function estimated;
 

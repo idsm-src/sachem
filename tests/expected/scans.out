@@ -48,7 +48,8 @@ explain (costs off) select count(*) from molecules where has_substructure(molfil
 (4 rows)
 
 -- the planner takes the numbers of the rows that the conditions find from the index: of a substructure condition by
--- the features of the query, of a similarity condition by a sample of the molecules
+-- the candidates of the query, some of which the index matches with it, of a similarity condition by a sample of the
+-- molecules
 create function estimated(query text) returns bigint language plpgsql as
 $$
     declare
@@ -74,6 +75,28 @@ select threshold, found, estimated between found / 2 - 10 and found * 2 + 10 as 
        0.2 |   970 | t            | t
        0.1 |  1924 | t            | t
 (4 rows)
+
+-- a query that few of the molecules having its rarest feature match, like an anion among the acids
+select query, mode, found, estimated between found / 2 and found * 2 + 1 as estimated_so
+    from (select query, mode,
+            (select count(*) from molecules where molfile @> substructure_query(query, mode)) as found,
+            estimated(format('select id from molecules where molfile @> substructure_query(%L, %L)', query,
+                    mode)) as estimated
+        from (values ('c1ccccc1', 'SUBSTRUCTURE'::search_mode), ('CC(=O)Oc1ccccc1', 'SUBSTRUCTURE'),
+                ('OC(=O)c1ccccc1O', 'SUBSTRUCTURE'), ('[O-]C(=O)C', 'SUBSTRUCTURE'), ('C[N+](C)(C)C', 'SUBSTRUCTURE'),
+                ('[nH]', 'SMARTS'), ('[CX3](=O)[OX2H1]', 'SMARTS'), ('CCO', 'EXACT')) as queries (query, mode))
+            as estimates;
+      query       |     mode     | found | estimated_so 
+------------------+--------------+-------+--------------
+ c1ccccc1         | SUBSTRUCTURE |  1487 | t
+ CC(=O)Oc1ccccc1  | SUBSTRUCTURE |    18 | t
+ OC(=O)c1ccccc1O  | SUBSTRUCTURE |     3 | t
+ [O-]C(=O)C       | SUBSTRUCTURE |     9 | t
+ C[N+](C)(C)C     | SUBSTRUCTURE |     6 | t
+ [nH]             | SMARTS       |   144 | t
+ [CX3](=O)[OX2H1] | SMARTS       |   181 | t
+ CCO              | EXACT        |     0 | t
+(8 rows)
 
 drop function estimated;
 -- the identifiers that an index-only scan returns are those of the rows
