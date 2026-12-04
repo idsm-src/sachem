@@ -100,6 +100,31 @@ typedef struct
 VF2Undo;
 
 
+#define STEREO_FRAME_NONE           0       /* the query does not have the atoms that would tell the configuration */
+#define STEREO_FRAME_TETRAHEDRAL    1       /* the neighbours of an atom */
+#define STEREO_FRAME_ENDS           2       /* the neighbours of the atoms at the ends of a double bond or of cumulated ones */
+
+
+/*
+ * An atom or a bond of a query whose stereo a mapping is to keep, with the atoms of the query that its configuration is
+ * told by: the neighbours of a tetrahedral atom, in the order of their indexes; or the neighbours of the two atoms at
+ * the ends of a double bond, or of cumulated double bonds that have the atom or the bond in their middle, two for each
+ * end, the one of the lower index first. MAX_ATOM_IDX stands for a neighbour that the query does not have. A mapping is
+ * compared as soon as it maps all these atoms, so that the mappings that only extend a wrong one are not looked for.
+ */
+typedef struct
+{
+    int16_t item;                       /* the atom, or the bond increased by one and negated */
+    int16_t length;                     /* the pairs that a mapping has when the stereo can be compared */
+    int8_t kind;
+    int8_t size;                        /* the number of the neighbours of a tetrahedral atom */
+    AtomIdx atoms[4];
+    AtomIdx ends[2];                    /* the atoms at the ends, and the atoms before them from the middle */
+    AtomIdx befores[2];
+}
+VF2Stereo;
+
+
 /*
  * The tautomerism of a query that stands for all its tautomers, by which the matcher tells whether a mapping of the
  * query maps one of them.
@@ -218,6 +243,14 @@ typedef struct VF2State
     int16_t *restrict sources;
 
     /*
+     * The atoms and the bonds of the query whose stereo a mapping is to keep, in the order of the lengths at which
+     * they are compared, and the first of them for every length.
+     */
+    int stereoCount;
+    VF2Stereo *restrict stereos;
+    int16_t *restrict stereoStarts;
+
+    /*
      * The patterns of a query that is a SMARTS pattern, and the one of them that this matcher matches: the query
      * itself or a recursive environment of it.
      */
@@ -298,23 +331,176 @@ static inline bool is_extended_cis_trans(const Molecule *restrict molecule, Bond
 }
 
 
+/*
+ * Finds the atoms at the ends of the cumulated double bonds that go from two atoms on (from each of them through its
+ * given neighbour), with the atoms before them and their other neighbours, by which the configuration of the middle
+ * of the bonds is told. Returns false when an end is no such atom (it has no other neighbour, or too many).
+ */
+static inline bool vf2stereo_find_ends(VF2Stereo *restrict stereo, const Molecule *restrict query, const AtomIdx atoms[2], const AtomIdx neighbours[2])
+{
+    int count = 0;
+
+    for(int i = 0; i < 2; i++)
+    {
+        AtomIdx atom = atoms[i];
+        AtomIdx bonded = neighbours[i];
+
+        /* cumulated bonds that make a cycle have no end */
+        for(int step = 0; step < query->atomCount; step++)
+        {
+            AtomIdx *restrict list = molecule_get_bonded_atom_list(query, bonded);
+            MolSize size = molecule_get_bonded_atom_list_size(query, bonded);
+
+            if(size == 3)
+            {
+                stereo->ends[i] = bonded;
+                stereo->befores[i] = atom;
+
+                for(int j = 0; j < 3; j++)
+                    if(list[j] != atom)
+                        stereo->atoms[count++] = list[j];
+
+                break;
+            }
+            else if(size == 2)
+            {
+                AtomIdx next = molecule_get_opposite_atom(query, bonded, atom);
+
+                if(molecule_get_bond_type(query, molecule_get_bond(query, bonded, next)) != BOND_DOUBLE)
+                {
+                    stereo->ends[i] = bonded;
+                    stereo->befores[i] = atom;
+                    stereo->atoms[count++] = next;
+                    stereo->atoms[count++] = MAX_ATOM_IDX;
+                    break;
+                }
+
+                atom = bonded;
+                bonded = next;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if(count != 2 * (i + 1))
+            return false;
+    }
+
+    sort_bond_atoms(stereo->atoms);
+    return true;
+}
+
+
+/* describes an atom of a query that has stereo */
+static inline void vf2stereo_set_atom(VF2Stereo *restrict stereo, const Molecule *restrict query, AtomIdx atom)
+{
+    uint8_t queryStereo = molecule_get_atom_stereo(query, atom);
+    AtomIdx *restrict list = molecule_get_bonded_atom_list(query, atom);
+    MolSize size = molecule_get_bonded_atom_list_size(query, atom);
+
+    stereo->item = atom;
+    stereo->kind = STEREO_FRAME_NONE;
+    stereo->size = 0;
+
+    /* an atom whose configuration is not defined only asks, in an exact search, for an atom that has none either */
+    if(queryStereo == TETRAHEDRAL_STEREO_UNDEFINED)
+        return;
+
+    if(is_extended_tetrahedral_centre(query, atom))
+    {
+        if(vf2stereo_find_ends(stereo, query, (AtomIdx[2]) { atom, atom }, (AtomIdx[2]) { list[0], list[1] }))
+            stereo->kind = STEREO_FRAME_ENDS;
+    }
+    else if(size == 3 || size == 4)
+    {
+        for(int i = 0; i < size; i++)
+            stereo->atoms[i] = list[i];
+
+        if(size == 3)
+            stereo->atoms[3] = MAX_ATOM_IDX;
+
+        sort_stereo_atoms(stereo->atoms);
+
+        stereo->kind = STEREO_FRAME_TETRAHEDRAL;
+        stereo->size = (int8_t) size;
+    }
+}
+
+
+/* describes a bond of a query that has stereo */
+static inline void vf2stereo_set_bond(VF2Stereo *restrict stereo, const Molecule *restrict query, BondIdx bond)
+{
+    uint8_t queryStereo = molecule_get_bond_stereo(query, bond);
+    AtomIdx *restrict bondAtoms = molecule_bond_atoms(query, bond);
+
+    stereo->item = (int16_t) (-1 - bond);
+    stereo->kind = STEREO_FRAME_NONE;
+    stereo->size = 0;
+
+    if(queryStereo == BOND_STEREO_UNDEFINED)
+        return;
+
+    if(is_extended_cis_trans(query, bond))
+    {
+        if(vf2stereo_find_ends(stereo, query, (AtomIdx[2]) { bondAtoms[0], bondAtoms[1] }, (AtomIdx[2]) { bondAtoms[1], bondAtoms[0] }))
+            stereo->kind = STEREO_FRAME_ENDS;
+
+        return;
+    }
+
+    int count = 0;
+
+    for(int i = 0; i < 2; i++)
+    {
+        AtomIdx *restrict list = molecule_get_bonded_atom_list(query, bondAtoms[i]);
+        MolSize size = molecule_get_bonded_atom_list_size(query, bondAtoms[i]);
+
+        if(size < 2 || size > 3)
+            return;
+
+        for(int j = 0; j < size; j++)
+            if(list[j] != bondAtoms[1 - i])
+                stereo->atoms[count++] = list[j];
+
+        if(size == 2)
+            stereo->atoms[count++] = MAX_ATOM_IDX;
+
+        stereo->ends[i] = bondAtoms[i];
+        stereo->befores[i] = bondAtoms[1 - i];
+    }
+
+    sort_bond_atoms(stereo->atoms);
+    stereo->kind = STEREO_FRAME_ENDS;
+}
+
+
 static inline size_t vf2state_mem_size(const uint8_t *restrict data, bool extended)
 {
     int atomCount = (*(data + 0) << 8 | *(data + 1)) + (*(data + 2) << 8 | *(data + 3));
+    int bondCount = *(data + 6) << 8 | *(data + 7);
 
     if(extended)
+    {
         atomCount += *(data + 4) << 8 | *(data + 5);
+        bondCount += *(data + 4) << 8 | *(data + 5);
+    }
 
     return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo)) +
-            align_size(2 * atomCount * sizeof(int16_t)) + align_size((2 * atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t);
+            align_size(2 * atomCount * sizeof(int16_t)) + align_size((2 * atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t) +
+            align_size((atomCount + bondCount) * sizeof(VF2Stereo)) + align_size((atomCount + 2) * sizeof(int16_t));
 }
 
 
 static inline size_t vf2state_extended_mem_size(const Molecule *restrict molecule)
 {
     int atomCount = molecule->heavyAtomCount + molecule->hydrogenAtomCount;
+    int bondCount = molecule->heavyBondCount + molecule->hydrogenBondCount;
+
     return align_size(sizeof(VF2State)) + 3 * align_size(atomCount * sizeof(AtomIdx)) + align_size(atomCount * sizeof(VF2Undo)) +
-            align_size(2 * atomCount * sizeof(int16_t)) + align_size((2 * atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t);
+            align_size(2 * atomCount * sizeof(int16_t)) + align_size((2 * atomCount + 1) * sizeof(uint64_t)) + sizeof(uint64_t) +
+            align_size((atomCount + bondCount) * sizeof(VF2Stereo)) + align_size((atomCount + 2) * sizeof(int16_t));
 }
 
 
@@ -353,6 +539,9 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
 
     /* a tautomerism has no more parts than atoms */
     int16_t *restrict sources = (int16_t *) alloc_memory(&memory, 2 * queryAtomCount * sizeof(int16_t));
+
+    VF2Stereo *restrict stereos = (VF2Stereo *) alloc_memory(&memory, (queryAtomCount + query->bondCount) * sizeof(VF2Stereo));
+    int16_t *restrict stereoStarts = (int16_t *) alloc_memory(&memory, (queryAtomCount + 2) * sizeof(int16_t));
 
     /* the memory is aligned to four bytes */
     memory += -(uintptr_t) memory & (sizeof(uint64_t) - 1);
@@ -426,6 +615,89 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
     vf2state->sources = sources;
     vf2state->smarts = NULL;
     vf2state->pattern = NULL;
+
+
+    /*
+     * The atoms and the bonds of the query whose stereo a mapping is to keep, each with the length that a mapping has
+     * once it maps the atoms that the stereo is compared by, in the order of those lengths.
+     */
+    int stereoCount = 0;
+
+    if(stereoMode == STEREO_STRICT && query->atomStereo != NULL && query->bondStereo != NULL)
+    {
+        int16_t positions[queryAtomCount + 1];
+
+        for(int i = 0; i < queryAtomCount; i++)
+            positions[queryOrder[i]] = (int16_t) i;
+
+        for(AtomIdx atom = 0; atom < queryAtomCount; atom++)
+            if(molecule_get_atom_stereo(query, atom) != TETRAHEDRAL_STEREO_NONE)
+                vf2stereo_set_atom(stereos + stereoCount++, query, atom);
+
+        for(BondIdx bond = 0; bond < query->bondCount; bond++)
+            if(molecule_get_bond_stereo(query, bond) != BOND_STEREO_NONE)
+                vf2stereo_set_bond(stereos + stereoCount++, query, bond);
+
+        for(int i = 0; i < stereoCount; i++)
+        {
+            VF2Stereo *restrict stereo = stereos + i;
+            int16_t last = 0;
+
+            if(stereo->item >= 0)
+            {
+                last = positions[stereo->item];
+            }
+            else
+            {
+                AtomIdx *restrict bondAtoms = molecule_bond_atoms(query, (BondIdx) (-1 - stereo->item));
+
+                last = positions[bondAtoms[0]] > positions[bondAtoms[1]] ? positions[bondAtoms[0]] : positions[bondAtoms[1]];
+            }
+
+            if(stereo->kind != STEREO_FRAME_NONE)
+                for(int j = 0; j < 4; j++)
+                    if(stereo->atoms[j] != MAX_ATOM_IDX && positions[stereo->atoms[j]] > last)
+                        last = positions[stereo->atoms[j]];
+
+            if(stereo->kind == STEREO_FRAME_ENDS)
+            {
+                for(int j = 0; j < 2; j++)
+                {
+                    if(positions[stereo->ends[j]] > last)
+                        last = positions[stereo->ends[j]];
+
+                    if(positions[stereo->befores[j]] > last)
+                        last = positions[stereo->befores[j]];
+                }
+            }
+
+            stereo->length = (int16_t) (last + 1);
+        }
+
+        /* in the order of the lengths */
+        for(int i = 1; i < stereoCount; i++)
+        {
+            VF2Stereo stereo = stereos[i];
+            int j = i;
+
+            for(; j > 0 && stereos[j - 1].length > stereo.length; j--)
+                stereos[j] = stereos[j - 1];
+
+            stereos[j] = stereo;
+        }
+    }
+
+    for(int length = 0, i = 0; length <= queryAtomCount + 1; length++)
+    {
+        while(i < stereoCount && stereos[i].length < length)
+            i++;
+
+        stereoStarts[length] = (int16_t) i;
+    }
+
+    vf2state->stereoCount = stereoCount;
+    vf2state->stereos = stereos;
+    vf2state->stereoStarts = stereoStarts;
 
     return vf2state;
 }
@@ -1231,306 +1503,81 @@ static inline __attribute__((always_inline)) void vf2state_add_pair(VF2State *re
 }
 
 
-static inline bool vf2state_is_stereo_valid(const VF2State *restrict vf2state)
+/*
+ * Tells whether a mapping that maps the atoms by which the stereo of an atom or a bond of the query is compared keeps
+ * that stereo. A query asks nothing by an atom or a bond without stereo. In an exact search, a configuration that is
+ * not defined is to be undefined in the molecule too, and a defined one defined; otherwise an atom or a bond of the
+ * molecule that has no configuration matches any, and a configuration is to be the same when the query has the atoms
+ * that tell it.
+ */
+static inline bool vf2state_is_item_stereo_valid(const VF2State *restrict vf2state, const VF2Stereo *restrict stereo)
 {
     const Molecule *restrict query = vf2state->query;
     const Molecule *restrict target = vf2state->target;
 
-    int queryAtomCount = query->atomCount;
-    int queryBondCount = query->bondCount;
+    uint8_t queryStereo;
+    uint8_t targetStereo;
 
-
-    for(AtomIdx queryAtomIdx = 0; queryAtomIdx < queryAtomCount; queryAtomIdx++)
+    if(stereo->item >= 0)
     {
-        uint8_t queryStereo = molecule_get_atom_stereo(query, queryAtomIdx);
+        queryStereo = molecule_get_atom_stereo(query, stereo->item);
+        targetStereo = molecule_get_atom_stereo(target, vf2state->queryCore[stereo->item]);
+    }
+    else
+    {
+        BondIdx queryBond = (BondIdx) (-1 - stereo->item);
+        AtomIdx *restrict bondAtoms = molecule_bond_atoms(query, queryBond);
 
-        AtomIdx targetAtomIdx = vf2state->queryCore[queryAtomIdx];
-        uint8_t targetStereo = molecule_get_atom_stereo(target, targetAtomIdx);
-
-        if(queryStereo == TETRAHEDRAL_STEREO_UNDEFINED)
-        {
-            if(vf2state->searchMode == SEARCH_EXACT && targetStereo != TETRAHEDRAL_STEREO_UNDEFINED)
-                return false;
-        }
-        else if(queryStereo != TETRAHEDRAL_STEREO_NONE)
-        {
-            if(vf2state->searchMode == SEARCH_EXACT && targetStereo == TETRAHEDRAL_STEREO_UNDEFINED)
-                return false;
-
-            if(targetStereo == TETRAHEDRAL_STEREO_NONE || targetStereo == TETRAHEDRAL_STEREO_UNDEFINED)
-                continue;
-
-
-            if(is_extended_tetrahedral_centre(query, queryAtomIdx))
-            {
-                AtomIdx queryTerminalAtoms[2];
-                AtomIdx queryPreTerminalAtoms[2];
-                AtomIdx queryAtoms[4];
-                MolSize listSize = 0;
-
-                for(int i = 0; i < 2; i++)
-                {
-                    AtomIdx atom = queryAtomIdx;
-                    AtomIdx bonded = molecule_get_bonded_atom_list(query, queryAtomIdx)[i];
-
-                    while(true)
-                    {
-                        MolSize newListSize = molecule_get_bonded_atom_list_size(query, bonded);
-
-                        if(newListSize == 3)
-                        {
-                            queryTerminalAtoms[i] = bonded;
-                            queryPreTerminalAtoms[i] = atom;
-
-                            for(int j = 0; j < 3; j++)
-                            {
-                                AtomIdx o = molecule_get_bonded_atom_list(query, bonded)[j];
-
-                                if(o == atom)
-                                    continue;
-
-                                queryAtoms[listSize++] = o;
-                            }
-
-                            break;
-                        }
-                        else if(newListSize == 2)
-                        {
-                            AtomIdx next = molecule_get_opposite_atom(query, bonded, atom);
-
-                            if(molecule_get_bond_type(query, molecule_get_bond(query, bonded, next)) != BOND_DOUBLE)
-                            {
-                                queryTerminalAtoms[i] = bonded;
-                                queryPreTerminalAtoms[i] = atom;
-                                queryAtoms[listSize++] = next;
-                                queryAtoms[listSize++] = MAX_ATOM_IDX;
-                                break;
-                            }
-
-                            atom = bonded;
-                            bonded = next;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                if(listSize < 4)
-                    continue;
-
-                sort_bond_atoms(queryAtoms);
-
-
-                AtomIdx targetTerminalAtom0 = vf2state->queryCore[queryTerminalAtoms[0]];
-                AtomIdx targetTerminalAtom1 = vf2state->queryCore[queryTerminalAtoms[1]];
-                AtomIdx targetPreTerminalAtom0 = vf2state->queryCore[queryPreTerminalAtoms[0]];
-                AtomIdx targetPreTerminalAtom1 = vf2state->queryCore[queryPreTerminalAtoms[1]];
-
-                AtomIdx targetAtoms[4] = { -1, -1, -1, -1 };
-
-                for(int i = 0; i < 4; i++)
-                    if(queryAtoms[i] != MAX_ATOM_IDX)
-                        targetAtoms[i] = vf2state->queryCore[queryAtoms[i]];
-
-                if(queryAtoms[1] == MAX_ATOM_IDX)
-                    targetAtoms[1] = molecule_get_last_stereo_bond_ligand(target, targetTerminalAtom0, targetPreTerminalAtom0, targetAtoms[0]);
-
-                if(queryAtoms[3] == MAX_ATOM_IDX)
-                    targetAtoms[3] = molecule_get_last_stereo_bond_ligand(target, targetTerminalAtom1, targetPreTerminalAtom1, targetAtoms[2]);
-
-                if(normalize_bond_stereo(targetAtoms, targetStereo) != queryStereo)
-                    return false;
-            }
-            else
-            {
-                AtomIdx *bondedAtomList = molecule_get_bonded_atom_list(query, queryAtomIdx);
-                MolSize listSize = molecule_get_bonded_atom_list_size(query, queryAtomIdx);
-
-                if(listSize < 3)
-                    continue;
-
-                AtomIdx queryAtoms[4];
-
-                for(int i = 0; i < listSize; i++)
-                    queryAtoms[i] = bondedAtomList[i];
-
-                if(listSize == 3)
-                    queryAtoms[3] = MAX_ATOM_IDX;
-
-                sort_stereo_atoms(queryAtoms);
-
-
-                AtomIdx targetAtoms[4] = { -1, -1, -1, -1 };
-
-                for(int i = 0; i < listSize; i++)
-                    targetAtoms[i] = vf2state->queryCore[queryAtoms[i]];
-
-                if(listSize == 3)
-                    targetAtoms[3] = molecule_get_last_chiral_ligand(target, vf2state->queryCore[queryAtomIdx], targetAtoms);
-
-                if(normalize_atom_stereo(targetAtoms, targetStereo) != queryStereo)
-                    return false;
-            }
-        }
+        queryStereo = molecule_get_bond_stereo(query, queryBond);
+        targetStereo = molecule_get_bond_stereo(target, molecule_get_bond(target, vf2state->queryCore[bondAtoms[0]], vf2state->queryCore[bondAtoms[1]]));
     }
 
+    /* the values that stand for no stereo and for an undefined one are the same for the atoms and the bonds */
+    if(queryStereo == TETRAHEDRAL_STEREO_UNDEFINED)
+        return vf2state->searchMode != SEARCH_EXACT || targetStereo == TETRAHEDRAL_STEREO_UNDEFINED;
 
-    for(BondIdx queryBondIdx = 0; queryBondIdx < queryBondCount; queryBondIdx++)
+    if(vf2state->searchMode == SEARCH_EXACT && targetStereo == TETRAHEDRAL_STEREO_UNDEFINED)
+        return false;
+
+    if(targetStereo == TETRAHEDRAL_STEREO_NONE || targetStereo == TETRAHEDRAL_STEREO_UNDEFINED || stereo->kind == STEREO_FRAME_NONE)
+        return true;
+
+    AtomIdx targetAtoms[4] = { -1, -1, -1, -1 };
+
+    if(stereo->kind == STEREO_FRAME_TETRAHEDRAL)
     {
-        uint8_t queryStereo = molecule_get_bond_stereo(query, queryBondIdx);
+        for(int i = 0; i < stereo->size; i++)
+            targetAtoms[i] = vf2state->queryCore[stereo->atoms[i]];
 
-        AtomIdx *queryBondAtoms = molecule_bond_atoms(query, queryBondIdx);
-        AtomIdx targetBondAtom0 = vf2state->queryCore[queryBondAtoms[0]];
-        AtomIdx targetBondAtom1 = vf2state->queryCore[queryBondAtoms[1]];
-        BondIdx targetBondIdx = molecule_get_bond(target, targetBondAtom0, targetBondAtom1);
-        uint8_t targetStereo = molecule_get_bond_stereo(target, targetBondIdx);
+        if(stereo->size == 3)
+            targetAtoms[3] = molecule_get_last_chiral_ligand(target, vf2state->queryCore[stereo->item], targetAtoms);
 
-        if(queryStereo == BOND_STEREO_UNDEFINED)
-        {
-            if(vf2state->searchMode == SEARCH_EXACT && targetStereo != BOND_STEREO_UNDEFINED)
-                return false;
-        }
-        else if(queryStereo != BOND_STEREO_NONE)
-        {
-            if(vf2state->searchMode == SEARCH_EXACT && targetStereo == BOND_STEREO_UNDEFINED)
-                return false;
-
-            if(targetStereo == BOND_STEREO_NONE || targetStereo == BOND_STEREO_UNDEFINED)
-                continue;
-
-
-            if(is_extended_cis_trans(query, queryBondIdx))
-            {
-                AtomIdx queryTerminalAtoms[2];
-                AtomIdx queryPreTerminalAtoms[2];
-                AtomIdx queryAtoms[4];
-                int listSize = 0;
-
-                for(int i = 0; i < 2; i++)
-                {
-                    AtomIdx atom = molecule_bond_atoms(query, queryBondIdx)[i];
-                    AtomIdx bonded = molecule_get_other_bond_atom(query, queryBondIdx, atom);
-
-
-                    while(true)
-                    {
-                        AtomIdx *newList = molecule_get_bonded_atom_list(query, bonded);
-                        MolSize newListSize = molecule_get_bonded_atom_list_size(query, bonded);
-
-                        if(newListSize == 3)
-                        {
-                            queryTerminalAtoms[i] = bonded;
-                            queryPreTerminalAtoms[i] = atom;
-
-                            for(int j = 0; j < 3; j++)
-                                if(newList[j] != atom)
-                                    queryAtoms[listSize++] = newList[j];
-
-                            break;
-                        }
-                        else if(newListSize == 2)
-                        {
-                            AtomIdx next = molecule_get_opposite_atom(query, bonded, atom);
-
-                            if(molecule_get_bond_type(query, molecule_get_bond(query, bonded, next)) != BOND_DOUBLE)
-                            {
-                                queryTerminalAtoms[i] = bonded;
-                                queryPreTerminalAtoms[i] = atom;
-                                queryAtoms[listSize++] = next;
-                                queryAtoms[listSize++] = MAX_ATOM_IDX;
-                                break;
-                            }
-
-                            atom = bonded;
-                            bonded = next;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                if(listSize < 4)
-                    continue;
-
-                sort_bond_atoms(queryAtoms);
-
-
-                AtomIdx targetTerminalAtom0 = vf2state->queryCore[queryTerminalAtoms[0]];
-                AtomIdx targetTerminalAtom1 = vf2state->queryCore[queryTerminalAtoms[1]];
-                AtomIdx targetPreTerminalAtom0 = vf2state->queryCore[queryPreTerminalAtoms[0]];
-                AtomIdx targetPreTerminalAtom1 = vf2state->queryCore[queryPreTerminalAtoms[1]];
-
-                AtomIdx targetAtoms[4] = { -1, -1, -1, -1 };
-
-                for(int i = 0; i < 4; i++)
-                    if(queryAtoms[i] != MAX_ATOM_IDX)
-                        targetAtoms[i] = vf2state->queryCore[queryAtoms[i]];
-
-                if(queryAtoms[1] == MAX_ATOM_IDX)
-                    targetAtoms[1] = molecule_get_last_stereo_bond_ligand(target, targetTerminalAtom0, targetPreTerminalAtom0, targetAtoms[0]);
-
-                if(queryAtoms[3] == MAX_ATOM_IDX)
-                    targetAtoms[3] = molecule_get_last_stereo_bond_ligand(target, targetTerminalAtom1, targetPreTerminalAtom1, targetAtoms[2]);
-
-                if(normalize_bond_stereo(targetAtoms, targetStereo) != queryStereo)
-                    return false;
-            }
-            else
-            {
-                AtomIdx *bondedAtomList0 = molecule_get_bonded_atom_list(query, queryBondAtoms[0]);
-                MolSize bondedAtomListSize0 = molecule_get_bonded_atom_list_size(query, queryBondAtoms[0]);
-
-                AtomIdx *bondedAtomList1 = molecule_get_bonded_atom_list(query, queryBondAtoms[1]);
-                MolSize bondedAtomListSize1 = molecule_get_bonded_atom_list_size(query, queryBondAtoms[1]);
-
-                if(bondedAtomListSize0 < 2 || bondedAtomListSize1 < 2)
-                    continue;
-
-
-                AtomIdx queryAtoms[4];
-
-                int idx = 0;
-
-                for(int i = 0; i < bondedAtomListSize0; i++)
-                    if(bondedAtomList0[i] != queryBondAtoms[1])
-                        queryAtoms[idx++] = bondedAtomList0[i];
-
-                if(bondedAtomListSize0 == 2)
-                    queryAtoms[idx++] = MAX_ATOM_IDX;
-
-
-                for(int i = 0; i < bondedAtomListSize1; i++)
-                    if(bondedAtomList1[i] != queryBondAtoms[0])
-                        queryAtoms[idx++] = bondedAtomList1[i];
-
-                if(bondedAtomListSize1 == 2)
-                    queryAtoms[idx] = MAX_ATOM_IDX;
-
-                sort_bond_atoms(queryAtoms);
-
-
-                AtomIdx targetAtoms[4] = { -1, -1, -1, -1 };
-
-                for(int i = 0; i < 4; i++)
-                    if(queryAtoms[i] != MAX_ATOM_IDX)
-                        targetAtoms[i] = vf2state->queryCore[queryAtoms[i]];
-
-                if(queryAtoms[1] == MAX_ATOM_IDX)
-                    targetAtoms[1] = molecule_get_last_stereo_bond_ligand(target, targetBondAtom0, targetBondAtom1, targetAtoms[0]);
-
-                if(queryAtoms[3] == MAX_ATOM_IDX)
-                    targetAtoms[3] = molecule_get_last_stereo_bond_ligand(target, targetBondAtom1, targetBondAtom0, targetAtoms[2]);
-
-                if(normalize_bond_stereo(targetAtoms, targetStereo) != queryStereo)
-                    return false;
-            }
-        }
+        return normalize_atom_stereo(targetAtoms, targetStereo) == queryStereo;
     }
 
+    for(int i = 0; i < 4; i++)
+        if(stereo->atoms[i] != MAX_ATOM_IDX)
+            targetAtoms[i] = vf2state->queryCore[stereo->atoms[i]];
+
+    /* a neighbour of an end that the query does not have is the other neighbour that the end has in the molecule */
+    for(int i = 0; i < 2; i++)
+        if(stereo->atoms[2 * i + 1] == MAX_ATOM_IDX)
+            targetAtoms[2 * i + 1] = molecule_get_last_stereo_bond_ligand(target, vf2state->queryCore[stereo->ends[i]],
+                    vf2state->queryCore[stereo->befores[i]], targetAtoms[2 * i]);
+
+    return normalize_bond_stereo(targetAtoms, targetStereo) == queryStereo;
+}
+
+
+/*
+ * Tells whether a mapping keeps the stereo of the atoms and the bonds of the query that it can be compared by since
+ * its last pair.
+ */
+static inline bool vf2state_is_stereo_valid(const VF2State *restrict vf2state)
+{
+    for(int i = vf2state->stereoStarts[vf2state->coreLength]; i < vf2state->stereoStarts[vf2state->coreLength + 1]; i++)
+        if(!vf2state_is_item_stereo_valid(vf2state, vf2state->stereos + i))
+            return false;
 
     return true;
 }
@@ -2229,9 +2276,6 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bo
     }
 
 
-    if(unlikely(vf2state->stereoMode == STEREO_STRICT) && !vf2state_is_stereo_valid(vf2state))
-            return false;
-
     if(unlikely(!vf2state_are_sgroups_valid(vf2state)))
             return false;
 
@@ -2281,8 +2325,8 @@ static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *
             {
                 vf2state_add_pair(vf2state, patterns, pairPattern);
 
-                /* a pair that tells a configuration that the pattern does not ask for is taken back at once */
-                if(!smarts || smarts_is_stereo_valid(vf2state))
+                /* a pair that tells a configuration that the query does not ask for is taken back at once */
+                if(smarts ? smarts_is_stereo_valid(vf2state) : likely(vf2state->stereoCount == 0) || vf2state_is_stereo_valid(vf2state))
                     goto recursion_entry;
 
                 recursion_return:
