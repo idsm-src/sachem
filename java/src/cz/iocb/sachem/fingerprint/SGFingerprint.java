@@ -66,8 +66,13 @@ public class SGFingerprint extends Fingerprint
         private final int[] mobiles;        /* the most mobile hydrogens that an atom can have */
         private final int[] bonds;          /* the bonds of the tautomerism of an atom, the aromatic ones included */
 
-        /* the patterns of the orders of the variable bonds, when they are known: those in which a bond is double */
-        private final int patternCount;
+        /*
+         * The parts of the tautomerism that do not depend on each other, by the variable bonds, with the numbers of
+         * the patterns of the orders of their bonds, when the patterns are known, and the patterns of its part in
+         * which a bond is double.
+         */
+        private final int[] parts;
+        private final int[] patternCounts;
         private final long[] patterns;
 
         /* the types that the variable bonds, and the elements that the variable atoms, of a skeleton can have */
@@ -81,7 +86,8 @@ public class SGFingerprint extends Fingerprint
             this.needs = null;
             this.mobiles = null;
             this.bonds = null;
-            this.patternCount = 0;
+            this.parts = null;
+            this.patternCounts = null;
             this.patterns = null;
             this.types = new int[molecule.getBondCount()][];
             this.elements = new int[molecule.getAtomCount()][];
@@ -128,8 +134,12 @@ public class SGFingerprint extends Fingerprint
 
             types = null;
             elements = null;
-            patternCount = tautomerism.getPatternCount();
+            parts = new int[molecule.getBondCount()];
+            patternCounts = new int[tautomerism.getPartCount()];
             patterns = new long[molecule.getBondCount()];
+
+            for(int part = 0; part < patternCounts.length; part++)
+                patternCounts[part] = tautomerism.getPatternCount(part);
 
             for(int i = 0; i < tautomerism.getBondCount(); i++)
             {
@@ -138,6 +148,7 @@ public class SGFingerprint extends Fingerprint
                     int bond = molecule.getBond(tautomerism.getBondAtom(i, 0), tautomerism.getBondAtom(i, 1));
 
                     variable[bond] = true;
+                    parts[bond] = tautomerism.getBondPart(i);
                     patterns[bond] = tautomerism.getBondPatterns(i);
                 }
             }
@@ -605,6 +616,7 @@ public class SGFingerprint extends Fingerprint
         private final int[] inside;         /* the variable bonds of the path that an atom has */
         private final int[] found = new int[SKELETON_ALTERNATIVE_LIMIT + 1];
         private final boolean[] choices;    /* by the choices of the orders of the variable bonds of the path */
+        private final boolean[] partChoices;
         private boolean skipped = false;    /* whether a subgraph had too many alternatives */
 
         /* the variable atoms of the subgraph of a skeleton, as the hasher has them, and the choice that is tried */
@@ -632,6 +644,7 @@ public class SGFingerprint extends Fingerprint
             this.doubles = variation != null ? new int[molecule.getAtomCount()] : null;
             this.inside = variation != null ? new int[molecule.getAtomCount()] : null;
             this.choices = variation != null ? new boolean[1 << Math.max(upperLen, 1)] : null;
+            this.partChoices = variation != null ? new boolean[1 << Math.max(upperLen, 1)] : null;
             this.variableAtoms = new int[Math.max(upperLen, 1) + 1];
             this.chosen = new int[2 * Math.max(upperLen, 1) + 1];
         }
@@ -737,32 +750,94 @@ public class SGFingerprint extends Fingerprint
 
 
         /*
-         * Tells which choices of the variable bonds of the path as single and double ones some pattern of the orders
-         * of the bonds has.
+         * Tells which choices of the variable bonds of the path as single and double ones the tautomers can have by
+         * the patterns of the orders of the bonds: the bonds of a part of the tautomerism have the orders that some
+         * pattern of the part gives them, whatever the bonds of the other parts have; those of a part whose patterns
+         * are not known can have any orders. Returns whether the patterns of all the parts of the bonds are known.
          */
-        private void findChoices(int count)
+        private boolean findChoices(int count)
         {
             Arrays.fill(choices, 0, 1 << count, false);
+            choices[0] = true;
 
-            for(int pattern = 0; pattern < variation.patternCount; pattern++)
+            boolean known = true;
+            int taken = 0;
+
+            for(int first = 0; first < count; first++)
             {
-                int choice = 0;
+                if((taken >> first & 1) != 0)
+                    continue;
 
-                for(int i = 0; i < count; i++)
-                    choice |= (int) (variation.patterns[path[variables[i]]] >>> pattern & 1) << i;
+                /* the bonds of the path that are of the part of this bond */
+                int part = variation.parts[path[variables[first]]];
+                int members = 0;
 
-                choices[choice] = true;
+                for(int i = first; i < count; i++)
+                    if(variation.parts[path[variables[i]]] == part)
+                        members |= 1 << i;
+
+                Arrays.fill(partChoices, 0, 1 << count, false);
+
+                if(variation.patternCounts[part] > 0)
+                {
+                    for(int pattern = 0; pattern < variation.patternCounts[part]; pattern++)
+                    {
+                        int choice = 0;
+
+                        for(int i = first; i < count; i++)
+                            if((members >> i & 1) != 0)
+                                choice |= (int) (variation.patterns[path[variables[i]]] >>> pattern & 1) << i;
+
+                        partChoices[choice] = true;
+                    }
+                }
+                else
+                {
+                    known = false;
+
+                    /* all the choices of the bonds of the part: the subsets of its bonds */
+                    for(int choice = members;; choice = choice - 1 & members)
+                    {
+                        partChoices[choice] = true;
+
+                        if(choice == 0)
+                            break;
+                    }
+                }
+
+                /* every choice of the bonds taken so far goes with every choice of the bonds of the part */
+                for(int choice = (1 << count) - 1; choice >= 0; choice--)
+                {
+                    if((choice & ~taken) != 0 || !choices[choice])
+                        continue;
+
+                    choices[choice] = false;
+
+                    for(int other = members;; other = other - 1 & members)
+                    {
+                        if(partChoices[other])
+                            choices[choice | other] = true;
+
+                        if(other == 0)
+                            break;
+                    }
+                }
+
+                taken |= members;
             }
+
+            return known;
         }
 
 
         /*
          * Takes the subgraph of the first bonds of the path that has variable bonds, whose hash differs among the
          * tautomers. The subgraph is hashed with every choice of its variable bonds as single and double ones that
-         * a tautomer has, when the patterns of the orders are known. Otherwise, with every choice that the atoms of
-         * the bonds allow: an atom has no more double bonds than it needs, and no fewer than it needs when its other
-         * bonds of the tautomerism are double and it has its most mobile hydrogens. Every tautomer has the subgraph
-         * with one of the hashes so found; a subgraph that has one hash is counted as any other.
+         * a tautomer has, when the patterns of the orders are known for the parts of the tautomerism that the bonds
+         * are of. Otherwise, with every such choice that the atoms of the bonds allow too: an atom has no more double
+         * bonds than it needs, and no fewer than it needs when its other bonds of the tautomerism are double and it
+         * has its most mobile hydrogens. Every tautomer has the subgraph with one of the hashes so found; a subgraph
+         * that has one hash is counted as any other.
          */
         private void addAlternatives(int length, int count)
         {
@@ -771,21 +846,12 @@ public class SGFingerprint extends Fingerprint
                 return;
 
             int size = 0;
-
-            if(variation.patternCount > 0)
-                findChoices(count);
+            boolean known = findChoices(count);
 
             for(int choice = 0; choice < 1 << count; choice++)
             {
-                if(variation.patternCount > 0)
-                {
-                    if(!choices[choice])
-                        continue;
-                }
-                else if(!isChoicePossible(choice, count))
-                {
+                if(!choices[choice] || !known && !isChoicePossible(choice, count))
                     continue;
-                }
 
                 for(int i = 0; i < count; i++)
                     hasher.retype(variables[i], (choice >> i & 1) != 0 ? BondType.DOUBLE : BondType.SINGLE);

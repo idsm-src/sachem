@@ -116,3 +116,45 @@ select mode, count(*) as queries, sum(hits) as hits, bool_and(index_compounds = 
 
 drop function found;
 drop table forms;
+
+
+--
+-- A molecule whose tautomerism has parts that do not depend on each other, like the amide groups of a peptide, has a
+-- tautomer for every choice of what its parts can have, which are too many to be taken one by one.
+--
+create table chains (id int primary key, name varchar not null, molecule text not null);
+
+insert into chains values
+    (1, 'heptaglycine', 'NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (2, 'with an imidic acid', 'NCC(=O)NCC(O)=NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (3, 'with three imidic acids', 'NCC(O)=NCC(=O)NCC(O)=NCC(=O)NCC(=O)NCC(O)=NCC(O)=O'),
+    (4, 'with a methyl imidate', 'NCC(=O)NCC(OC)=NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (5, 'with two methyl imidates', 'NCC(OC)=NCC(=O)NCC(=O)NCC(OC)=NCC(=O)NCC(=O)NCC(O)=O'),
+    (6, 'with a methylated amide', 'NCC(=O)NCC(=O)N(C)CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (7, 'with a methylated amide and a methyl imidate', 'NCC(=O)NCC(=O)N(C)CC(=O)NCC(OC)=NCC(=O)NCC(=O)NCC(O)=O'),
+    (8, 'with an amide that is no amide', 'NCC(=O)NCC(O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (9, 'with an imidate methylated at both atoms', 'NCC(=O)NCC(OC)N(C)CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (10, 'hexaglycine', 'NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+    (11, 'a peptide of other amino acids',
+        'CC(C)CC(NC(=O)C(C)NC(=O)C(CO)NC(=O)CNC(=O)C(N)Cc1ccccc1)C(=O)NC(CC(N)=O)C(=O)NC(C)C(O)=O'),
+    (12, 'the same with imidic acids',
+        'CC(C)CC(N=C(O)C(C)NC(=O)C(CO)N=C(O)CNC(=O)C(N)Cc1ccccc1)C(O)=NC(CC(O)=N)C(=O)NC(C)C(O)=O');
+
+create index chains_index on chains using sachem (molecule) include (id);
+
+create function found(query varchar, tautomer tautomer_mode = 'INCHI') returns varchar language sql as
+$$
+    select coalesce(string_agg(id::text, ' ' order by id), '-') from chains
+        where molecule operator(sachem.@>) sachem.substructure_query(query, tautomer_mode => tautomer);
+$$;
+
+select id, name, found(molecule, 'IGNORE') as ignore, found(molecule) as inchi from chains order by id;
+
+select query, found(query, 'IGNORE') as ignore, found(query) as inchi
+    from (values ('CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+            ('CC(O)=NCC(O)=NCC(O)=NCC(O)=NCC(O)=NCC(O)=NCC(O)=O'), ('COC(C)=NCC(=O)NCC(=O)NCC(OC)=NC'),
+            ('CC(=O)N(C)CC(=O)NCC(OC)=NC'), ('CC(=O)NCC(=O)NCC(=O)NCC(N)=O'),
+            ('NC(=O)CC(NC(=O)C(CC(C)C)NC(=O)C(C)NC(=O)C(CO)NC(=O)CNC(=O)CN)C(=O)NCC(O)=O')) as queries (query);
+
+drop function found;
+drop table chains;

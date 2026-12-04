@@ -123,7 +123,7 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
             VF2State *isomorphism = vf2state_create(memory, molecule, searchMode, chargeMode, isotopeMode, radicalMode, stereoMode);
 
             if(tautomerism != NULL)
-                isomorphism->tautomerism = tautomerism_create(memory + isosize + molsize, tautomerism, molecule);
+                vf2state_set_tautomerism(isomorphism, tautomerism_create(memory + isosize + molsize, tautomerism, molecule));
 
             if(smarts != NULL && smarts_create(memory + isosize + molsize + tautsize, smarts, isomorphism) == NULL)
                 throw_illegal_molecule_exception(env, "the query pattern has an atom with too many neighbours");
@@ -216,7 +216,10 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
         uint64_t concrete = isomorphism->concrete;
 
         isomorphism = vf2state_create(molmemory + targetsize, query, isomorphism->searchMode, isomorphism->chargeMode, isomorphism->isotopeMode, isomorphism->radicalMode, isomorphism->stereoMode);
-        isomorphism->tautomerism = tautomerism;
+
+        if(tautomerism != NULL)
+            vf2state_set_tautomerism(isomorphism, tautomerism);
+
         isomorphism->concrete = concrete;
     }
 

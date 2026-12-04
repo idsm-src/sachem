@@ -29,15 +29,19 @@ import org.openscience.cdk.interfaces.IBond.Order;
  * an aromatic one is aromatic in all of them, whatever its order.
  *
  * The tautomers so differ, as molecules to be searched, in the orders of the marked bonds, of which every tautomer has
- * a pattern. When the patterns are few, they are found, and a bond then has the patterns in which it is double as the
- * bits of a number.
+ * a pattern. The tautomerism falls into parts that do not depend on each other: the atoms that no bond of the
+ * tautomerism and no group joins are in different parts, and what a tautomer has in one part can be had with whatever
+ * a tautomer has in another one (the amide groups of a peptide are such parts). So the patterns are found part by
+ * part: when a part has few patterns of the orders of its marked bonds, they are found, and a bond then has the
+ * patterns of its part in which it is double as the bits of a number. The patterns of the whole are the choices of a
+ * pattern for every part, which may be too many to be found one by one.
  */
 public final class Tautomerism
 {
-    /* the most patterns of the orders of the bonds that are found, as many as a number has bits */
+    /* the most patterns of the orders of the bonds of a part that are found, as many as a number has bits */
     public static final int PATTERN_LIMIT = 64;
 
-    /* the search for the patterns is given up after so many steps */
+    /* the search for the patterns of a part is given up after so many steps */
     private static final int STEP_LIMIT = 100000;
 
 
@@ -62,20 +66,26 @@ public final class Tautomerism
     private final int[] atomBonds;
     private final int[] atomGroups;
 
+    /* the parts of the tautomerism: their number, and the part of an atom of the molecule (-1 outside) and of a bond */
+    private final int partCount;
+    private final int[] atomParts;
+    private final int[] bondParts;
+
     /*
-     * The patterns of the orders of the bonds that are not aromatic: their number, or -1 when they were not found for
-     * being too many, and for every bond the patterns in which it is double.
+     * The patterns of the orders of the bonds of a part that are not aromatic: their number by the parts, or -1 when
+     * they were not found for being too many, and for every bond the patterns of its part in which it is double.
      */
     private final long[] patterns;
-    private int patternCount = 0;
+    private final int[] patternCounts;
 
-    /* the pattern that the molecule had when its tautomerism was described: that of the tautomer that was given */
-    private int givenPattern = 0;
+    /* the patterns that the parts had when the tautomerism was described: those of the tautomer that was given */
+    private final int[] givenPatterns;
 
     /* what the search for the patterns works with */
     private int[] rests;
     private int[] opens;
     private boolean[] doubles;
+    private int[] partBonds;
     private int steps;
 
 
@@ -111,18 +121,94 @@ public final class Tautomerism
         for(int i = 0; i < bonds.length; i++)
             atomBonds[bonds[i]]++;
 
-        findPatterns();
+
+        /* the atoms of a bond of the tautomerism are in one part, and so are the atoms of a group */
+        int[] parents = new int[molecule.getAtomCount()];
+        int[] groupAtoms = new int[groupMobiles.length];
+
+        for(int i = 0; i < parents.length; i++)
+            parents[i] = i;
+
+        for(int i = 0; i < groupAtoms.length; i++)
+            groupAtoms[i] = -1;
+
+        for(int i = 0; i < aromatic.length; i++)
+            parents[find(parents, bonds[2 * i])] = find(parents, bonds[2 * i + 1]);
+
+        for(int i = 0; i < atoms.length; i++)
+        {
+            if(groups[i] < 0)
+                continue;
+
+            if(groupAtoms[groups[i]] >= 0)
+                parents[find(parents, atoms[i])] = find(parents, groupAtoms[groups[i]]);
+
+            groupAtoms[groups[i]] = atoms[i];
+        }
+
+        this.atomParts = new int[molecule.getAtomCount()];
+        this.bondParts = new int[aromatic.length];
+
+        for(int i = 0; i < atomParts.length; i++)
+            atomParts[i] = -1;
+
+        int count = 0;
+
+        for(int atom : atoms)
+        {
+            int root = find(parents, atom);
+
+            if(atomParts[root] < 0)
+                atomParts[root] = count++;
+
+            atomParts[atom] = atomParts[root];
+        }
+
+        for(int i = 0; i < aromatic.length; i++)
+            bondParts[i] = atomParts[bonds[2 * i]];
+
+        this.partCount = count;
+        this.patternCounts = new int[count];
+        this.givenPatterns = new int[count];
+
+        for(int part = 0; part < count; part++)
+            findPatterns(part);
+    }
+
+
+    private static int find(int[] parents, int item)
+    {
+        while(parents[item] != item)
+            item = parents[item] = parents[parents[item]];
+
+        return item;
     }
 
 
     /*
-     * Finds the patterns of the orders of the bonds that are not aromatic which the tautomers have: the orders are
-     * chosen bond by bond, so that no atom gets more double bonds than it needs and every atom can still get what
-     * it needs by its other bonds and its most mobile hydrogens, and a choice of all of them is a pattern when the
-     * orders of the aromatic bonds can be chosen so too, with the groups having their mobile hydrogens then.
+     * Finds the patterns of the orders of the bonds of a part that are not aromatic which the tautomers have: the
+     * orders are chosen bond by bond, so that no atom gets more double bonds than it needs and every atom can still
+     * get what it needs by its other bonds and its most mobile hydrogens, and a choice of all of them is a pattern
+     * when the orders of the aromatic bonds of the part can be chosen so too, with the groups of the part having
+     * their mobile hydrogens then.
      */
-    private void findPatterns()
+    private void findPatterns(int part)
     {
+        int count = 0;
+
+        for(int i = 0; i < aromatic.length; i++)
+            if(bondParts[i] == part)
+                count++;
+
+        partBonds = new int[count];
+        count = 0;
+
+        /* the bonds whose orders are chosen come first, then those whose orders are only looked for */
+        for(int pass = 0; pass < 2; pass++)
+            for(int i = 0; i < aromatic.length; i++)
+                if(bondParts[i] == part && aromatic[i] == (pass == 1))
+                    partBonds[count++] = i;
+
         rests = atomNeeds.clone();
         opens = atomBonds.clone();
         doubles = new boolean[aromatic.length];
@@ -131,33 +217,34 @@ public final class Tautomerism
         boolean possible = true;
 
         for(int atom : atoms)
-            if(rests[atom] > opens[atom] + atomMobiles[atom])
+            if(atomParts[atom] == part && rests[atom] > opens[atom] + atomMobiles[atom])
                 possible = false;
 
-        if(possible && !findPatterns(0))
+        if(possible && !findPatterns(part, 0))
         {
-            patternCount = -1;
+            patternCounts[part] = -1;
 
-            for(int i = 0; i < patterns.length; i++)
-                patterns[i] = 0;
+            for(int bond : partBonds)
+                patterns[bond] = 0;
         }
 
         rests = null;
         opens = null;
         doubles = null;
+        partBonds = null;
 
-        for(int pattern = 0; pattern < patternCount; pattern++)
-            if(isGivenPattern(pattern))
-                givenPattern = pattern;
+        for(int pattern = 0; pattern < patternCounts[part]; pattern++)
+            if(isGivenPattern(part, pattern))
+                givenPatterns[part] = pattern;
     }
 
 
-    /* tells whether a pattern has the orders that the bonds of the molecule have */
-    private boolean isGivenPattern(int pattern)
+    /* tells whether a pattern of a part has the orders that the bonds of the molecule have */
+    private boolean isGivenPattern(int part, int pattern)
     {
         for(int i = 0; i < aromatic.length; i++)
         {
-            if(aromatic[i])
+            if(aromatic[i] || bondParts[i] != part)
                 continue;
 
             IBond bond = molecule.getBond(molecule.getAtom(bonds[2 * i]), molecule.getAtom(bonds[2 * i + 1]));
@@ -171,33 +258,32 @@ public final class Tautomerism
 
 
     /*
-     * Chooses the orders of the bonds that are not aromatic from the given one on, and adds every choice of all of
-     * them that is a pattern to the patterns. Returns false when the search is given up.
+     * Chooses the orders of the bonds of a part that are not aromatic from the given one of them on, and adds every
+     * choice of all of them that is a pattern to the patterns of the part. Returns false when the search is given
+     * up.
      */
-    private boolean findPatterns(int bond)
+    private boolean findPatterns(int part, int position)
     {
         if(++steps > STEP_LIMIT)
             return false;
 
-        while(bond < aromatic.length && aromatic[bond])
-            bond++;
-
-        if(bond == aromatic.length)
+        if(position == partBonds.length || aromatic[partBonds[position]])
         {
-            if(!canChooseAromaticBonds(0))
+            if(!canChooseAromaticBonds(part, position))
                 return steps <= STEP_LIMIT;
 
-            if(patternCount == PATTERN_LIMIT)
+            if(patternCounts[part] == PATTERN_LIMIT)
                 return false;
 
-            for(int i = 0; i < aromatic.length; i++)
-                if(doubles[i])
-                    patterns[i] |= 1L << patternCount;
+            for(int bond : partBonds)
+                if(doubles[bond])
+                    patterns[bond] |= 1L << patternCounts[part];
 
-            patternCount++;
+            patternCounts[part]++;
             return true;
         }
 
+        int bond = partBonds[position];
         int atom0 = bonds[2 * bond];
         int atom1 = bonds[2 * bond + 1];
         boolean going = true;
@@ -212,7 +298,7 @@ public final class Tautomerism
             rests[atom1]--;
             doubles[bond] = true;
 
-            going = findPatterns(bond + 1);
+            going = findPatterns(part, position + 1);
 
             doubles[bond] = false;
             rests[atom0]++;
@@ -222,7 +308,7 @@ public final class Tautomerism
         /* as a single bond */
         if(going && rests[atom0] <= opens[atom0] + atomMobiles[atom0]
                 && rests[atom1] <= opens[atom1] + atomMobiles[atom1])
-            going = findPatterns(bond + 1);
+            going = findPatterns(part, position + 1);
 
         opens[atom0]++;
         opens[atom1]++;
@@ -232,32 +318,37 @@ public final class Tautomerism
 
 
     /*
-     * Tells whether the orders of the aromatic bonds from the given one on can be chosen so that every atom gets what
-     * it needs and the groups have their mobile hydrogens, which are what the atoms need besides their double bonds.
+     * Tells whether the orders of the aromatic bonds of a part from the given one of its bonds on can be chosen so
+     * that every atom gets what it needs and the groups of the part have their mobile hydrogens, which are what the
+     * atoms need besides their double bonds.
      */
-    private boolean canChooseAromaticBonds(int bond)
+    private boolean canChooseAromaticBonds(int part, int position)
     {
         if(++steps > STEP_LIMIT)
             return false;
 
-        while(bond < aromatic.length && !aromatic[bond])
-            bond++;
-
-        if(bond == aromatic.length)
+        if(position == partBonds.length)
         {
             int[] sums = new int[groupMobiles.length];
+            boolean[] own = new boolean[groupMobiles.length];
 
             for(int atom : atoms)
-                if(atomGroups[atom] >= 0)
+            {
+                if(atomParts[atom] == part && atomGroups[atom] >= 0)
+                {
                     sums[atomGroups[atom]] += rests[atom];
+                    own[atomGroups[atom]] = true;
+                }
+            }
 
             for(int group = 0; group < sums.length; group++)
-                if(sums[group] != groupMobiles[group])
+                if(own[group] && sums[group] != groupMobiles[group])
                     return false;
 
             return true;
         }
 
+        int bond = partBonds[position];
         int atom0 = bonds[2 * bond];
         int atom1 = bonds[2 * bond + 1];
         boolean found = false;
@@ -270,7 +361,7 @@ public final class Tautomerism
             rests[atom0]--;
             rests[atom1]--;
 
-            found = canChooseAromaticBonds(bond + 1);
+            found = canChooseAromaticBonds(part, position + 1);
 
             rests[atom0]++;
             rests[atom1]++;
@@ -278,7 +369,7 @@ public final class Tautomerism
 
         if(!found && rests[atom0] <= opens[atom0] + atomMobiles[atom0]
                 && rests[atom1] <= opens[atom1] + atomMobiles[atom1])
-            found = canChooseAromaticBonds(bond + 1);
+            found = canChooseAromaticBonds(part, position + 1);
 
         opens[atom0]++;
         opens[atom1]++;
@@ -287,14 +378,31 @@ public final class Tautomerism
     }
 
 
-    /* the number of the patterns of the orders of the bonds that are not aromatic, or -1 when they are not known */
-    public int getPatternCount()
+    /* the number of the parts of the tautomerism that do not depend on each other */
+    public int getPartCount()
     {
-        return patternCount;
+        return partCount;
     }
 
 
-    /* the patterns in which a bond is double, as the bits of a number */
+    /*
+     * The number of the patterns of the orders of the bonds of a part that are not aromatic, or -1 when they are not
+     * known.
+     */
+    public int getPatternCount(int part)
+    {
+        return patternCounts[part];
+    }
+
+
+    /* the part of a bond */
+    public int getBondPart(int bond)
+    {
+        return bondParts[bond];
+    }
+
+
+    /* the patterns of the part of a bond in which the bond is double, as the bits of a number */
     public long getBondPatterns(int bond)
     {
         return patterns[bond];
@@ -347,8 +455,9 @@ public final class Tautomerism
      */
     public boolean isEmpty()
     {
-        if(patternCount == 0)
-            return true;
+        for(int part = 0; part < partCount; part++)
+            if(patternCounts[part] == 0)
+                return true;
 
         for(int group = 0; group < groupMobiles.length; group++)
             if(groupCharges[group] > groupMobiles[group])
@@ -383,11 +492,12 @@ public final class Tautomerism
 
 
     /*
-     * The tautomerism as the native matcher reads it: the numbers of the atoms, the bonds, the groups and the patterns
-     * (zero when they are not known), whether the charges are fixed, and the pattern that the molecule was given
-     * with, which the matcher tries first; then the atoms (the atom, its need, its group increased by one), the bonds
-     * (their atoms, whether they are aromatic, and their patterns in four parts from the lowest one) and the groups
-     * (their mobile hydrogens and charges), every number in two bytes.
+     * The tautomerism as the native matcher reads it: the numbers of the atoms, the bonds, the groups and the parts,
+     * and whether the charges are fixed; then the atoms (the atom, its need, its group increased by one, its part),
+     * the bonds (their atoms, whether they are aromatic, and their patterns in four pieces from the lowest one), the
+     * groups (their mobile hydrogens and charges) and the parts (the number of their patterns, zero when they are not
+     * known, and the pattern that the molecule was given with, which the matcher tries first), every number in two
+     * bytes.
      */
     public byte[] asBytes() throws CDKException
     {
@@ -396,15 +506,15 @@ public final class Tautomerism
         write(stream, atoms.length);
         write(stream, aromatic.length);
         write(stream, groupMobiles.length);
-        write(stream, Math.max(patternCount, 0));
+        write(stream, partCount);
         write(stream, hasFixedCharges() ? 1 : 0);
-        write(stream, givenPattern);
 
         for(int i = 0; i < atoms.length; i++)
         {
             write(stream, atoms[i]);
             write(stream, needs[i]);
             write(stream, groups[i] + 1);
+            write(stream, atomParts[atoms[i]]);
         }
 
         for(int i = 0; i < aromatic.length; i++)
@@ -413,14 +523,20 @@ public final class Tautomerism
             write(stream, bonds[2 * i + 1]);
             write(stream, aromatic[i] ? 1 : 0);
 
-            for(int part = 0; part < 4; part++)
-                write(stream, (int) (patterns[i] >>> 16 * part & 0xFFFF));
+            for(int piece = 0; piece < 4; piece++)
+                write(stream, (int) (patterns[i] >>> 16 * piece & 0xFFFF));
         }
 
         for(int i = 0; i < groupMobiles.length; i++)
         {
             write(stream, groupMobiles[i]);
             write(stream, groupCharges[i]);
+        }
+
+        for(int part = 0; part < partCount; part++)
+        {
+            write(stream, Math.max(patternCounts[part], 0));
+            write(stream, givenPatterns[part]);
         }
 
         return stream.toByteArray();
