@@ -417,6 +417,9 @@ public class MoleculeCreator
             molecule = sp.parseSmiles(smiles);
         }
 
+        /* the atoms are still in the order of the text here */
+        SmilesStereo.repair(molecule, smiles);
+
         sanitizeMolecule(molecule);
 
         molecule.setTitle(smiles);

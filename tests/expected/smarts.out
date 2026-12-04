@@ -628,6 +628,34 @@ CONTEXT:  SQL function "found" statement 1
 select found('C/C=C=C=C/,\C');
 ERROR:  lucene_subsearch: java error: org.openscience.cdk.exception.CDKException: a direction of a bond of a SMARTS pattern is supported only where it tells the configuration of a double bond or of an odd number of cumulated double bonds (there just as a bond going up or down, also with a question mark), and not where it closes a ring
 CONTEXT:  SQL function "found" statement 1
+-- molecules given as SMILES: the stereo of cumulated double bonds is read from the text where the parser of the
+-- molecules does not read it right, which are an allene with an end atom at a ring closure or with its neighbours
+-- around the double bond of its first end atom, and cumulated bonds with directions that are written from their middle;
+-- the first seven texts are one enantiomer, as are the three after the two of its mirror image
+select query, (select coalesce(string_agg(id::text, ' ' order by id), '-') from configurations
+            where molecule operator(sachem.@>)
+                    sachem.substructure_query(query, 'EXACT', stereo_mode => 'STRICT')) as exact
+    from (values ('C1C(=[C@]=C(F)Cl)C1C'), ('FC(Cl)=[C@@]=C1CC1C'), ('CC1CC1=[C@]=C(F)Cl'), ('C1(C)CC1=[C@]=C(F)Cl'),
+            ('C1C(C)C1=[C@@]=C(F)Cl'), ('FC(=[C@@]=C1CC1C)Cl'), ('FC(Cl)=[C@AL2]=C1CC1C'), ('CC1CC1=[C@@]=C(F)Cl'),
+            ('FC(=[C@@]=C1C(C1)C)Cl'), ('C/C=C=C=C/C'), ('C(=C=C\C)=C/C'), ('C(=C\C)=C=C/C'), ('C(=C=C/C)=C/C'))
+        as queries (query);
+         query         | exact 
+-----------------------+-------
+ C1C(=[C@]=C(F)Cl)C1C  | 26
+ FC(Cl)=[C@@]=C1CC1C   | 26
+ CC1CC1=[C@]=C(F)Cl    | 26
+ C1(C)CC1=[C@]=C(F)Cl  | 26
+ C1C(C)C1=[C@@]=C(F)Cl | 26
+ FC(=[C@@]=C1CC1C)Cl   | 26
+ FC(Cl)=[C@AL2]=C1CC1C | 26
+ CC1CC1=[C@@]=C(F)Cl   | -
+ FC(=[C@@]=C1C(C1)C)Cl | -
+ C/C=C=C=C/C           | 24
+ C(=C=C\C)=C/C         | 24
+ C(=C\C)=C=C/C         | 24
+ C(=C=C/C)=C/C         | 27
+(13 rows)
+
 -- a molecule is tested by itself as well
 select name, has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS', stereo_mode => 'STRICT') as strict,
         has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS') as plain

@@ -109,12 +109,12 @@ public class SmartsQuery
     private static final int ALLENE = 1;
 
     /* what stands for a neighbour that is no atom of the pattern: one that the pattern does not have, and a hydrogen */
-    private static final int IMPLICIT = -1;
+    private static final int IMPLICIT = Notation.IMPLICIT;
     private static final int HYDROGEN = -2;
 
     /* the neighbours that an atom of a pattern has places for in their order; what stands for a place without any */
     private static final int PLACES = 4;
-    private static final int NONE = -3;
+    private static final int NONE = Notation.NONE;
 
     /* what stands for an expression that never holds, and for one that holds whenever the atom matches at all */
     private static final int NEVER = -1;
@@ -234,32 +234,6 @@ public class SmartsQuery
         private int[] carriers = new int[2];        /* the neighbours of the ends that the configuration is told by */
         private int[][] allowed;                    /* the types of the matched bonds by the configuration */
         private int configurations;                 /* of cumulated bonds: the configurations asked for, as bits */
-    }
-
-
-    /*
-     * What the text of a pattern says besides what the parser gives.
-     *
-     * The neighbours of the atoms in the order in which the pattern has them as it is written, by which the stereo of
-     * the atoms is told: the atom that an atom follows, then the atoms that close a ring with it and the atoms that
-     * follow it, as they come. A neighbour that the pattern does not have (IMPLICIT) comes where a hydrogen written
-     * inside the atom would: after the atom that the atom follows, or first when it follows none. The parser gives
-     * the order only by the tetrahedral centres that it makes.
-     *
-     * The texts of the bonds, by the atom that a bond is written from and its other atom: the parser forgets the
-     * directions of the bonds once it has made the geometries of the double bonds.
-     */
-    private static final class Notation
-    {
-        private int[][] orders;
-        private final Map<Long, String> bonds = new HashMap<Long, String>();
-        private final Map<Long, String> closures = new HashMap<Long, String>();    /* written where a ring is closed */
-
-
-        private static long key(int from, int to)
-        {
-            return (long) from << 32 | to & 0xffffffffL;
-        }
     }
 
 
@@ -1836,162 +1810,17 @@ public class SmartsQuery
 
 
     /*
-     * Reads the text of a pattern once more, just for its atoms, bonds, branches and ring closures, in the way of the
-     * parser. Returns null when what is read is not what the parser has read.
+     * Reads the text of a pattern once more, for what the parser does not give of it. Returns null when what is read
+     * is not what the parser has read.
      */
     private static Notation read(String smarts, IAtomContainer query)
     {
-        Notation notation = new Notation();
-        List<List<Integer>> orders = new ArrayList<List<Integer>>();
-        List<Boolean> first = new ArrayList<Boolean>();
-        List<Integer> stack = new ArrayList<Integer>();
-        Map<Integer, int[]> rings = new HashMap<Integer, int[]>();
-        StringBuilder bond = new StringBuilder();
-        int previous = -1;
+        Notation notation = Notation.read(smarts, query);
 
-        for(int position = 0; position < smarts.length(); position++)
-        {
-            char c = smarts.charAt(position);
-            boolean atom = false;
-            int ring = -1;
-
-            if(c == '[')
-            {
-                /* an atom in brackets, which may have patterns of recursive environments, with their atoms, inside */
-                int depth = 0;
-
-                for(; position < smarts.length(); position++)
-                {
-                    if(smarts.charAt(position) == '[')
-                        depth++;
-                    else if(smarts.charAt(position) == ']' && --depth == 0)
-                        break;
-                }
-
-                if(position == smarts.length())
-                    return null;
-
-                atom = true;
-            }
-            else if("*ABCNOPSFIabcnops".indexOf(c) >= 0)
-            {
-                if(position + 1 < smarts.length() && (c == 'C' && smarts.charAt(position + 1) == 'l'
-                        || c == 'B' && smarts.charAt(position + 1) == 'r'))
-                    position++;
-
-                atom = true;
-            }
-            else if(c == '.')
-            {
-                previous = -1;
-                bond.setLength(0);
-            }
-            else if(c == '(')
-            {
-                /* a branch, or a group of components when no atom comes before */
-                if(previous >= 0)
-                    stack.add(previous);
-            }
-            else if(c == ')')
-            {
-                if(!stack.isEmpty())
-                    previous = stack.remove(stack.size() - 1);
-            }
-            else if(c >= '0' && c <= '9')
-            {
-                ring = c - '0';
-            }
-            else if(c == '%')
-            {
-                if(position + 2 >= smarts.length() || !Character.isDigit(smarts.charAt(position + 1))
-                        || !Character.isDigit(smarts.charAt(position + 2)))
-                    return null;
-
-                ring = 10 * (smarts.charAt(position + 1) - '0') + smarts.charAt(position + 2) - '0';
-                position += 2;
-            }
-            else if(c == ' ' || c == '\t' || c == '\r' || c == '\n')
-            {
-                break;
-            }
-            else if("-=#$:@~!/\\&,;?".indexOf(c) >= 0)
-            {
-                bond.append(c);
-            }
-            else
-            {
-                return null;
-            }
-
-            if(atom)
-            {
-                int index = orders.size();
-
-                orders.add(new ArrayList<Integer>());
-                first.add(previous < 0);
-
-                if(previous >= 0)
-                {
-                    orders.get(previous).add(index);
-                    orders.get(index).add(previous);
-                    notation.bonds.put(Notation.key(previous, index), bond.toString());
-                }
-
-                previous = index;
-                bond.setLength(0);
-            }
-            else if(ring >= 0)
-            {
-                if(previous < 0)
-                    return null;
-
-                int[] open = rings.remove(ring);
-
-                if(open == null)
-                {
-                    /* the place is kept for the atom that closes the ring */
-                    rings.put(ring, new int[] { previous, orders.get(previous).size() });
-                    orders.get(previous).add(NONE);
-                    notation.bonds.put(Notation.key(previous, -1 - ring), bond.toString());
-                }
-                else
-                {
-                    orders.get(open[0]).set(open[1], previous);
-                    orders.get(previous).add(open[0]);
-                    notation.bonds.put(Notation.key(open[0], previous),
-                            notation.bonds.remove(Notation.key(open[0], -1 - ring)));
-                    notation.closures.put(Notation.key(open[0], previous), bond.toString());
-                }
-
-                bond.setLength(0);
-            }
-        }
-
-        if(orders.size() != query.getAtomCount() || !rings.isEmpty())
+        if(notation == null)
             return null;
 
-        notation.orders = new int[orders.size()][];
-
-        for(int i = 0; i < notation.orders.length; i++)
-        {
-            List<Integer> order = orders.get(i);
-            List<Integer> expected = new ArrayList<Integer>();
-
-            for(IAtom neighbour : query.getConnectedAtomsList(query.getAtom(i)))
-                expected.add(query.indexOf(neighbour));
-
-            /* the neighbours are those that the parser has given the atom */
-            if(order.size() != expected.size() || !order.containsAll(expected) || !expected.containsAll(order))
-                return null;
-
-            order.add(first.get(i) ? 0 : 1, IMPLICIT);
-            notation.orders[i] = new int[order.size()];
-
-            for(int j = 0; j < notation.orders[i].length; j++)
-                notation.orders[i][j] = order.get(j);
-        }
-
-        /* and they are in the order in which the parser has given them to the tetrahedral centres that it has made */
+        /* the neighbours are in the order in which the parser has given them to the tetrahedral centres it has made */
         for(IStereoElement<?, ?> element : query.stereoElements())
         {
             if(!(element instanceof ITetrahedralChirality))

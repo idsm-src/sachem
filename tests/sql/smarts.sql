@@ -306,6 +306,18 @@ select found('C1=CCCCCCC/1');
 select found('C/C=C=C=C1.C/1');
 select found('C/C=C=C=C/,\C');
 
+-- molecules given as SMILES: the stereo of cumulated double bonds is read from the text where the parser of the
+-- molecules does not read it right, which are an allene with an end atom at a ring closure or with its neighbours
+-- around the double bond of its first end atom, and cumulated bonds with directions that are written from their middle;
+-- the first seven texts are one enantiomer, as are the three after the two of its mirror image
+select query, (select coalesce(string_agg(id::text, ' ' order by id), '-') from configurations
+            where molecule operator(sachem.@>)
+                    sachem.substructure_query(query, 'EXACT', stereo_mode => 'STRICT')) as exact
+    from (values ('C1C(=[C@]=C(F)Cl)C1C'), ('FC(Cl)=[C@@]=C1CC1C'), ('CC1CC1=[C@]=C(F)Cl'), ('C1(C)CC1=[C@]=C(F)Cl'),
+            ('C1C(C)C1=[C@@]=C(F)Cl'), ('FC(=[C@@]=C1CC1C)Cl'), ('FC(Cl)=[C@AL2]=C1CC1C'), ('CC1CC1=[C@@]=C(F)Cl'),
+            ('FC(=[C@@]=C1C(C1)C)Cl'), ('C/C=C=C=C/C'), ('C(=C=C\C)=C/C'), ('C(=C\C)=C=C/C'), ('C(=C=C/C)=C/C'))
+        as queries (query);
+
 -- a molecule is tested by itself as well
 select name, has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS', stereo_mode => 'STRICT') as strict,
         has_substructure(molecule, 'C[C@H](N)C(O)=O', 'SMARTS') as plain
