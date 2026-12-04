@@ -51,6 +51,7 @@ EXTRA_DIST = \
     lib/lucene-core-10.6.0.jar \
     lib/vecmath-1.5.2.jar \
     src/cz/iocb/sachem/fingerprint/AtomFingerprint.java \
+    src/cz/iocb/sachem/fingerprint/AtomKinds.java \
     src/cz/iocb/sachem/fingerprint/CRNGFingerprint.java \
     src/cz/iocb/sachem/fingerprint/Fingerprint.java \
     src/cz/iocb/sachem/fingerprint/IOCBFingerprint.java \

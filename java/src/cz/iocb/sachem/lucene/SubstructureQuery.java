@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
@@ -26,11 +28,14 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.openscience.cdk.CDKConstants;
 import org.openscience.cdk.exception.CDKException;
 import org.openscience.cdk.interfaces.IAtom;
 import org.openscience.cdk.interfaces.IAtomContainer;
+import cz.iocb.sachem.fingerprint.AtomKinds;
 import cz.iocb.sachem.fingerprint.IOCBFingerprint;
 import cz.iocb.sachem.fingerprint.IOCBFingerprint.Features;
 import cz.iocb.sachem.molecule.AromaticityMode;
@@ -152,13 +157,21 @@ public class SubstructureQuery extends Query
 
         for(SingleSubstructureQuery single : singles)
         {
-            if(single.features.bits.length == 0)
+            long least = Long.MAX_VALUE;
+
+            if(single.features.bits.length > 0)
+                for(int frequency : single.getSampleFrequencies(sample))
+                    least = Math.min(least, frequency);
+
+            /* no more molecules match a pattern than have atoms of the kinds that an atom of the pattern can be */
+            KindTerms kinds = single.smarts != null ? single.findKindTerms(sample) : null;
+
+            if(kinds != null)
+                for(long frequency : kinds.frequencies)
+                    least = Math.min(least, frequency);
+
+            if(least == Long.MAX_VALUE)
                 return 1;
-
-            int least = Integer.MAX_VALUE;
-
-            for(int frequency : single.getSampleFrequencies(sample))
-                least = Math.min(least, frequency);
 
             fraction += least / (double) sample.reader().maxDoc();
         }
@@ -232,6 +245,29 @@ public class SubstructureQuery extends Query
     }
 
 
+    /*
+     * The kinds of atoms that a segment has for the classes of the atoms of a SMARTS pattern: their terms, by the
+     * classes, with the numbers of the molecules that have them, added up for a class.
+     */
+    private static final class KindTerms
+    {
+        private final List<List<BytesRef>> terms;
+        private final long[] frequencies;
+        private final int docs;
+
+
+        private KindTerms(int classCount, int docs)
+        {
+            this.terms = new ArrayList<List<BytesRef>>(classCount);
+            this.frequencies = new long[classCount];
+            this.docs = docs;
+
+            for(int i = 0; i < classCount; i++)
+                terms.add(new ArrayList<BytesRef>());
+        }
+    }
+
+
     class SingleSubstructureQuery extends Query
     {
         private final Query parentQuery;
@@ -244,8 +280,12 @@ public class SubstructureQuery extends Query
         private final byte[] tautomerismData;
         private final boolean[] restH;
 
-        /* the pattern of a query that is a SMARTS pattern */
+        /*
+         * The pattern of a query that is a SMARTS pattern, and, by the kinds of atoms met in the index, the classes
+         * of the atoms of the pattern that an atom of a kind can be matched with.
+         */
         private final SmartsQuery smarts;
+        private final Map<Integer, Long> kindClasses = new ConcurrentHashMap<Integer, Long>();
 
         /* the frequencies of the features of the fingerprint in the last sample segment that was asked about */
         private Object sampleKey = null;
@@ -417,6 +457,58 @@ public class SubstructureQuery extends Query
         }
 
 
+        /*
+         * Finds, for the classes of the atoms of the SMARTS pattern, the kinds of atoms of a segment that an atom of
+         * a class can be matched with. A segment is asked only when every molecule of it has the kinds of its atoms
+         * (those indexed by an older version have none); null is returned otherwise, and for a pattern that has no
+         * class.
+         */
+        KindTerms findKindTerms(LeafReaderContext context) throws IOException
+        {
+            int classCount = smarts.getClassCount();
+
+            if(classCount == 0)
+                return null;
+
+            Terms kinds = context.reader().terms(Settings.atomKindFieldName);
+            Terms bits = context.reader().terms(field);
+
+            if(kinds == null || bits == null || kinds.getDocCount() <= 0 || kinds.getDocCount() != bits.getDocCount())
+                return null;
+
+            KindTerms result = new KindTerms(classCount, kinds.getDocCount());
+            TermsEnum termsEnum = kinds.iterator();
+            SmartsQuery.Facts facts = new SmartsQuery.Facts();
+
+            for(BytesRef term = termsEnum.next(); term != null; term = termsEnum.next())
+            {
+                if(term.length != FingerprintBitMapping.length)
+                    continue;
+
+                int kind = FingerprintBitMapping.read(term.bytes, term.offset);
+                Long classes = kindClasses.get(kind);
+
+                if(classes == null)
+                {
+                    AtomKinds.read(kind, facts);
+                    classes = smarts.getClasses(facts, !AtomKinds.isUnknown(kind));
+                    kindClasses.put(kind, classes);
+                }
+
+                for(int i = 0; i < classCount; i++)
+                {
+                    if((classes >> i & 1) != 0)
+                    {
+                        result.terms.get(i).add(BytesRef.deepCopyOf(term));
+                        result.frequencies[i] += termsEnum.docFreq();
+                    }
+                }
+            }
+
+            return result;
+        }
+
+
         @Override
         public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException
         {
@@ -472,16 +564,16 @@ public class SubstructureQuery extends Query
             {
                 super(SubstructureQuery.this);
 
+                /* a pattern may have nothing to select its candidates by in a segment that keeps no kinds of atoms */
+                this.allWeight = features.bits.length == 0 || smarts != null ? new FieldExistsQuery(field)
+                        .createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES, boost) : null;
+
                 if(features.bits.length == 0)
                 {
-                    this.allWeight = new FieldExistsQuery(field).createWeight(searcher, ScoreMode.COMPLETE_NO_SCORES,
-                            boost);
                     this.terms = null;
                     this.atoms = null;
                     return;
                 }
-
-                this.allWeight = null;
 
                 int size = features.bits.length;
                 Integer[] order = new Integer[size];
@@ -519,7 +611,11 @@ public class SubstructureQuery extends Query
             {
                 DocIdSetIterator candidates;
 
-                if(allWeight != null)
+                if(smarts != null)
+                {
+                    candidates = selectPatternCandidates(context);
+                }
+                else if(allWeight != null)
                 {
                     Scorer scorer = allWeight.scorer(context);
                     candidates = scorer != null ? scorer.iterator() : null;
@@ -563,16 +659,130 @@ public class SubstructureQuery extends Query
              */
             private DocIdSetIterator selectCandidates(LeafReaderContext context) throws IOException
             {
+                List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>();
+
+                if(!selectFeatures(context, selected) || selected.isEmpty())
+                    return null;
+
+                return selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected);
+            }
+
+
+            /*
+             * Gives the molecules of a segment that can match a SMARTS pattern: those that have the selected features
+             * of the fingerprint of its skeleton and, where the segment keeps the kinds of the atoms of its
+             * molecules, atoms of the kinds that the atoms of the pattern can be matched with.
+             */
+            private DocIdSetIterator selectPatternCandidates(LeafReaderContext context) throws IOException
+            {
+                List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>();
+
+                if(terms != null && !selectFeatures(context, selected))
+                    return null;
+
+                if(!selectKinds(context, selected))
+                    return null;
+
+                if(selected.isEmpty())
+                {
+                    Scorer scorer = allWeight.scorer(context);
+                    return scorer != null ? scorer.iterator() : null;
+                }
+
+                return selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected);
+            }
+
+
+            /*
+             * Selects, for the classes of the atoms of a SMARTS pattern, the molecules of a segment that have an atom
+             * of a kind that an atom of the class can be matched with; returns false when a class has no such kind in
+             * the segment, which has no molecule matching the pattern then. A class is used only when reading its
+             * kinds is taken to cost less than matching the molecules that it leaves out: the kinds of a class may
+             * be many, and a molecule that has none of them is refused by the matcher at once.
+             */
+            private boolean selectKinds(LeafReaderContext context, List<DocIdSetIterator> selected) throws IOException
+            {
+                final double matchCost = 500;
+                final double advanceCost = 30;
+                final double fillCost = 5;
+
+                KindTerms found = findKindTerms(context);
+
+                if(found == null)
+                    return true;
+
+                int classCount = found.frequencies.length;
+                int docs = found.docs;
+                long lead = docs;
+
+                for(DocIdSetIterator iterator : selected)
+                    lead = Math.min(lead, iterator.cost());
+
+                List<List<BytesRef>> classTerms = found.terms;
+                long[] frequencies = found.frequencies;
+
+                TermsEnum termsEnum = context.reader().terms(Settings.atomKindFieldName).iterator();
+
+                for(int i = 0; i < classCount; i++)
+                {
+                    int count = classTerms.get(i).size();
+
+                    if(count == 0)
+                        return false;
+
+                    /* the molecules that have a kind of the class are as many as have each of the kinds, at most */
+                    double left = 1 - Math.min(1.0, frequencies[i] / (double) docs);
+                    double union = lead * advanceCost * count;
+                    double filled = frequencies[i] * fillCost + 2.0 * lead;
+
+                    if(Math.min(union, filled) >= lead * left * matchCost)
+                        continue;
+
+                    List<DocIdSetIterator> alternatives = new ArrayList<DocIdSetIterator>(count);
+
+                    for(BytesRef term : classTerms.get(i))
+                        if(termsEnum.seekExact(term))
+                            alternatives.add(termsEnum.postings(null, PostingsEnum.NONE));
+
+                    if(alternatives.size() == 1)
+                    {
+                        selected.add(alternatives.get(0));
+                    }
+                    else if(union <= filled)
+                    {
+                        selected.add(new UnionIterator(alternatives));
+                    }
+                    else
+                    {
+                        FixedBitSet set = new FixedBitSet(context.reader().maxDoc());
+
+                        for(DocIdSetIterator iterator : alternatives)
+                            set.or(iterator);
+
+                        selected.add(new BitSetIterator(set, set.cardinality()));
+                    }
+                }
+
+                return true;
+            }
+
+
+            /*
+             * Selects the molecules of a segment that have the selected features of the fingerprint; returns false
+             * when the segment has no molecule that has them all.
+             */
+            private boolean selectFeatures(LeafReaderContext context, List<DocIdSetIterator> selected)
+                    throws IOException
+            {
                 final int maxSize = 32;
                 final int atomCoverage = 2;
 
                 Terms segmentTerms = context.reader().terms(field);
 
                 if(segmentTerms == null)
-                    return null;
+                    return false;
 
                 TermsEnum termsEnum = segmentTerms.iterator();
-                List<DocIdSetIterator> selected = new ArrayList<DocIdSetIterator>(maxSize);
                 int[] coverage = new int[molecule.getAtomCount()];
                 int uncovered = molecule.getAtomCount();
 
@@ -597,7 +807,7 @@ public class SubstructureQuery extends Query
                             alternatives.add(termsEnum.postings(null, PostingsEnum.NONE));
 
                     if(alternatives.isEmpty())
-                        return null;
+                        return false;
 
                     for(int a : atoms[i])
                     {
@@ -613,10 +823,7 @@ public class SubstructureQuery extends Query
                     selected.add(alternatives.size() == 1 ? alternatives.get(0) : new UnionIterator(alternatives));
                 }
 
-                if(selected.isEmpty())
-                    return null;
-
-                return selected.size() == 1 ? selected.get(0) : ConjunctionUtils.intersectIterators(selected);
+                return true;
             }
 
 

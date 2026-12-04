@@ -24,6 +24,24 @@ public final class FingerprintBitMapping
     }
 
 
+    /* reads a bit from the bytes that its text has as a term of an index */
+    static final int read(byte[] bytes, int offset)
+    {
+        int bit = 0;
+
+        for(int i = 0; i < length; i++)
+        {
+            int c = bytes[offset + i];
+            int value = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                    : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : 63;
+
+            bit |= value << 6 * i;
+        }
+
+        return bit;
+    }
+
+
     /* writes the bytes that the text of a bit has as a term of an index */
     static final void write(int bit, byte[] bytes)
     {

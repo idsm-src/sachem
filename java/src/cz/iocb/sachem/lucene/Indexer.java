@@ -35,6 +35,7 @@ import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.openscience.cdk.interfaces.IAtomContainer;
+import cz.iocb.sachem.fingerprint.AtomKinds;
 import cz.iocb.sachem.fingerprint.IOCBFingerprint;
 import cz.iocb.sachem.molecule.BinaryMolecule;
 import cz.iocb.sachem.molecule.BinaryMoleculeBuilder;
@@ -653,6 +654,12 @@ public class Indexer
         document.add(new BinaryDocValuesField(Settings.substructureFieldName, new BytesRef(binary)));
         document.add(new IntPoint(Settings.substructureFieldName, subFp.length));
         document.add(new Field(Settings.substructureFieldName, new FingerprintTokenStream(subFp), substructureType));
+
+        /* the kinds of the atoms, of the molecule as a matcher of a pattern takes it: with the charges of its atoms */
+        int[] kinds = AtomKinds.getKinds(
+                new BinaryMolecule(binary, null, false, true, false, false, false, false, false, false, false));
+
+        document.add(new Field(Settings.atomKindFieldName, new FingerprintTokenStream(kinds), fingerprintType));
 
 
         /* similarity index */

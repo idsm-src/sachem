@@ -22,6 +22,12 @@ class Settings
     static final String tokenKey = "token";
 
     static final String substructureFieldName = "mol_sub";
+
+    /*
+     * The kinds of the atoms of a molecule, which the documents of the molecules indexed since the version 3.2 have;
+     * a search uses them in the segments in which every molecule has them.
+     */
+    static final String atomKindFieldName = "mol_atom";
     static final String similarityFieldName = "mol_sim";
     static final int maximumSimilarityDepth = 3;
 }

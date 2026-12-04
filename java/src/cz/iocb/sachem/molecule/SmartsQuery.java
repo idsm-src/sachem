@@ -2,7 +2,9 @@ package cz.iocb.sachem.molecule;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.openscience.cdk.AtomRef;
 import org.openscience.cdk.BondRef;
 import org.openscience.cdk.CDKConstants;
@@ -175,6 +177,7 @@ public class SmartsQuery
         private Node[] atoms;
         private int[] hydrogens;            /* the hydrogens of the pattern that the atoms are asked to have */
         private int[] degrees;              /* the neighbours that the atoms have in the pattern */
+        private boolean[] cyclic;           /* whether the atoms lie on a cycle of the pattern */
         private int[] weights;
         private int[][] bonds;
         private int[][] allowed;
@@ -199,6 +202,13 @@ public class SmartsQuery
     private boolean stereo = false;
     private int nesting = 0;
 
+    /*
+     * The classes of the atoms of the skeleton: the atoms of which the pattern asks the same have one class, and an
+     * atom of which it asks nothing has none. A class is given by an atom that stands for it.
+     */
+    private int[] representatives;
+
+
     public SmartsQuery(String smarts) throws CDKException
     {
         IAtomContainer query = new QueryAtomContainer(SilentChemObjectBuilder.getInstance());
@@ -214,6 +224,7 @@ public class SmartsQuery
             throw new CDKException("the extensions of SMARTS patterns are not supported");
 
         compile(query, false);
+        findClasses();
 
         this.data = serialize();
     }
@@ -336,6 +347,28 @@ public class SmartsQuery
                 types[count++] = type;
 
         return java.util.Arrays.copyOf(types, count);
+    }
+
+
+    /*
+     * Tells whether an atom of a molecule of which the given is known can be matched with an atom of the skeleton:
+     * whether the expression of the atom can hold for it, and whether it has the hydrogens and the neighbours that
+     * the atom of the pattern has, and lies on a cycle when that atom does.
+     */
+    public boolean canMatch(int atom, Facts facts)
+    {
+        Pattern pattern = patterns.get(0);
+
+        if(facts.hydrogens >= 0 && facts.hydrogens < pattern.hydrogens[atom])
+            return false;
+
+        if(facts.degree >= 0 && facts.degree < pattern.degrees[atom])
+            return false;
+
+        if(facts.ring == 0 && pattern.cyclic[atom])
+            return false;
+
+        return evaluate(pattern.atoms[atom], facts) != NO;
     }
 
 
@@ -467,6 +500,96 @@ public class SmartsQuery
         }
 
         return result;
+    }
+
+
+    /* whether the pattern asks of an atom of its skeleton more than that it is there */
+    public boolean isConstrained(int atom)
+    {
+        Pattern pattern = patterns.get(0);
+
+        return pattern.atoms[atom].operation != TRUE || pattern.hydrogens[atom] > 0 || pattern.degrees[atom] > 0;
+    }
+
+
+    /* the number of the classes of the atoms of the skeleton */
+    public int getClassCount()
+    {
+        return representatives.length;
+    }
+
+
+    /*
+     * The classes of the atoms of the skeleton that an atom of a molecule of which the given is known can be matched
+     * with, as bits by the numbers of the classes. When it is not known whether the atom is aromatic, it is taken
+     * both ways.
+     */
+    public long getClasses(Facts facts, boolean aromaticKnown)
+    {
+        long mask = 0;
+
+        for(int i = 0; i < representatives.length; i++)
+        {
+            boolean possible = canMatch(representatives[i], facts);
+
+            if(!possible && !aromaticKnown)
+            {
+                facts.aromatic = !facts.aromatic;
+                possible = canMatch(representatives[i], facts);
+                facts.aromatic = !facts.aromatic;
+            }
+
+            if(possible)
+                mask |= 1L << i;
+        }
+
+        return mask;
+    }
+
+
+    private static void describe(Node node, StringBuilder builder)
+    {
+        builder.append('(').append(node.operation).append(' ');
+        builder.append(node.operation == RECURSIVE ? node.environment.index : node.value);
+
+        if(node.left != null)
+            describe(node.left, builder);
+
+        if(node.right != null)
+            describe(node.right, builder);
+
+        builder.append(')');
+    }
+
+
+    private void findClasses()
+    {
+        Pattern pattern = patterns.get(0);
+        Map<String, Integer> numbers = new HashMap<String, Integer>();
+        List<Integer> atoms = new ArrayList<Integer>();
+
+        for(int atom = 0; atom < pattern.atoms.length; atom++)
+        {
+            if(!isConstrained(atom))
+                continue;
+
+            StringBuilder builder = new StringBuilder();
+            describe(pattern.atoms[atom], builder);
+            builder.append(pattern.hydrogens[atom]).append(' ').append(pattern.degrees[atom]);
+            builder.append(pattern.cyclic[atom]);
+
+            /* the classes are given as the bits of a number, so there are no more of them than it has bits */
+            if(!numbers.containsKey(builder.toString()) && numbers.size() < Long.SIZE)
+            {
+                numbers.put(builder.toString(), numbers.size());
+                atoms.add(atom);
+            }
+        }
+
+        representatives = new int[atoms.size()];
+
+        for(int i = 0; i < representatives.length; i++)
+            representatives[i] = atoms.get(i);
     }
 
 
@@ -1305,6 +1428,8 @@ public class SmartsQuery
             pattern.degrees[pattern.bonds[i][1]]++;
         }
 
+        pattern.cyclic = findCyclic(size, pattern.bonds);
+
         for(int i = 0; i < pattern.bonds.length; i++)
         {
             IAtom begin = skeleton.getAtom(pattern.bonds[i][0]);
@@ -1381,6 +1506,48 @@ public class SmartsQuery
             return new QueryBond(begin, end, Expr.Type.DOUBLE_OR_AROMATIC);
 
         return new QueryBond(begin, end, Expr.Type.TRUE);
+    }
+
+
+    /* tells which atoms of a pattern lie on a cycle of its bonds: those with a bond that is no bridge */
+    private static boolean[] findCyclic(int count, int[][] bonds)
+    {
+        boolean[] cyclic = new boolean[count];
+
+        /* a bond lies on a cycle when its atoms stay joined without it */
+        for(int b = 0; b < bonds.length; b++)
+        {
+            boolean[] visited = new boolean[count];
+            int[] stack = new int[count];
+            int size = 0;
+
+            visited[bonds[b][0]] = true;
+            stack[size++] = bonds[b][0];
+
+            while(size > 0)
+            {
+                int atom = stack[--size];
+
+                for(int o = 0; o < bonds.length; o++)
+                {
+                    if(o == b || bonds[o][0] != atom && bonds[o][1] != atom)
+                        continue;
+
+                    int other = bonds[o][0] == atom ? bonds[o][1] : bonds[o][0];
+
+                    if(!visited[other])
+                    {
+                        visited[other] = true;
+                        stack[size++] = other;
+                    }
+                }
+            }
+
+            if(visited[bonds[b][1]])
+                cyclic[bonds[b][0]] = cyclic[bonds[b][1]] = true;
+        }
+
+        return cyclic;
     }
 
 

@@ -185,7 +185,7 @@ public class CRNGFingerprint extends Fingerprint
      * each atom from the one that the walk has met it from, and numbered as they are met. A bond that the walk has
      * gone by is a bridge when no atom met behind it is bonded to an atom met before it.
      */
-    private static boolean[] findBridges(Molecule molecule)
+    static boolean[] findBridges(Molecule molecule)
     {
         int count = molecule.getAtomCount();
         boolean[] bridges = new boolean[molecule.getBondCount()];
