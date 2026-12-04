@@ -146,7 +146,7 @@ public class IOCBFingerprint extends Fingerprint
         public final int[][] atoms;
 
 
-        private Features(int[][] bits, int[][] atoms)
+        public Features(int[][] bits, int[][] atoms)
         {
             this.bits = bits;
             this.atoms = atoms;
@@ -181,6 +181,42 @@ public class IOCBFingerprint extends Fingerprint
         Set<Integer> fp = getSubstructureFingerprint(molecule, subgraphSize, featureBits, true, info, tautomerism,
                 alternatives);
 
+        return getFeatures(fp, info, alternatives);
+    }
+
+
+    /*
+     * The features of the substructure fingerprint of the skeleton of a SMARTS pattern, when the elements that its
+     * atoms and the types that its bonds can have are given for those that can be a few things: a subgraph through
+     * such atoms and bonds has the bits of which every molecule matching the pattern has one. The ring patterns and
+     * the counts of the atoms take the skeleton as it is, with atoms of no element and query bonds.
+     */
+    public static Features getSubstructureFeatures(BinaryMolecule molecule, int[][] elements, int[][] types)
+    {
+        Map<Integer, Set<Integer>> info = new HashMap<Integer, Set<Integer>>();
+        SGFingerprint.Alternatives alternatives = new SGFingerprint.Alternatives();
+        Set<Integer> fp = new HashSet<Integer>();
+
+        Map<Integer, Set<Integer>> sgi = new HashMap<Integer, Set<Integer>>();
+        Map<Integer, Integer> sg = SGFingerprint.getFingerprint(molecule, 0, subgraphSize, sgi, elements, types,
+                alternatives);
+        processElements(sg, sgi, 1, fp, featureBits, true, info);
+
+        Map<Integer, Set<Integer>> crngi = new HashMap<Integer, Set<Integer>>();
+        Map<Integer, Integer> crng = CRNGFingerprint.getFingerprint(molecule, crngi);
+        processElements(crng, crngi, 2, fp, featureBits, true, info);
+
+        Map<Integer, Set<Integer>> atomi = new HashMap<Integer, Set<Integer>>();
+        Map<Integer, Integer> atom = AtomFingerprint.getFingerprint(molecule, atomi);
+        processElements(atom, atomi, 3, fp, featureBits, true, info);
+
+        return getFeatures(fp, info, alternatives);
+    }
+
+
+    private static Features getFeatures(Set<Integer> fp, Map<Integer, Set<Integer>> info,
+            SGFingerprint.Alternatives alternatives)
+    {
         int size = fp.size() + (alternatives != null ? alternatives.hashes.size() : 0);
         int[][] bits = new int[size][];
         int[][] atoms = new int[size][];

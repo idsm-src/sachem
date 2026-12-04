@@ -35,6 +35,7 @@
 #include "enviroment.h"
 #include "memory.h"
 #include "molecule.h"
+#include "smarts.h"
 
 
 #define UNDEFINED_CORE              -1
@@ -158,7 +159,7 @@ typedef struct
 Tautomerism;
 
 
-typedef struct
+typedef struct VF2State
 {
     uint64_t counter;
 
@@ -195,6 +196,13 @@ typedef struct
     Tautomerism *restrict tautomerism;
     uint64_t concrete;
     uint64_t *restrict patterns;
+
+    /*
+     * The patterns of a query that is a SMARTS pattern, and the one of them that this matcher matches: the query
+     * itself or a recursive environment of it.
+     */
+    Smarts *smarts;
+    const SmartsPattern *pattern;
 }
 VF2State;
 
@@ -301,6 +309,16 @@ static inline size_t vf2state_match_mem_size(const uint8_t *restrict data, bool 
 }
 
 
+/* the memory that matching a molecule with a SMARTS pattern takes besides that of the matcher of the pattern itself */
+static inline size_t vf2state_smarts_match_mem_size(const Smarts *smarts, const uint8_t *restrict data)
+{
+    int atomCount = (*(data + 0) << 8 | *(data + 1)) + (*(data + 2) << 8 | *(data + 3));
+    int bondCount = *(data + 6) << 8 | *(data + 7);
+
+    return (smarts->patternCount - 1) * align_size(atomCount * sizeof(AtomIdx)) + smarts_target_mem_size(smarts, atomCount, bondCount);
+}
+
+
 static inline VF2State *vf2state_create(void *memory, const Molecule *restrict query, SearchMode searchMode,
         ChargeMode chargeMode, IsotopeMode isotopeMode, RadicalMode radicalMode, StereoMode stereoMode)
 {
@@ -382,8 +400,157 @@ static inline VF2State *vf2state_create(void *memory, const Molecule *restrict q
     vf2state->tautomerism = NULL;
     vf2state->concrete = 0;
     vf2state->patterns = patterns;
+    vf2state->smarts = NULL;
+    vf2state->pattern = NULL;
 
     return vf2state;
+}
+
+
+/*
+ * Orders the atoms of a pattern for its matcher: an atom of the least weight comes first, unless the first atom of the
+ * pattern has to (in a recursive environment, which is matched from it), and then always the atom of the least weight
+ * among those bonded to the atoms that have come; an atom is matched to a neighbour of the atom that has brought it.
+ */
+static inline void smarts_set_order(VF2State *restrict vf2state, const int16_t *restrict weights, bool rooted)
+{
+    const Molecule *restrict query = vf2state->query;
+    int queryAtomCount = vf2state->queryAtomCount;
+    uint8_t queryFlags[queryAtomCount];
+
+    for(int i = 0; i < queryAtomCount; i++)
+    {
+        queryFlags[i] = 0;
+        vf2state->queryParents[i] = -1;
+    }
+
+    for(int idx = 0; idx < queryAtomCount; idx++)
+    {
+        AtomIdx selected = -1;
+
+        if(idx == 0 && rooted)
+        {
+            selected = 0;
+        }
+        else
+        {
+            for(AtomIdx i = 0; i < queryAtomCount; i++)
+                if(queryFlags[i] == 1 && (selected == -1 || weights[i] < weights[selected]))
+                    selected = i;
+
+            /* no atom is bonded to those that have come: a new part of the pattern starts by its atom of the least weight */
+            if(selected == -1)
+                for(AtomIdx i = 0; i < queryAtomCount; i++)
+                    if(queryFlags[i] == 0 && (selected == -1 || weights[i] < weights[selected]))
+                        selected = i;
+        }
+
+        queryFlags[selected] = 2;
+
+        for(int i = 0; i < molecule_get_bonded_atom_list_size(query, selected); i++)
+        {
+            AtomIdx other = molecule_get_bonded_atom_list(query, selected)[i];
+
+            if(queryFlags[other] == 0)
+            {
+                queryFlags[other] = 1;
+                vf2state->queryParents[other] = selected;
+            }
+        }
+
+        vf2state->queryOrder[idx] = selected;
+    }
+}
+
+
+/* the memory that the patterns of a SMARTS query take, with the matchers and the molecules of its environments */
+static inline size_t smarts_mem_size(const uint8_t *restrict data)
+{
+    int patternCount = smarts_read(data, 0);
+    int flags = smarts_read(data, 1);
+    size_t size = smarts_aligned_size(sizeof(Smarts)) + smarts_aligned_size(patternCount * sizeof(SmartsPattern));
+    int offset = 2;
+
+    for(int p = 0; p < patternCount; p++)
+    {
+        bool components = p == 0 && (flags & SMARTS_COMPONENTS);
+
+        size += smarts_pattern_mem_size(data, offset, components);
+
+        if(p > 0)
+        {
+            const uint8_t *restrict molecule = smarts_pattern_molecule(data, offset, components);
+
+            size += smarts_aligned_size(vf2state_mem_size(molecule, false)) +
+                    smarts_aligned_size(molecule_mem_size(molecule, NULL, false, false, false, false, false, false, false, false, false));
+        }
+
+        offset = smarts_pattern_length(data, offset, components) + offset;
+    }
+
+    return size;
+}
+
+
+/*
+ * Reads the patterns of a SMARTS query for its matcher, with a matcher for every recursive environment; returns NULL
+ * when the molecule of an environment has an atom with too many neighbours.
+ */
+static inline Smarts *smarts_create(void *memory, const uint8_t *restrict data, VF2State *restrict root)
+{
+    Smarts *smarts = (Smarts *) smarts_alloc(&memory, sizeof(Smarts));
+
+    smarts->patternCount = smarts_read(data, 0);
+    smarts->flags = smarts_read(data, 1);
+    smarts->patterns = (SmartsPattern *) smarts_alloc(&memory, smarts->patternCount * sizeof(SmartsPattern));
+    smarts->components = NULL;
+    smarts->componentCount = 0;
+    smarts->budget = 0;
+    smarts->interrupted = false;
+    smarts->target = NULL;
+
+    int offset = 2;
+
+    for(int p = 0; p < smarts->patternCount; p++)
+    {
+        SmartsPattern *restrict pattern = smarts->patterns + p;
+        bool components = p == 0 && (smarts->flags & SMARTS_COMPONENTS);
+        const uint8_t *restrict molecule = smarts_pattern_molecule(data, offset, components);
+
+        offset = smarts_pattern_create(pattern, &memory, data, offset, components ? &smarts->components : NULL);
+
+        if(p == 0)
+        {
+            pattern->state = root;
+        }
+        else
+        {
+            size_t statesize = vf2state_mem_size(molecule, false);
+            size_t molsize = molecule_mem_size(molecule, NULL, false, false, false, false, false, false, false, false, false);
+
+            void *statememory = smarts_alloc(&memory, statesize);
+            void *molmemory = smarts_alloc(&memory, molsize);
+
+            Molecule *query = molecule_create(molmemory, molecule, NULL, false, false, false, false, false, false, false, false, false);
+
+            if(unlikely(query == NULL))
+                return NULL;
+
+            pattern->state = vf2state_create(statememory, query, SEARCH_SUBSTRUCTURE, CHARGE_IGNORE, ISOTOPE_IGNORE, RADICAL_IGNORE, STEREO_IGNORE);
+        }
+
+        pattern->state->smarts = smarts;
+        pattern->state->pattern = pattern;
+
+        smarts_set_order(pattern->state, pattern->weights, p > 0);
+    }
+
+    if(smarts->components != NULL)
+        for(int i = 0; i < smarts->patterns[0].atomCount; i++)
+            if(smarts->components[i] > smarts->componentCount)
+                smarts->componentCount = smarts->components[i];
+
+    return smarts;
 }
 
 
@@ -728,13 +895,21 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
 }
 
 
-static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(const VF2State *restrict vf2state, const bool tautomers, const bool patterns, uint64_t *restrict pairPattern)
+static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(const VF2State *restrict vf2state, const bool tautomers, const bool patterns, const bool smarts, uint64_t *restrict pairPattern)
 {
-    if(likely(!vf2state_atom_matches(vf2state, vf2state->queryIdx, vf2state->targetIdx)))
+    /* an atom of a SMARTS pattern says by its expression all that it asks of an atom, its charge and isotope included */
+    if(smarts)
+    {
+        if(likely(!smarts_atom_matches(vf2state->smarts, vf2state->pattern, vf2state->queryIdx, vf2state->targetIdx)))
+            return false;
+    }
+    else if(likely(!vf2state_atom_matches(vf2state, vf2state->queryIdx, vf2state->targetIdx)))
+    {
         return false;
+    }
 
 
-    if(vf2state->chargeMode != CHARGE_IGNORE)
+    if(!smarts && vf2state->chargeMode != CHARGE_IGNORE)
     {
         int8_t queryCharge = molecule_get_formal_charge(vf2state->query, vf2state->queryIdx);
         int8_t targetCharge = molecule_get_formal_charge(vf2state->target, vf2state->targetIdx);
@@ -746,7 +921,7 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
     }
 
 
-    if(vf2state->isotopeMode != ISOTOPE_IGNORE)
+    if(!smarts && vf2state->isotopeMode != ISOTOPE_IGNORE)
     {
         int8_t queryMass = molecule_get_atom_mass(vf2state->query, vf2state->queryIdx);
         int8_t targetMass = molecule_get_atom_mass(vf2state->target, vf2state->targetIdx);
@@ -756,7 +931,7 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
     }
 
 
-    if(vf2state->radicalMode != RADICAL_IGNORE)
+    if(!smarts && vf2state->radicalMode != RADICAL_IGNORE)
     {
         int8_t queryType = molecule_get_atom_radical_type(vf2state->query, vf2state->queryIdx);
         int8_t targetType = molecule_get_atom_radical_type(vf2state->target, vf2state->targetIdx);
@@ -803,8 +978,18 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
         {
             AtomIdx other2 = vf2state->queryCore[other1];
 
-            if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
+            if(smarts)
+            {
+                BondIdx targetBond = molecule_get_bond(vf2state->target, vf2state->targetIdx, other2);
+
+                if(targetBond < 0 || !smarts_bond_matches(vf2state->smarts, vf2state->pattern,
+                        molecule_get_bond(vf2state->query, vf2state->queryIdx, other1), targetBond))
+                    return false;
+            }
+            else if(!vf2state_bond_matches(vf2state, vf2state->queryIdx, other1, vf2state->targetIdx, other2, patterns, &pattern, &variable))
+            {
                 return false;
+            }
         }
         else
         {
@@ -1495,10 +1680,63 @@ static inline bool vf2state_is_tautomer_valid(VF2State *restrict vf2state)
 }
 
 
-static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bool tautomers)
+/*
+ * Tells whether a whole mapping of a SMARTS pattern keeps the components of the pattern: the atoms of a component of
+ * the pattern are mapped to the atoms of one component of the molecule, and those of different components to
+ * different ones. An atom of no component of the pattern may be anywhere.
+ */
+static inline bool vf2state_are_components_valid(const VF2State *restrict vf2state)
+{
+    Smarts *smarts = vf2state->smarts;
+
+    if(likely(smarts->components == NULL) || vf2state->pattern != smarts->patterns)
+        return true;
+
+    if(!smarts->componentsKnown)
+        smarts_find_components(smarts);
+
+    int queryAtomCount = vf2state->queryAtomCount;
+    int targetAtomCount = vf2state->targetAtomCount;
+    int16_t usedBy[targetAtomCount + 1];
+    int16_t usedIn[smarts->componentCount + 1];
+
+    for(int i = 0; i <= targetAtomCount; i++)
+        usedBy[i] = 0;
+
+    for(int i = 0; i <= smarts->componentCount; i++)
+        usedIn[i] = 0;
+
+    for(AtomIdx atom = 0; atom < queryAtomCount; atom++)
+    {
+        int16_t queryComponent = smarts->components[atom];
+
+        if(queryComponent == 0)
+            continue;
+
+        int16_t targetComponent = smarts->targetComponents[vf2state->queryCore[atom]];
+
+        if(usedBy[targetComponent] == 0)
+            usedBy[targetComponent] = queryComponent;
+        else if(usedBy[targetComponent] != queryComponent)
+            return false;
+
+        if(usedIn[queryComponent] == 0)
+            usedIn[queryComponent] = targetComponent;
+        else if(usedIn[queryComponent] != targetComponent)
+            return false;
+    }
+
+    return true;
+}
+
+
+static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bool tautomers, const bool smarts)
 {
     const Molecule *restrict query = vf2state->query;
     const Molecule *restrict target = vf2state->target;
+
+    if(smarts)
+        return vf2state_are_components_valid(vf2state);
 
     int queryAtomCount = query->atomCount;
 
@@ -1567,7 +1805,11 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bo
 }
 
 
-static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *restrict vf2state, const bool tautomers, const bool patterns)
+/*
+ * Looks for a mapping of the query that extends the pairs that the matcher has already (as many as the floor says,
+ * which the search does not take back).
+ */
+static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *restrict vf2state, const bool tautomers, const bool patterns, const bool smarts, const int floor)
 {
     while(true)
     {
@@ -1575,7 +1817,7 @@ static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *
 
         if(unlikely(vf2state->coreLength == vf2state->query->atomCount))
         {
-            if(vf2state_is_match_valid(vf2state, tautomers))
+            if(vf2state_is_match_valid(vf2state, tautomers, smarts))
                 return true;
 
             /* the limit of iterations may have been spent, or the query cancelled, while the sgroups were assigned */
@@ -1594,17 +1836,21 @@ static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *
             if(unlikely(--vf2state->counter == 0) || QUERY_CANCEL_PENDING())
                 return false;
 
+            /* a search of an environment that was not finished may have missed what a mapping needs */
+            if(smarts && unlikely(vf2state->smarts->interrupted))
+                return false;
+
             /* the patterns of the orders of the bonds in which the tautomers differ that have the orders given by the pair */
             uint64_t pairPattern;
 
-            if(vf2state_is_feasible_pair(vf2state, tautomers, patterns, &pairPattern))
+            if(vf2state_is_feasible_pair(vf2state, tautomers, patterns, smarts, &pairPattern))
             {
                 vf2state_add_pair(vf2state, patterns, pairPattern);
                 goto recursion_entry;
 
                 recursion_return:
 
-                if(vf2state->coreLength == 0)
+                if(vf2state->coreLength == floor)
                     return false;
 
                 vf2state_undo_add_pair(vf2state);
@@ -1621,21 +1867,79 @@ static inline __attribute__((always_inline)) bool vf2state_match_core(VF2State *
 /* the matcher of the queries that do not stand for their tautomers */
 static inline bool vf2state_match_plain(VF2State *restrict vf2state)
 {
-    return vf2state_match_core(vf2state, false, false);
+    return vf2state_match_core(vf2state, false, false, false, 0);
 }
 
 
 /* the matcher of a query that stands for its tautomers, with its bonds having the orders of one of them */
 static __attribute__((noinline, unused)) bool vf2state_match_tautomer(VF2State *restrict vf2state)
 {
-    return vf2state_match_core(vf2state, true, false);
+    return vf2state_match_core(vf2state, true, false, false, 0);
 }
 
 
 /* the matcher of a query that stands for its tautomers, for all the patterns of their bonds that it is let to start with */
 static __attribute__((noinline, unused)) bool vf2state_match_tautomers(VF2State *restrict vf2state)
 {
-    return vf2state_match_core(vf2state, true, true);
+    return vf2state_match_core(vf2state, true, true, false, 0);
+}
+
+
+/* the matcher of a query that is a SMARTS pattern */
+static __attribute__((noinline, unused)) bool vf2state_match_smarts(VF2State *restrict vf2state)
+{
+    return vf2state_match_core(vf2state, false, false, true, 0);
+}
+
+
+/*
+ * Tells whether a recursive environment of a SMARTS pattern can be mapped to the molecule with its first atom mapped
+ * to the given atom. The searches of the environments of a query have a limit of iterations together, which is the
+ * limit of the matcher of the query once more; a search that the limit or a cancel of the query has ended finds
+ * nothing and marks the patterns as interrupted, which ends the matcher of the query as well.
+ */
+static __attribute__((noinline, unused)) bool smarts_match_environment(VF2State *restrict vf2state, AtomIdx targetAtom)
+{
+    Smarts *smarts = vf2state->smarts;
+
+    if(unlikely(smarts->interrupted))
+        return false;
+
+    /* an environment of the environment takes its iterations from the limit while this search goes on */
+    uint64_t budget = smarts->budget;
+
+    vf2state->counter = budget;
+    vf2state->coreLength = 0;
+
+    vf2state_next_query(vf2state);
+    vf2state->targetIdx = targetAtom;
+
+    uint64_t pairPattern;
+    bool result = false;
+
+    if(vf2state_is_feasible_pair(vf2state, false, false, true, &pairPattern))
+    {
+        vf2state_add_pair(vf2state, false, 0);
+        result = vf2state_match_core(vf2state, false, false, true, 1);
+
+        /* the pairs of a mapping that was found are taken back, as the search takes back those that led nowhere */
+        while(vf2state->coreLength > 0)
+            vf2state_undo_add_pair(vf2state);
+    }
+
+    uint64_t spent = budget - vf2state->counter;
+
+    if(!result && (unlikely(vf2state->counter == 0) || spent >= smarts->budget || QUERY_CANCEL_PENDING()))
+    {
+        smarts->interrupted = true;
+        smarts->budget = 0;
+    }
+    else
+    {
+        smarts->budget -= spent < smarts->budget ? spent : smarts->budget - 1;
+    }
+
+    return result;
 }
 
 
@@ -1734,6 +2038,33 @@ static inline bool vf2state_match(VF2State *restrict vf2state, const Molecule *r
 
     if(unlikely(vf2state->tautomerism != NULL))
         return vf2state_match_any_tautomer(vf2state);
+
+    if(unlikely(vf2state->smarts != NULL))
+    {
+        /* the matchers of the environments of the pattern map their own atoms to the atoms of the molecule */
+        Smarts *smarts = vf2state->smarts;
+        void *rest = memory + align_size(targetAtomCount * sizeof(AtomIdx));
+
+        for(int p = 1; p < smarts->patternCount; p++)
+        {
+            VF2State *restrict state = smarts->patterns[p].state;
+
+            state->target = target;
+            state->targetAtomCount = targetAtomCount;
+            state->targetCore = (AtomIdx *) alloc_memory(&rest, targetAtomCount * sizeof(AtomIdx));
+
+            for(int i = 0; i < targetAtomCount; i++)
+                state->targetCore[i] = UNDEFINED_CORE;
+
+            for(int i = 0; i < state->queryAtomCount; i++)
+                state->queryCore[i] = UNDEFINED_CORE;
+        }
+
+        smarts_set_target(smarts, target, &rest);
+        smarts->budget = vf2state->counter;
+
+        return vf2state_match_smarts(vf2state);
+    }
 
     return vf2state_match_plain(vf2state);
 }

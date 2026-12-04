@@ -44,6 +44,7 @@ import cz.iocb.sachem.molecule.NativeIsomorphism;
 import cz.iocb.sachem.molecule.NativeIsomorphism.IterationLimitExceededException;
 import cz.iocb.sachem.molecule.RadicalMode;
 import cz.iocb.sachem.molecule.SearchMode;
+import cz.iocb.sachem.molecule.SmartsQuery;
 import cz.iocb.sachem.molecule.StereoMode;
 import cz.iocb.sachem.molecule.TautomerMode;
 import cz.iocb.sachem.molecule.Tautomerism;
@@ -81,6 +82,29 @@ public class SubstructureQuery extends Query
         this.aromaticityMode = aromaticityMode;
         this.tautomerMode = tautomerMode;
         this.iterationLimit = iterationLimit;
+
+        /*
+         * A SMARTS pattern says by itself what it asks of the atoms and the bonds of a molecule, so the modes that
+         * say how a molecule of a query is taken do not apply to it; its tautomers cannot be made at all.
+         */
+        if(searchMode == SearchMode.SMARTS)
+        {
+            if(tautomerMode != TautomerMode.IGNORE)
+                throw new CDKException("the tautomers of a SMARTS pattern cannot be searched");
+
+            SmartsQuery smarts = new SmartsQuery(query);
+
+            if(stereoMode == StereoMode.STRICT && smarts.hasStereo())
+                throw new CDKException("the stereo of a SMARTS pattern is not supported");
+
+            SingleSubstructureQuery single = new SingleSubstructureQuery(smarts);
+
+            this.name = "";
+            this.singles = new ArrayList<SingleSubstructureQuery>(1);
+            this.singles.add(single);
+            this.subquery = single;
+            return;
+        }
 
         /* a substructure search can search the tautomers of a molecule at once, as one molecule */
         QueryMolecule queryMolecules = MoleculeCreator.translateQuery(query, chargeMode, isotopeMode, radicalMode,
@@ -220,6 +244,9 @@ public class SubstructureQuery extends Query
         private final byte[] tautomerismData;
         private final boolean[] restH;
 
+        /* the pattern of a query that is a SMARTS pattern */
+        private final SmartsQuery smarts;
+
         /* the frequencies of the features of the fingerprint in the last sample segment that was asked about */
         private Object sampleKey = null;
         private int[] sampleFrequencies = null;
@@ -233,6 +260,7 @@ public class SubstructureQuery extends Query
         {
             this.parentQuery = SubstructureQuery.this;
             this.tautomer = tautomer;
+            this.smarts = null;
 
             this.moleculeData = BinaryMoleculeBuilder.asBytes(tautomer, searchMode == SearchMode.EXACT);
             this.tautomerismData = tautomerism != null ? tautomerism.asBytes() : null;
@@ -264,6 +292,86 @@ public class SubstructureQuery extends Query
 
             this.molecule = new BinaryMolecule(moleculeData);
             this.features = IOCBFingerprint.getSubstructureFeatures(molecule, tautomerism);
+        }
+
+
+        /*
+         * A query of a SMARTS pattern: the molecule is the skeleton of the pattern, whose fingerprint has what every
+         * molecule matching the pattern has.
+         */
+        SingleSubstructureQuery(SmartsQuery smarts) throws CDKException
+        {
+            this.parentQuery = SubstructureQuery.this;
+            this.tautomer = smarts.getSkeleton();
+            this.smarts = smarts;
+
+            this.moleculeData = smarts.getMolecule();
+            this.tautomerismData = null;
+            this.restH = null;
+
+            this.molecule = new BinaryMolecule(moleculeData);
+
+            /* the atoms and the bonds of the skeleton that can be a few things, with what they can be */
+            int[][] elements = new int[molecule.getAtomCount()][];
+            int[][] types = new int[molecule.getBondCount()][];
+
+            for(int atom = 0; atom < smarts.getAtomCount(); atom++)
+                elements[atom] = smarts.getAtomElements(atom);
+
+            for(int bond = 0; bond < smarts.getBondCount(); bond++)
+                types[bond] = smarts.getBondTypes(bond);
+
+            Features own = IOCBFingerprint.getSubstructureFeatures(molecule, elements, types);
+            List<int[]> bits = new ArrayList<int[]>(Arrays.asList(own.bits));
+            List<int[]> atoms = new ArrayList<int[]>(Arrays.asList(own.atoms));
+
+            /*
+             * A molecule matching the pattern holds the recursive environments that the atoms of the pattern ask
+             * for, so it has the features of their skeletons as well, which count for the atoms that ask for them.
+             * Of the environments of which a molecule holds one, it has a feature of one: such a feature is made of
+             * a feature of each, the one that covers the most atoms of its environment.
+             */
+            for(List<SmartsQuery.Environment> group : smarts.getEnvironments())
+            {
+                List<Integer> alternatives = new ArrayList<Integer>();
+                boolean usable = true;
+
+                for(SmartsQuery.Environment environment : group)
+                {
+                    Features features = IOCBFingerprint.getSubstructureFeatures(
+                            new BinaryMolecule(environment.molecule), environment.elements, environment.types);
+
+                    int best = -1;
+
+                    for(int i = 0; i < features.bits.length; i++)
+                    {
+                        if(group.size() == 1)
+                        {
+                            bits.add(features.bits[i]);
+                            atoms.add(new int[] { environment.atom });
+                        }
+                        else if(best == -1 || features.atoms[i].length > features.atoms[best].length)
+                        {
+                            best = i;
+                        }
+                    }
+
+                    if(best == -1)
+                        usable = false;
+                    else
+                        for(int bit : features.bits[best])
+                            if(!alternatives.contains(bit))
+                                alternatives.add(bit);
+                }
+
+                if(group.size() > 1 && usable)
+                {
+                    bits.add(alternatives.stream().mapToInt(Integer::intValue).toArray());
+                    atoms.add(new int[] { group.get(0).atom });
+                }
+            }
+
+            this.features = new Features(bits.toArray(new int[0][]), atoms.toArray(new int[0][]));
         }
 
 
@@ -528,8 +636,9 @@ public class SubstructureQuery extends Query
                     this.candidates = candidates;
                     this.molDocValue = DocValues.getBinary(context.reader(), field);
 
-                    this.isomorphism = new NativeIsomorphism(moleculeData, restH, tautomerismData, searchMode,
-                            chargeMode, isotopeMode, radicalMode, stereoMode);
+                    this.isomorphism = smarts != null ? new NativeIsomorphism(smarts)
+                            : new NativeIsomorphism(moleculeData, restH, tautomerismData, searchMode, chargeMode,
+                                    isotopeMode, radicalMode, stereoMode);
                 }
 
 

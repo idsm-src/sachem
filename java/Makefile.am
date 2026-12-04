@@ -8,6 +8,7 @@ jar_DATA = \
     lib/cdk-ioformats-2.14.1.jar \
     lib/cdk-isomorphism-2.14.1.jar \
     lib/cdk-silent-2.14.1.jar \
+    lib/cdk-smarts-2.14.1.jar \
     lib/cdk-smiles-2.14.1.jar \
     lib/cdk-standard-2.14.1.jar \
     lib/cdk-valencycheck-2.14.1.jar \
@@ -39,6 +40,7 @@ EXTRA_DIST = \
     lib/cdk-ioformats-2.14.1.jar \
     lib/cdk-isomorphism-2.14.1.jar \
     lib/cdk-silent-2.14.1.jar \
+    lib/cdk-smarts-2.14.1.jar \
     lib/cdk-smiles-2.14.1.jar \
     lib/cdk-standard-2.14.1.jar \
     lib/cdk-valencycheck-2.14.1.jar \
@@ -83,6 +85,7 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/molecule/NativeIsomorphism.java \
     src/cz/iocb/sachem/molecule/RadicalMode.java \
     src/cz/iocb/sachem/molecule/SearchMode.java \
+    src/cz/iocb/sachem/molecule/SmartsQuery.java \
     src/cz/iocb/sachem/molecule/StereoMode.java \
     src/cz/iocb/sachem/molecule/TautomerMode.java \
     src/cz/iocb/sachem/molecule/Tautomerism.java

@@ -36,7 +36,7 @@ static void throw_illegal_molecule_exception(JNIEnv *env, const char *message)
 }
 
 
-static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyteArray queryArray, jbooleanArray restHArray, jbyteArray tautomerismArray, jint searchMode, jint chargeMode, jint isotopeMode, jint radicalMode, jint stereoMode)
+static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyteArray queryArray, jbooleanArray restHArray, jbyteArray tautomerismArray, jbyteArray smartsArray, jint searchMode, jint chargeMode, jint isotopeMode, jint radicalMode, jint stereoMode)
 {
     uint8_t *query = (uint8_t *) (*env)->GetByteArrayElements(env, queryArray, NULL);
 
@@ -79,14 +79,39 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
         }
     }
 
-    bool extended = molecule_is_extended_search_needed(query, searchMode != SEARCH_EXACT, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE);
+    /* the patterns of a query that is a SMARTS pattern */
+    uint8_t *smarts = NULL;
+
+    if(smartsArray != NULL)
+    {
+        smarts = (uint8_t *) (*env)->GetByteArrayElements(env, smartsArray, NULL);
+
+        if(unlikely(smarts == NULL))
+        {
+            (*env)->ReleaseByteArrayElements(env, queryArray, (jbyte *) query, JNI_ABORT);
+
+            if(restHArray != NULL)
+                (*env)->ReleaseBooleanArrayElements(env, restHArray, (jboolean *) restH, JNI_ABORT);
+
+            if(tautomerismArray != NULL)
+                (*env)->ReleaseByteArrayElements(env, tautomerismArray, (jbyte *) tautomerism, JNI_ABORT);
+
+            throw_out_of_memory_error(env);
+            return NULL;
+        }
+    }
+
+    /* the atoms of a SMARTS pattern are matched with the heavy atoms of a molecule, whose hydrogens they only count */
+    bool extended = smarts == NULL && molecule_is_extended_search_needed(query, searchMode != SEARCH_EXACT, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE);
 
     size_t isosize = vf2state_mem_size(query, extended);
     size_t molsize = molecule_mem_size(query, restH, extended, chargeMode != CHARGE_IGNORE, isotopeMode != ISOTOPE_IGNORE, radicalMode != RADICAL_IGNORE, stereoMode != STEREO_IGNORE, true, false, false, false);
     size_t tautsize = tautomerism != NULL ? tautomerism_mem_size(tautomerism, (query[0] << 8 | query[1]) + (query[2] << 8 | query[3]) + (extended ? query[4] << 8 | query[5] : 0),
             (query[6] << 8 | query[7]) + (extended ? query[4] << 8 | query[5] : 0)) : 0;
 
-    jobject buffer = (*env)->CallStaticObjectMethod(env, byteBufferClass, allocateDirectMethod, (jint) (isosize + molsize + tautsize));
+    size_t smartsize = smarts != NULL ? smarts_mem_size(smarts) : 0;
+
+    jobject buffer = (*env)->CallStaticObjectMethod(env, byteBufferClass, allocateDirectMethod, (jint) (isosize + molsize + tautsize + smartsize));
 
     if(likely(!(*env)->ExceptionCheck(env)))
     {
@@ -99,6 +124,9 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
 
             if(tautomerism != NULL)
                 isomorphism->tautomerism = tautomerism_create(memory + isosize + molsize, tautomerism, molecule);
+
+            if(smarts != NULL && smarts_create(memory + isosize + molsize + tautsize, smarts, isomorphism) == NULL)
+                throw_illegal_molecule_exception(env, "the query pattern has an atom with too many neighbours");
         }
         else
         {
@@ -113,6 +141,9 @@ static jobject JNICALL native_isomorphism_create(JNIEnv *env, jclass clazz, jbyt
 
     if(tautomerismArray != NULL)
         (*env)->ReleaseByteArrayElements(env, tautomerismArray, (jbyte *) tautomerism, JNI_ABORT);
+
+    if(smartsArray != NULL)
+        (*env)->ReleaseByteArrayElements(env, smartsArray, (jbyte *) smarts, JNI_ABORT);
 
     return buffer;
 }
@@ -135,7 +166,7 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
         return NAN;
     }
 
-    bool extend = !isomorphism->query->extended && isomorphism->query->hydrogenAtomCount &&
+    bool extend = isomorphism->smarts == NULL && !isomorphism->query->extended && isomorphism->query->hydrogenAtomCount &&
             (molecule_has_multivalent_hydrogen(target) ||
                     (isomorphism->searchMode == SEARCH_EXACT && (
                             (isomorphism->chargeMode == CHARGE_DEFAULT_AS_UNCHARGED && molecule_has_charged_hydrogen(target)) ||
@@ -151,6 +182,9 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
     size_t isosize = extend ? vf2state_extended_mem_size(isomorphism->query) : 0;
     size_t molsize = extend ? molecule_extended_mem_size(isomorphism->query) : 0;
     size_t matchsize = vf2state_match_mem_size(target, isomorphism->query->extended || extend);
+
+    if(isomorphism->smarts != NULL)
+        matchsize += vf2state_smarts_match_mem_size(isomorphism->smarts, target);
 
     void *molmemory = malloc(targetsize + isosize + molsize + matchsize);
 
@@ -213,18 +247,18 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
 
         score = (8 * heavyAtom + 4 * heavyBond + 2 * hydrogenAtom + 1 * hydrogenBond) / 15;
     }
-    else if(unlikely(isomorphism->counter == 0))
+    else if(QUERY_CANCEL_PENDING())
     {
-        jobject exception = (*env)->NewObject(env, iterationLimitExceededExceptionClass, iterationLimitExceededExceptionConstructor);
+        jobject exception = (*env)->NewObject(env, queryCancelExceptionClass, queryCancelExceptionConstructor);
 
         if(!(*env)->ExceptionCheck(env))
             (*env)->Throw(env, exception);
 
         score = -INFINITY;
     }
-    else if(QUERY_CANCEL_PENDING())
+    else if(unlikely(isomorphism->counter == 0) || (isomorphism->smarts != NULL && isomorphism->smarts->interrupted))
     {
-        jobject exception = (*env)->NewObject(env, queryCancelExceptionClass, queryCancelExceptionConstructor);
+        jobject exception = (*env)->NewObject(env, iterationLimitExceededExceptionClass, iterationLimitExceededExceptionConstructor);
 
         if(!(*env)->ExceptionCheck(env))
             (*env)->Throw(env, exception);
@@ -280,7 +314,7 @@ void native_isomorphism_init(JNIEnv *env)
 
     JNINativeMethod methods[] =
     {
-        { "create", "([B[Z[BIIIII)Ljava/nio/ByteBuffer;", native_isomorphism_create },
+        { "create", "([B[Z[B[BIIIII)Ljava/nio/ByteBuffer;", native_isomorphism_create },
         { "match", "(Ljava/nio/ByteBuffer;[BJ)F", native_isomorphism_match },
         { "isQueryCancelled", "()Z", native_is_query_cancelled }
     };

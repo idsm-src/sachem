@@ -16,16 +16,6 @@ typedef struct
 EnumValue;
 
 
-static inline jobject ConvertEnumValue(EnumValue *table, Oid oid)
-{
-    for(int i = 0; table[i].oid != InvalidOid; i++)
-        if(table[i].oid == oid)
-            return table[i].object;
-
-    elog(ERROR, "unknown enum value %u", oid);
-}
-
-
 static inline Oid LookupExplicitEnumType(const Oid spaceid, const char *name)
 {
     #if PG_VERSION_NUM >= 120000
@@ -47,6 +37,26 @@ static inline Oid LookupExplicitEnumValue(const Oid typoid, const char *name)
 
     if(!HeapTupleIsValid(tup))
         elog(ERROR, "cannot find enum value '%s'", name);
+
+    #if PG_VERSION_NUM >= 120000
+    Oid valueid = ((Form_pg_enum) GETSTRUCT(tup))->oid;
+    #else
+    Oid valueid = HeapTupleGetOid(tup);
+    #endif
+
+    ReleaseSysCache(tup);
+
+    return valueid;
+}
+
+
+/* the value of an enum type that an older version of the extension may not have; InvalidOid when it is not there */
+static inline Oid LookupOptionalEnumValue(const Oid typoid, const char *name)
+{
+    HeapTuple tup = SearchSysCache2(ENUMTYPOIDNAME, ObjectIdGetDatum(typoid), CStringGetDatum(name));
+
+    if(!HeapTupleIsValid(tup))
+        return InvalidOid;
 
     #if PG_VERSION_NUM >= 120000
     Oid valueid = ((Form_pg_enum) GETSTRUCT(tup))->oid;

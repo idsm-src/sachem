@@ -16,8 +16,8 @@
 static bool initialized = false;
 static SPIPlanPtr configQueryPlan = NULL;
 
-/* each table ends by an entry of InvalidOid, at which ConvertEnumValue stops */
-static EnumValue searchModeTable[2 + 1];
+/* each table ends by an entry of InvalidOid, at which the conversion of a value stops */
+static EnumValue searchModeTable[3 + 1];
 static EnumValue chargeModeTable[3 + 1];
 static EnumValue isotopeModeTable[3 + 1];
 static EnumValue radicalModeTable[3 + 1];
@@ -32,18 +32,19 @@ typedef struct
     const char *javaClass;
     const char *values[3];
     int count;
+    int required;                       /* the values after so many may be missing in an older version of the extension */
 }
 EnumDefinition;
 
 static const EnumDefinition enumDefinitions[] =
 {
-    { searchModeTable, "search_mode", "cz/iocb/sachem/molecule/SearchMode", { "SUBSTRUCTURE", "EXACT" }, 2 },
-    { chargeModeTable, "charge_mode", "cz/iocb/sachem/molecule/ChargeMode", { "IGNORE", "DEFAULT_AS_UNCHARGED", "DEFAULT_AS_ANY" }, 3 },
-    { isotopeModeTable, "isotope_mode", "cz/iocb/sachem/molecule/IsotopeMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3 },
-    { radicalModeTable, "radical_mode", "cz/iocb/sachem/molecule/RadicalMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3 },
-    { stereoModeTable, "stereo_mode", "cz/iocb/sachem/molecule/StereoMode", { "IGNORE", "STRICT" }, 2 },
-    { aromaticityModeTable, "aromaticity_mode", "cz/iocb/sachem/molecule/AromaticityMode", { "PRESERVE", "DETECT", "AUTO" }, 3 },
-    { tautomerModeTable, "tautomer_mode", "cz/iocb/sachem/molecule/TautomerMode", { "IGNORE", "INCHI" }, 2 }
+    { searchModeTable, "search_mode", "cz/iocb/sachem/molecule/SearchMode", { "SUBSTRUCTURE", "EXACT", "SMARTS" }, 3, 2 },
+    { chargeModeTable, "charge_mode", "cz/iocb/sachem/molecule/ChargeMode", { "IGNORE", "DEFAULT_AS_UNCHARGED", "DEFAULT_AS_ANY" }, 3, 3 },
+    { isotopeModeTable, "isotope_mode", "cz/iocb/sachem/molecule/IsotopeMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3, 3 },
+    { radicalModeTable, "radical_mode", "cz/iocb/sachem/molecule/RadicalMode", { "IGNORE", "DEFAULT_AS_STANDARD", "DEFAULT_AS_ANY" }, 3, 3 },
+    { stereoModeTable, "stereo_mode", "cz/iocb/sachem/molecule/StereoMode", { "IGNORE", "STRICT" }, 2, 2 },
+    { aromaticityModeTable, "aromaticity_mode", "cz/iocb/sachem/molecule/AromaticityMode", { "PRESERVE", "DETECT", "AUTO" }, 3, 3 },
+    { tautomerModeTable, "tautomer_mode", "cz/iocb/sachem/molecule/TautomerMode", { "IGNORE", "INCHI" }, 2, 2 }
 };
 
 /* the type search_mode of the extension whose enum values the OIDs in the tables are */
@@ -111,9 +112,31 @@ static void load_enum_oids(void)
         const EnumDefinition *definition = &enumDefinitions[e];
         Oid typoid = LookupExplicitEnumType(spaceid, definition->type);
 
+        /* a value that the installed version of the extension does not have yet ends the table */
         for(int i = 0; i < definition->count; i++)
-            definition->table[i].oid = LookupExplicitEnumValue(typoid, definition->values[i]);
+            definition->table[i].oid = i < definition->required ? LookupExplicitEnumValue(typoid, definition->values[i]) :
+                    LookupOptionalEnumValue(typoid, definition->values[i]);
     }
+}
+
+
+/*
+ * The object of a value of an enum type of the extension. The values are read again when one is not known: an update
+ * of the extension in this session may have added it.
+ */
+static jobject convert_enum_value(EnumValue *table, Oid oid)
+{
+    for(int attempt = 0; attempt < 2; attempt++)
+    {
+        for(int i = 0; table[i].oid != InvalidOid; i++)
+            if(table[i].oid == oid)
+                return table[i].object;
+
+        if(attempt == 0)
+            load_enum_oids();
+    }
+
+    elog(ERROR, "unknown enum value %u", oid);
 }
 
 
@@ -782,22 +805,22 @@ static jobject call_subsearch(jobject lucene, jbyteArray target, jbyteArray quer
 {
     if(target != NULL)
         return (*env)->CallStaticObjectMethod(env, searcherClass, submatchMethod, target, queryArray,
-                ConvertEnumValue(searchModeTable, search),
-                ConvertEnumValue(chargeModeTable, charge),
-                ConvertEnumValue(isotopeModeTable, isotope),
-                ConvertEnumValue(radicalModeTable, radical),
+                convert_enum_value(searchModeTable, search),
+                convert_enum_value(chargeModeTable, charge),
+                convert_enum_value(isotopeModeTable, isotope),
+                convert_enum_value(radicalModeTable, radical),
                 stereoMode,
-                ConvertEnumValue(aromaticityModeTable, aromaticity),
+                convert_enum_value(aromaticityModeTable, aromaticity),
                 tautomerMode,
                 matchingLimit);
 
     return (*env)->CallObjectMethod(env, lucene, subsearchMethod, queryArray, topn, sort,
-            ConvertEnumValue(searchModeTable, search),
-            ConvertEnumValue(chargeModeTable, charge),
-            ConvertEnumValue(isotopeModeTable, isotope),
-            ConvertEnumValue(radicalModeTable, radical),
+            convert_enum_value(searchModeTable, search),
+            convert_enum_value(chargeModeTable, charge),
+            convert_enum_value(isotopeModeTable, isotope),
+            convert_enum_value(radicalModeTable, radical),
             stereoMode,
-            ConvertEnumValue(aromaticityModeTable, aromaticity),
+            convert_enum_value(aromaticityModeTable, aromaticity),
             tautomerMode,
             matchingLimit,
             (jint) output,
@@ -821,8 +844,8 @@ static jobject subsearch(jobject lucene, const char *molecule, size_t moleculeLe
 
         queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
 
-        jobject stereoMode = ConvertEnumValue(stereoModeTable, stereo);
-        jobject tautomerMode = ConvertEnumValue(tautomerModeTable, tautomers);
+        jobject stereoMode = convert_enum_value(stereoModeTable, stereo);
+        jobject tautomerMode = convert_enum_value(tautomerModeTable, tautomers);
         char *message;
 
         handler = call_subsearch(lucene, target, queryArray, topn, sort, search, charge, isotope, radical, stereoMode,
@@ -909,13 +932,13 @@ double lucene_subestimate(jobject lucene, VarChar *query, Oid search, Oid charge
         queryArray = create_byte_array(VARDATA(query), VARSIZE(query) - VARHDRSZ);
 
         estimate = (*env)->CallLongMethod(env, lucene, subestimateMethod, queryArray,
-                ConvertEnumValue(searchModeTable, search),
-                ConvertEnumValue(chargeModeTable, charge),
-                ConvertEnumValue(isotopeModeTable, isotope),
-                ConvertEnumValue(radicalModeTable, radical),
-                ConvertEnumValue(stereoModeTable, stereo),
-                ConvertEnumValue(aromaticityModeTable, aromaticity),
-                ConvertEnumValue(tautomerModeTable, tautomers),
+                convert_enum_value(searchModeTable, search),
+                convert_enum_value(chargeModeTable, charge),
+                convert_enum_value(isotopeModeTable, isotope),
+                convert_enum_value(radicalModeTable, radical),
+                convert_enum_value(stereoModeTable, stereo),
+                convert_enum_value(aromaticityModeTable, aromaticity),
+                convert_enum_value(tautomerModeTable, tautomers),
                 matchingLimit);
 
         java_check_exception(__func__);
@@ -952,10 +975,10 @@ static jobject call_simsearch(jobject lucene, jbyteArray target, jbyteArray quer
 {
     if(target != NULL)
         return (*env)->CallStaticObjectMethod(env, searcherClass, simmatchMethod, target, queryArray, threshold, radius,
-                ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode);
+                convert_enum_value(aromaticityModeTable, aromaticity), tautomerMode);
 
     return (*env)->CallObjectMethod(env, lucene, simsearchMethod, queryArray, topn, sort, threshold, radius,
-            ConvertEnumValue(aromaticityModeTable, aromaticity), tautomerMode, (jint) output);
+            convert_enum_value(aromaticityModeTable, aromaticity), tautomerMode, (jint) output);
 }
 
 
@@ -976,7 +999,7 @@ static jobject simsearch(jobject lucene, const char *molecule, size_t moleculeLe
         char *message;
 
         handler = call_simsearch(lucene, target, queryArray, topn, sort, threshold, radius, aromaticity,
-                ConvertEnumValue(tautomerModeTable, tautomers), output);
+                convert_enum_value(tautomerModeTable, tautomers), output);
 
         if(tautomers == tautomerModeTable[1].oid && (message = take_exception_message(tautomerExceptionClass)) != NULL)
         {
@@ -1224,7 +1247,7 @@ Datum similarity(PG_FUNCTION_ARGS)
 
 
         similarity = (*env)->CallStaticFloatMethod(env, searcherClass, similarityMethod, mol1Array, mol2Array, radius,
-                ConvertEnumValue(aromaticityModeTable, aromaticity));
+                convert_enum_value(aromaticityModeTable, aromaticity));
 
         java_check_exception(__func__);
 

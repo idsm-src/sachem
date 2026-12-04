@@ -28,4 +28,5 @@ EXTRA_DIST = \
         memory.h \
         molecule.h \
         sachem.h \
-        search.h
+        search.h \
+        smarts.h

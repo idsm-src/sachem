@@ -78,6 +78,7 @@ void java_init(void)
                         JARDIR "/cdk-ioformats-2.14.1.jar:"
                         JARDIR "/cdk-isomorphism-2.14.1.jar:"
                         JARDIR "/cdk-silent-2.14.1.jar:"
+                        JARDIR "/cdk-smarts-2.14.1.jar:"
                         JARDIR "/cdk-smiles-2.14.1.jar:"
                         JARDIR "/cdk-standard-2.14.1.jar:"
                         JARDIR "/cdk-valencycheck-2.14.1.jar:"

@@ -42,10 +42,22 @@ public class SGFingerprint extends Fingerprint
     /* a subgraph that has more different hashes among the tautomers of its molecule than this is not used */
     private static final int ALTERNATIVE_LIMIT = 16;
 
+    /*
+     * A subgraph of the skeleton of a pattern may have more hashes: its bonds between aromatic atoms are mostly
+     * either single or aromatic, so a subgraph of an aromatic ring has many, and those of a few hashes say little.
+     * A subgraph whose atoms and bonds can be chosen in more ways than the second limit is not hashed at all.
+     */
+    private static final int SKELETON_ALTERNATIVE_LIMIT = 64;
+    private static final int CHOICE_LIMIT = 1024;
+
 
     /*
-     * The bonds of a molecule that are single in some of the tautomers that the molecule stands for and double in the
-     * others, with what the atoms of the tautomerism need, by the atoms and the bonds of the molecule.
+     * The bonds and the atoms of a molecule that are not the same in all the molecules that the molecule stands for.
+     *
+     * A molecule that stands for its tautomers has bonds that are single in some of the tautomers and double in the
+     * others, with what the atoms of the tautomerism need, by the atoms and the bonds of the molecule. A skeleton of a
+     * pattern has bonds that can be of a few types and atoms that can be of a few elements, each whatever the others
+     * are: they are given by their lists.
      */
     private static final class Variation
     {
@@ -57,6 +69,46 @@ public class SGFingerprint extends Fingerprint
         /* the patterns of the orders of the variable bonds, when they are known: those in which a bond is double */
         private final int patternCount;
         private final long[] patterns;
+
+        /* the types that the variable bonds, and the elements that the variable atoms, of a skeleton can have */
+        private final int[][] types;
+        private final int[][] elements;
+
+
+        private Variation(Molecule molecule, int[][] elements, int[][] types)
+        {
+            this.variable = new boolean[molecule.getBondCount()];
+            this.needs = null;
+            this.mobiles = null;
+            this.bonds = null;
+            this.patternCount = 0;
+            this.patterns = null;
+            this.types = new int[molecule.getBondCount()][];
+            this.elements = new int[molecule.getAtomCount()][];
+
+            for(int atom = 0; atom < molecule.getAtomCount() && atom < elements.length; atom++)
+                if(elements[atom] != null && elements[atom].length > 1)
+                    this.elements[atom] = elements[atom];
+
+            for(int bond = 0; bond < molecule.getBondCount() && bond < types.length; bond++)
+            {
+                if(types[bond] == null || types[bond].length < 2)
+                    continue;
+
+                boolean plain = true;
+
+                for(int type : types[bond])
+                    if(type > BondType.AROMATIC)
+                        plain = false;
+
+                /* a bond that can be a query bond of a molecule is not walked through */
+                if(plain)
+                {
+                    this.variable[bond] = true;
+                    this.types[bond] = types[bond];
+                }
+            }
+        }
 
 
         private Variation(Molecule molecule, Tautomerism tautomerism)
@@ -74,6 +126,8 @@ public class SGFingerprint extends Fingerprint
                 bonds[atom] = tautomerism.getAtomBondCount(atom);
             }
 
+            types = null;
+            elements = null;
             patternCount = tautomerism.getPatternCount();
             patterns = new long[molecule.getBondCount()];
 
@@ -94,6 +148,14 @@ public class SGFingerprint extends Fingerprint
         private static boolean isWalked(Molecule molecule, Variation variation, int bond)
         {
             return molecule.getBondType(bond) <= BondType.AROMATIC || variation != null && variation.variable[bond];
+        }
+
+
+        /* tells whether the subgraphs of a molecule go through an atom: an element, or an atom that is one of a few */
+        private static boolean isWalkedAtom(Molecule molecule, Variation variation, int atom)
+        {
+            return molecule.getAtomNumber(atom) > Molecule.AtomType.H
+                    || variation != null && variation.elements != null && variation.elements[atom] != null;
         }
     }
 
@@ -326,6 +388,13 @@ public class SGFingerprint extends Fingerprint
         }
 
 
+        /* gives another element to an atom of the subgraph, by the order in which the atoms came */
+        private void retypeAtom(int index, int number)
+        {
+            hashes[index] = number;
+        }
+
+
         /* takes the bond that was added last away from the subgraph, with the atoms that it has brought */
         private void pop()
         {
@@ -534,9 +603,13 @@ public class SGFingerprint extends Fingerprint
         private final int[] variables;      /* where the path has its variable bonds */
         private final int[] doubles;        /* the variable bonds of the path that an atom has as double ones */
         private final int[] inside;         /* the variable bonds of the path that an atom has */
-        private final int[] found = new int[ALTERNATIVE_LIMIT + 1];
+        private final int[] found = new int[SKELETON_ALTERNATIVE_LIMIT + 1];
         private final boolean[] choices;    /* by the choices of the orders of the variable bonds of the path */
         private boolean skipped = false;    /* whether a subgraph had too many alternatives */
+
+        /* the variable atoms of the subgraph of a skeleton, as the hasher has them, and the choice that is tried */
+        private final int[] variableAtoms;
+        private final int[] chosen;
 
 
         private Walker(Molecule molecule, int lowerLen, int upperLen, Map<Integer, Set<Integer>> info,
@@ -559,6 +632,8 @@ public class SGFingerprint extends Fingerprint
             this.doubles = variation != null ? new int[molecule.getAtomCount()] : null;
             this.inside = variation != null ? new int[molecule.getAtomCount()] : null;
             this.choices = variation != null ? new boolean[1 << Math.max(upperLen, 1)] : null;
+            this.variableAtoms = new int[Math.max(upperLen, 1) + 1];
+            this.chosen = new int[2 * Math.max(upperLen, 1) + 1];
         }
 
 
@@ -570,14 +645,14 @@ public class SGFingerprint extends Fingerprint
             // create a list of neighbors for each bond
             for(int i = 0; i < molecule.getAtomCount(); i++)
             {
-                if(molecule.getAtomNumber(i) <= Molecule.AtomType.H)
+                if(!Variation.isWalkedAtom(molecule, variation, i))
                     continue;
 
                 int[] bondedAtoms = molecule.getBondedAtoms(i);
 
                 for(int l : bondedAtoms)
                 {
-                    if(molecule.getAtomNumber(l) <= Molecule.AtomType.H)
+                    if(!Variation.isWalkedAtom(molecule, variation, l))
                         continue;
 
                     int bid1 = molecule.getBond(i, l);
@@ -587,7 +662,7 @@ public class SGFingerprint extends Fingerprint
 
                     for(int k : bondedAtoms)
                     {
-                        if(molecule.getAtomNumber(k) <= Molecule.AtomType.H)
+                        if(!Variation.isWalkedAtom(molecule, variation, k))
                             continue;
 
                         int bid2 = molecule.getBond(i, k);
@@ -623,7 +698,21 @@ public class SGFingerprint extends Fingerprint
                     if(variation.variable[path[i]])
                         variables[count++] = i;
 
-            if(count > 0)
+            if(variation != null && variation.types != null)
+            {
+                int atomCount = 0;
+
+                for(int i = 0; i < hasher.count; i++)
+                    if(variation.elements[hasher.atoms[i]] != null)
+                        variableAtoms[atomCount++] = i;
+
+                if(count + atomCount > 0)
+                {
+                    addChoices(length, count, atomCount);
+                    return;
+                }
+            }
+            else if(count > 0)
             {
                 addAlternatives(length, count);
                 return;
@@ -723,6 +812,109 @@ public class SGFingerprint extends Fingerprint
 
             if(size == 0)
                 return;
+
+            Set<Integer> atoms = null;
+
+            if(size > 1)
+                atoms = alternatives.get(found, size);
+            else
+                counter.add(found[0]);
+
+            if(size == 1 && info != null)
+            {
+                atoms = info.get(found[0]);
+
+                if(atoms == null)
+                    info.put(found[0], atoms = new HashSet<Integer>());
+            }
+
+            if(atoms != null)
+            {
+                for(int i = 0; i < length; i++)
+                {
+                    atoms.add(molecule.getBondAtom(path[i], 0));
+                    atoms.add(molecule.getBondAtom(path[i], 1));
+                }
+            }
+        }
+
+
+        /*
+         * Takes the subgraph of the first bonds of the path of a skeleton that has variable bonds or atoms: it is
+         * hashed with every choice of the types of the bonds and of the elements of the atoms, each of which can be
+         * chosen whatever the others are. Every molecule matching the pattern of the skeleton has the subgraph with
+         * one of the hashes so found, unless there are too many of them to be used.
+         */
+        private void addChoices(int length, int bondCount, int atomCount)
+        {
+            if(hasher.hash() == NONE)
+                return;
+
+            long combinations = 1;
+
+            for(int i = 0; i < bondCount; i++)
+                combinations *= variation.types[path[variables[i]]].length;
+
+            for(int i = 0; i < atomCount; i++)
+                combinations *= variation.elements[hasher.atoms[variableAtoms[i]]].length;
+
+            if(combinations > CHOICE_LIMIT)
+            {
+                skipped = true;
+                return;
+            }
+
+            int total = bondCount + atomCount;
+            int size = 0;
+
+            for(int i = 0; i < total; i++)
+                chosen[i] = 0;
+
+            while(true)
+            {
+                for(int i = 0; i < bondCount; i++)
+                    hasher.retype(variables[i], variation.types[path[variables[i]]][chosen[i]]);
+
+                for(int i = 0; i < atomCount; i++)
+                    hasher.retypeAtom(variableAtoms[i],
+                            variation.elements[hasher.atoms[variableAtoms[i]]][chosen[bondCount + i]]);
+
+                int hash = (int) hasher.hash();
+                int position = 0;
+
+                while(position < size && found[position] < hash)
+                    position++;
+
+                if(position == size || found[position] != hash)
+                {
+                    if(size == SKELETON_ALTERNATIVE_LIMIT)
+                    {
+                        skipped = true;
+                        return;
+                    }
+
+                    System.arraycopy(found, position, found, position + 1, size - position);
+                    found[position] = hash;
+                    size++;
+                }
+
+                /* the next choice */
+                int item = 0;
+
+                while(item < total)
+                {
+                    int limit = item < bondCount ? variation.types[path[variables[item]]].length
+                            : variation.elements[hasher.atoms[variableAtoms[item - bondCount]]].length;
+
+                    if(++chosen[item] < limit)
+                        break;
+
+                    chosen[item++] = 0;
+                }
+
+                if(item == total)
+                    break;
+            }
 
             Set<Integer> atoms = null;
 
@@ -854,10 +1046,10 @@ public class SGFingerprint extends Fingerprint
                 if(!Variation.isWalked(molecule, variation, i))
                     continue;
 
-                if(molecule.getAtomNumber(molecule.getBondAtom(i, 0)) <= Molecule.AtomType.H)
+                if(!Variation.isWalkedAtom(molecule, variation, molecule.getBondAtom(i, 0)))
                     continue;
 
-                if(molecule.getAtomNumber(molecule.getBondAtom(i, 1)) <= Molecule.AtomType.H)
+                if(!Variation.isWalkedAtom(molecule, variation, molecule.getBondAtom(i, 1)))
                     continue;
 
                 // do not come back to this bond in the later subgraphs
@@ -889,12 +1081,12 @@ public class SGFingerprint extends Fingerprint
     {
         visitedAtoms[atom] = true;
 
-        if(molecule.getAtomNumber(atom) <= Molecule.AtomType.H)
+        if(!Variation.isWalkedAtom(molecule, variation, atom))
             return visited;
 
         for(int other : molecule.getBondedAtoms(atom))
         {
-            if(molecule.getAtomNumber(other) <= Molecule.AtomType.H)
+            if(!Variation.isWalkedAtom(molecule, variation, other))
                 continue;
 
             int bond = molecule.getBond(atom, other);
@@ -919,7 +1111,7 @@ public class SGFingerprint extends Fingerprint
     public static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
             boolean forQuery, Map<Integer, Set<Integer>> info)
     {
-        return getFingerprint(molecule, minLen, maxLen, forQuery, info, null, null);
+        return getFingerprint(molecule, minLen, maxLen, forQuery, info, (Variation) null, null);
     }
 
 
@@ -930,7 +1122,28 @@ public class SGFingerprint extends Fingerprint
     public static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
             boolean forQuery, Map<Integer, Set<Integer>> info, Tautomerism tautomerism, Alternatives alternatives)
     {
-        Variation variation = tautomerism != null ? new Variation(molecule, tautomerism) : null;
+        return getFingerprint(molecule, minLen, maxLen, forQuery, info,
+                tautomerism != null ? new Variation(molecule, tautomerism) : null, alternatives);
+    }
+
+
+    /*
+     * The fingerprint of the skeleton of a pattern whose atoms can be of the given elements and whose bonds can be
+     * of the given types, where those are a few (an atom or a bond that has none given is what the molecule says):
+     * the subgraphs that have one hash whatever is chosen are counted, and the others are given with their
+     * alternatives.
+     */
+    public static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
+            Map<Integer, Set<Integer>> info, int[][] elements, int[][] types, Alternatives alternatives)
+    {
+        return getFingerprint(molecule, minLen, maxLen, true, info, new Variation(molecule, elements, types),
+                alternatives);
+    }
+
+
+    private static final Map<Integer, Integer> getFingerprint(Molecule molecule, int minLen, int maxLen,
+            boolean forQuery, Map<Integer, Set<Integer>> info, Variation variation, Alternatives alternatives)
+    {
 
         if(forQuery)
         {
