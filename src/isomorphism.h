@@ -145,6 +145,11 @@ VF2Stereo;
  * a tautomer as long as a pattern of every part is left, if the patterns of all the parts are given and no charge
  * moves with the mobile hydrogens; otherwise the orders of the other bonds and the charges are looked for in the end.
  *
+ * An exact search asks a molecule to be a tautomer: its atoms have to have the hydrogens that the atoms of the tautomer
+ * have, so the mobile hydrogens of an atom of a group are the hydrogens that the atom of the molecule has besides
+ * those of the atom of the query, and they are always looked for in the end, with the orders of the other bonds and
+ * the charges.
+ *
  * Most molecules that have a tautomer of a query have the same one, and keeping the patterns costs a mapping more
  * than comparing the bonds of one tautomer does. So a molecule is first matched with the bonds of the query having
  * the orders of one pattern of every part, the favourite one: the pattern that was found last, at first the one that
@@ -159,6 +164,7 @@ typedef struct
     int groupCount;
     int partCount;
     int variableCount;
+    int hydrogens;                      /* the mobile hydrogens that a tautomer has: those of the groups but for the charges */
     bool fixedCharges;                  /* whether no charge moves with the mobile hydrogens */
     bool known;                         /* whether the patterns of all the parts are given */
     bool single;                        /* whether no part has more patterns than one */
@@ -977,10 +983,13 @@ static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restr
     const uint8_t *restrict groupData = bondData + 14 * bondCount;
     const uint8_t *restrict partData = groupData + 4 * groupCount;
 
+    tautomerism->hydrogens = 0;
+
     for(int i = 0; i < groupCount; i++)
     {
         tautomerism->groupMobiles[i] = tautomerism_read(groupData, 2 * i);
         tautomerism->groupCharges[i] = tautomerism_read(groupData, 2 * i + 1);
+        tautomerism->hydrogens += tautomerism->groupMobiles[i] - tautomerism->groupCharges[i];
     }
 
     for(int i = 0; i < partCount; i++)
@@ -1273,9 +1282,11 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
     uint8_t queryBondType = molecule_get_bond_type(vf2state->query, queryBond);
     uint8_t targetbondType = molecule_get_bond_type(vf2state->target, targetbond);
 
-    if(vf2state->searchMode == SEARCH_EXACT)
-        return queryBondType == targetbondType;
-    else if(queryBondType == targetbondType || queryBondType == BOND_ANY)
+    if(queryBondType == targetbondType)
+        return true;
+    else if(vf2state->searchMode == SEARCH_EXACT && !tautomers)
+        return false;
+    else if(queryBondType == BOND_ANY && vf2state->searchMode != SEARCH_EXACT)
         return true;
     else if(patterns && queryBondType == BOND_TAUTOMERIC)
     {
@@ -1289,6 +1300,10 @@ static inline bool vf2state_bond_matches(const VF2State *restrict vf2state, Atom
 
         *variable = true;
         return true;
+    }
+    else if(vf2state->searchMode == SEARCH_EXACT)
+    {
+        /* an exact search of a query that stands for its tautomers takes no other bond of the query for several types */
     }
     else if(queryBondType == BOND_SINGLE_OR_DOUBLE)
         return targetbondType == BOND_SINGLE || targetbondType == BOND_DOUBLE;
@@ -1357,8 +1372,12 @@ static inline __attribute__((always_inline)) bool vf2state_is_feasible_pair(cons
 
     if(likely(vf2state->searchMode == SEARCH_EXACT))
     {
-        if(unlikely(molecule_get_hydrogen_count(vf2state->query, vf2state->queryIdx) !=
-                molecule_get_hydrogen_count(vf2state->target, vf2state->targetIdx)))
+        int hydrogens = molecule_get_hydrogen_count(vf2state->target, vf2state->targetIdx) -
+                molecule_get_hydrogen_count(vf2state->query, vf2state->queryIdx);
+
+        /* an atom of a group of the tautomerism has its mobile hydrogens besides, which are counted for a whole mapping */
+        if(unlikely(hydrogens != 0) && !(tautomers && hydrogens > 0 && vf2state->queryIdx < vf2state->tautomerism->size &&
+                hydrogens <= vf2state->tautomerism->mobiles[vf2state->queryIdx]))
             return false;
     }
     else
@@ -1724,11 +1743,14 @@ static inline bool vf2state_are_sgroups_valid(VF2State *restrict vf2state)
 /*
  * Tells whether the atoms of the groups of the tautomerism can share the charges of their groups so that every atom
  * has the charge of the atom that it is mapped to (or the charge that matches any) and takes no more charges than it
- * has mobile hydrogens, which the rests of the atoms are then.
+ * has mobile hydrogens, which the rests of the atoms are then. In an exact search, an atom has to be left with the
+ * mobile hydrogens that the atom that it is mapped to has besides the hydrogens of the atom itself; when the charges
+ * are not looked at, an atom takes the charges that leave it with them.
  */
 static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict vf2state)
 {
     const Tautomerism *restrict tautomerism = vf2state->tautomerism;
+    bool exact = vf2state->searchMode == SEARCH_EXACT;
 
     for(int group = 0; group < tautomerism->groupCount; group++)
     {
@@ -1748,17 +1770,31 @@ static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict 
             if(tautomerism->groups[atom] != group)
                 continue;
 
-            int queryCharge = molecule_get_formal_charge(vf2state->query, atom);
-            int targetCharge = molecule_get_formal_charge(vf2state->target, vf2state->queryCore[atom]);
             int limit = tautomerism->rests[atom];
+            int taken[2] = { -1, -1 };
 
-            /* the charges that the atom takes to have the charge of the target atom, or no charge */
-            int taken[2] = { queryCharge - targetCharge, vf2state->chargeMode == CHARGE_DEFAULT_AS_ANY ? queryCharge : -1 };
+            /* the mobile hydrogens that the atom has to be left with in an exact search */
+            int hydrogens = !exact ? 0 : molecule_get_hydrogen_count(vf2state->target, vf2state->queryCore[atom]) -
+                    molecule_get_hydrogen_count(vf2state->query, atom);
+
+            if(vf2state->chargeMode == CHARGE_IGNORE)
+            {
+                taken[0] = limit - hydrogens;
+            }
+            else
+            {
+                int queryCharge = molecule_get_formal_charge(vf2state->query, atom);
+                int targetCharge = molecule_get_formal_charge(vf2state->target, vf2state->queryCore[atom]);
+
+                /* the charges that the atom takes to have the charge of the target atom, or no charge */
+                taken[0] = queryCharge - targetCharge;
+                taken[1] = vf2state->chargeMode == CHARGE_DEFAULT_AS_ANY ? queryCharge : -1;
+            }
 
             memset(next, 0, sizeof(next));
 
             for(int j = 0; j < 2; j++)
-                if(taken[j] >= 0 && taken[j] <= limit)
+                if(taken[j] >= 0 && taken[j] <= limit && (!exact || limit - taken[j] == hydrogens))
                     for(int sum = 0; sum + taken[j] <= charges; sum++)
                         if(sums[sum])
                             next[sum + taken[j]] = true;
@@ -1804,7 +1840,9 @@ static inline bool vf2state_choose_tautomer_bonds(VF2State *restrict vf2state, i
             if(tautomerism->sums[group] != tautomerism->groupMobiles[group])
                 return false;
 
-        return vf2state->chargeMode == CHARGE_IGNORE || vf2state_are_tautomer_charges_valid(vf2state);
+        /* the charges, and in an exact search the mobile hydrogens of every atom as well */
+        return (vf2state->chargeMode == CHARGE_IGNORE && vf2state->searchMode != SEARCH_EXACT) ||
+                vf2state_are_tautomer_charges_valid(vf2state);
     }
 
     AtomIdx atom0 = tautomerism->bonds[bond][0];
@@ -2236,9 +2274,10 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bo
     /*
      * A mapping that has left a pattern of the orders of the bonds maps a tautomer, unless its charges, which move with
      * the mobile hydrogens then, do not fit; whether they do, and whether a mapping without patterns maps a tautomer,
-     * is found by choosing what the mapping does not give.
+     * is found by choosing what the mapping does not give. An exact search asks for the mobile hydrogens of every
+     * atom too, so it always chooses.
      */
-    if(tautomers && (!vf2state->tautomerism->known ||
+    if(tautomers && (!vf2state->tautomerism->known || vf2state->searchMode == SEARCH_EXACT ||
             (vf2state->chargeMode != CHARGE_IGNORE && !vf2state->tautomerism->fixedCharges)) && !vf2state_is_tautomer_valid(vf2state))
         return false;
 
@@ -2539,13 +2578,16 @@ static inline bool vf2state_match(VF2State *restrict vf2state, const Molecule *r
         if(vf2state->query->heavyAtomCount != target->heavyAtomCount)
             return false;
 
-        if(vf2state->query->hydrogenAtomCount != target->hydrogenAtomCount)
+        /* a query that stands for its tautomers is without their mobile hydrogens */
+        int mobile = unlikely(vf2state->tautomerism != NULL) ? vf2state->tautomerism->hydrogens : 0;
+
+        if(vf2state->query->hydrogenAtomCount + mobile != target->hydrogenAtomCount)
             return false;
 
         if(vf2state->query->heavyBondCount != target->heavyBondCount)
             return false;
 
-        if(vf2state->query->hydrogenBondCount != target->hydrogenBondCount)
+        if(vf2state->query->hydrogenBondCount + mobile != target->hydrogenBondCount)
             return false;
     }
 

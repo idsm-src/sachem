@@ -107,17 +107,19 @@ public class MoleculeCreator
             throws CDKException, IOException, TimeoutException
     {
         return translateQuery(query, chargeMode, isotopeMode, radicalMode, stereoMode, aromaticityMode, tautomerMode,
-                false);
+                false, false);
     }
 
 
     /*
      * Reads a query. When its tautomers are asked for, they are made one by one, or, if the caller can search them
-     * so (unified), a molecule is given as one that stands for all its tautomers wherever it can be.
+     * so (unified), a molecule is given as one that stands for all its tautomers wherever it can be. A caller that
+     * searches whole molecules (exact) counts the hydrogens of the atoms of such a molecule, so a molecule with a
+     * hydrogen that has to be matched as an atom is not given so.
      */
     public static QueryMolecule translateQuery(String query, ChargeMode chargeMode, IsotopeMode isotopeMode,
             RadicalMode radicalMode, StereoMode stereoMode, AromaticityMode aromaticityMode, TautomerMode tautomerMode,
-            boolean unified) throws CDKException, IOException, TimeoutException
+            boolean unified, boolean exact) throws CDKException, IOException, TimeoutException
     {
         List<IAtomContainer> molecules = null;
 
@@ -196,8 +198,9 @@ public class MoleculeCreator
                     InChITautomerGenerator generator = new InChITautomerGenerator(molecule, inchi.getTautomericBonds(),
                             inchi.getTautomericGroups());
 
-                    if(unified && !resetStereo && (stereoMode != StereoMode.STRICT
-                            || hasTautomerIndependentStereo(molecule, inchi.getTautomericBonds())))
+                    if(unified && !resetStereo && !(exact && hasUncountedHydrogen(molecule))
+                            && (stereoMode != StereoMode.STRICT
+                                    || hasTautomerIndependentStereo(molecule, inchi.getTautomericBonds())))
                     {
                         Tautomerism tautomerism = generator.describe();
 
@@ -267,6 +270,32 @@ public class MoleculeCreator
         }
 
         return new QueryMolecule(name, queries, tautomerisms);
+    }
+
+
+    /*
+     * Tells whether a molecule has a hydrogen that a matcher may have to match as an atom instead of counting it for
+     * the atom that has it: one that is not a plain hydrogen of one heavy atom.
+     */
+    private static boolean hasUncountedHydrogen(IAtomContainer molecule)
+    {
+        for(IAtom atom : molecule.atoms())
+        {
+            if(atom instanceof IPseudoAtom || atom.getAtomicNumber() == null || atom.getAtomicNumber() != 1)
+                continue;
+
+            if(atom.getFormalCharge() != null && atom.getFormalCharge() != 0 || atom.getMassNumber() != null
+                    || atom.getProperty(CDKConstants.SPIN_MULTIPLICITY) != null)
+                return true;
+
+            List<IAtom> neighbours = molecule.getConnectedAtomsList(atom);
+
+            if(neighbours.size() != 1 || neighbours.get(0) instanceof IPseudoAtom
+                    || neighbours.get(0).getAtomicNumber() == null || neighbours.get(0).getAtomicNumber() == 1)
+                return true;
+        }
+
+        return false;
     }
 
 

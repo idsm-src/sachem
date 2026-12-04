@@ -282,5 +282,27 @@ select query, found(query, 'IGNORE') as ignore, found(query) as inchi
  NC(=O)CC(NC(=O)C(CC(C)C)NC(=O)C(C)NC(=O)C(CO)NC(=O)CNC(=O)CN)C(=O)NCC(O)=O | 11                | 11 12
 (6 rows)
 
+-- whole molecules: the tautomers of a peptide are far too many to be searched one by one, so a whole peptide is searched
+-- as one molecule too, which has to have the hydrogens where a tautomer has them
+select id, name, (select coalesce(string_agg(other.id::text, ' ' order by other.id), '-') from chains as other
+            where other.molecule operator(sachem.@>) sachem.substructure_query(chains.molecule, 'EXACT',
+                    tautomer_mode => 'INCHI')) as exact
+    from chains order by id;
+ id |                     name                     | exact 
+----+----------------------------------------------+-------
+  1 | heptaglycine                                 | 1 2 3
+  2 | with an imidic acid                          | 1 2 3
+  3 | with three imidic acids                      | 1 2 3
+  4 | with a methyl imidate                        | 4
+  5 | with two methyl imidates                     | 5
+  6 | with a methylated amide                      | 6
+  7 | with a methylated amide and a methyl imidate | 7
+  8 | with an amide that is no amide               | 8
+  9 | with an imidate methylated at both atoms     | 9
+ 10 | hexaglycine                                  | 10
+ 11 | a peptide of other amino acids               | 11 12
+ 12 | the same with imidic acids                   | 11 12
+(12 rows)
+
 drop function found;
 drop table chains;

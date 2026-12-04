@@ -166,12 +166,25 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
         return NAN;
     }
 
-    bool extend = isomorphism->smarts == NULL && !isomorphism->query->extended && isomorphism->query->hydrogenAtomCount &&
+    /* the mobile hydrogens that a query that stands for its tautomers is without, which an exact search counts */
+    int mobile = isomorphism->tautomerism != NULL && isomorphism->searchMode == SEARCH_EXACT ? isomorphism->tautomerism->hydrogens : 0;
+
+    bool extend = isomorphism->smarts == NULL && !isomorphism->query->extended && (isomorphism->query->hydrogenAtomCount || mobile) &&
             (molecule_has_multivalent_hydrogen(target) ||
                     (isomorphism->searchMode == SEARCH_EXACT && (
                             (isomorphism->chargeMode == CHARGE_DEFAULT_AS_UNCHARGED && molecule_has_charged_hydrogen(target)) ||
                             (isomorphism->isotopeMode == ISOTOPE_DEFAULT_AS_STANDARD && molecule_has_hydrogen_isotope(target)) ||
                             (isomorphism->radicalMode == RADICAL_DEFAULT_AS_STANDARD && molecule_has_hydrogen_radical(target)))));
+
+    /*
+     * An exact search of a query that stands for its tautomers counts the hydrogens of the atoms and does not match
+     * them as atoms; a molecule with a hydrogen that has to be matched so has one that no tautomer of the query has.
+     */
+    if(extend && isomorphism->tautomerism != NULL && isomorphism->searchMode == SEARCH_EXACT)
+    {
+        (*env)->ReleaseByteArrayElements(env, targetArray, (jbyte *) target, JNI_ABORT);
+        return NAN;
+    }
 
     size_t targetsize = molecule_mem_size(target, NULL, extend || isomorphism->query->extended,
             isomorphism->chargeMode != CHARGE_IGNORE, isomorphism->isotopeMode != ISOTOPE_IGNORE, isomorphism->radicalMode != RADICAL_IGNORE,
@@ -244,9 +257,9 @@ static jfloat JNICALL native_isomorphism_match(JNIEnv *env, jclass clazz, jobjec
     if(vf2state_match(isomorphism, molecule, molmemory + targetsize + isosize + molsize, limit))
     {
         double heavyAtom = molecule->heavyAtomCount ? isomorphism->query->heavyAtomCount / (double) molecule->heavyAtomCount : 1.0;
-        double hydrogenAtom = molecule->hydrogenAtomCount ? isomorphism->query->hydrogenAtomCount / (double) molecule->hydrogenAtomCount : 1.0;
+        double hydrogenAtom = molecule->hydrogenAtomCount ? (isomorphism->query->hydrogenAtomCount + mobile) / (double) molecule->hydrogenAtomCount : 1.0;
         double heavyBond = molecule->heavyBondCount ? isomorphism->query->heavyBondCount / (double) molecule->heavyBondCount : 1.0;
-        double hydrogenBond = molecule->hydrogenBondCount ? isomorphism->query->hydrogenBondCount / (double) molecule->hydrogenBondCount : 1.0;
+        double hydrogenBond = molecule->hydrogenBondCount ? (isomorphism->query->hydrogenBondCount + mobile) / (double) molecule->hydrogenBondCount : 1.0;
 
         score = (8 * heavyAtom + 4 * heavyBond + 2 * hydrogenAtom + 1 * hydrogenBond) / 15;
     }

@@ -108,9 +108,9 @@ public class SubstructureQuery extends Query
             return;
         }
 
-        /* a substructure search can search the tautomers of a molecule at once, as one molecule */
+        /* the tautomers of a molecule are searched at once, as one molecule, wherever they can be */
         QueryMolecule queryMolecules = MoleculeCreator.translateQuery(query, chargeMode, isotopeMode, radicalMode,
-                stereoMode, aromaticityMode, tautomerMode, searchMode == SearchMode.SUBSTRUCTURE);
+                stereoMode, aromaticityMode, tautomerMode, true, searchMode == SearchMode.EXACT);
 
         this.name = queryMolecules.name;
 

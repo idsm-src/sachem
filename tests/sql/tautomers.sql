@@ -156,5 +156,12 @@ select query, found(query, 'IGNORE') as ignore, found(query) as inchi
             ('CC(=O)N(C)CC(=O)NCC(OC)=NC'), ('CC(=O)NCC(=O)NCC(=O)NCC(N)=O'),
             ('NC(=O)CC(NC(=O)C(CC(C)C)NC(=O)C(C)NC(=O)C(CO)NC(=O)CNC(=O)CN)C(=O)NCC(O)=O')) as queries (query);
 
+-- whole molecules: the tautomers of a peptide are far too many to be searched one by one, so a whole peptide is searched
+-- as one molecule too, which has to have the hydrogens where a tautomer has them
+select id, name, (select coalesce(string_agg(other.id::text, ' ' order by other.id), '-') from chains as other
+            where other.molecule operator(sachem.@>) sachem.substructure_query(chains.molecule, 'EXACT',
+                    tautomer_mode => 'INCHI')) as exact
+    from chains order by id;
+
 drop function found;
 drop table chains;
