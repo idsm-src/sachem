@@ -150,6 +150,13 @@ VF2Stereo;
  * those of the atom of the query, and they are always looked for in the end, with the orders of the other bonds and
  * the charges.
  *
+ * A group may have written hydrogens: so many of the hydrogens of its atoms the query has written as atoms, which
+ * move with the others, so the query is without them and only their number is given. The atoms of the group then
+ * have to have so many hydrogens in a tautomer together that the atoms of the molecule that they are mapped to have as
+ * well: an atom counts the hydrogens that it has in the tautomer as far as its atom of the molecule has hydrogens that
+ * the mapping does not take for other atoms of the query. They are looked for in the end too, as a mapping tells them
+ * only with the mobile hydrogens and the charges of the atoms.
+ *
  * Most molecules that have a tautomer of a query have the same one, and keeping the patterns costs a mapping more
  * than comparing the bonds of one tautomer does. So a molecule is first matched with the bonds of the query having
  * the orders of one pattern of every part, the favourite one: the pattern that was found last, at first the one that
@@ -166,6 +173,7 @@ typedef struct
     int variableCount;
     int hydrogens;                      /* the mobile hydrogens that a tautomer has: those of the groups but for the charges */
     bool fixedCharges;                  /* whether no charge moves with the mobile hydrogens */
+    bool written;                       /* whether a group has written hydrogens */
     bool known;                         /* whether the patterns of all the parts are given */
     bool single;                        /* whether no part has more patterns than one */
     bool varied;                        /* whether a bond with the order of a favourite pattern has met a bond of the other order */
@@ -186,12 +194,14 @@ typedef struct
     AtomIdx (*restrict bonds)[2];       /* the aromatic bonds of the tautomerism */
     int16_t *restrict groupMobiles;     /* the mobile hydrogens of the groups */
     int16_t *restrict groupCharges;     /* the charges of the groups */
+    int16_t *restrict groupWritten;     /* the written hydrogens of the groups */
 
     /* by the atoms of the query */
     int16_t *restrict needs;            /* the double bonds and the mobile hydrogens of an atom; -1 outside */
     int16_t *restrict groups;           /* the group of an atom, or -1 */
     int16_t *restrict parts;            /* the part of an atom, or -1 */
     int16_t *restrict mobiles;          /* the most mobile hydrogens that an atom can have */
+    int16_t *restrict fixed;            /* the hydrogens that an atom has in every tautomer but those written as atoms */
     int16_t *restrict aromatics;        /* the number of the aromatic bonds of the tautomerism of an atom */
 
     /* what the check of a mapping works with */
@@ -922,7 +932,7 @@ static inline size_t tautomerism_mem_size(const uint8_t *restrict data, int quer
     int partCount = tautomerism_read(data, 3);
 
     return align_size(sizeof(Tautomerism)) + align_size(atomCount * sizeof(AtomIdx)) + align_size(bondCount * sizeof(AtomIdx[2])) +
-            3 * align_size(groupCount * sizeof(int16_t)) + 7 * align_size(queryAtomCount * sizeof(int16_t)) +
+            4 * align_size(groupCount * sizeof(int16_t)) + 8 * align_size(queryAtomCount * sizeof(int16_t)) +
             align_size(queryBondCount * sizeof(uint64_t)) + 2 * sizeof(uint64_t) + align_size(bondCount * sizeof(BondIdx)) +
             align_size(bondCount * sizeof(int16_t)) + align_size(queryBondCount * sizeof(uint8_t)) +
             align_size(partCount * sizeof(uint64_t)) + align_size(partCount * sizeof(int16_t));
@@ -931,10 +941,11 @@ static inline size_t tautomerism_mem_size(const uint8_t *restrict data, int quer
 
 /*
  * Reads the tautomerism of a query (the numbers of its atoms, bonds, groups and parts, and whether its charges are
- * fixed; the atoms with their needs, their groups increased by one and their parts; the bonds with their atoms, whether
- * they are aromatic, and their patterns in four pieces from the lowest one; the groups with their mobile hydrogens and
- * charges; the parts with the numbers of their patterns and the patterns that the query was given with; every number in
- * two bytes) and marks the bonds of the query in which its tautomers differ.
+ * fixed; the atoms with their needs, their groups increased by one, their parts and the hydrogens that they have in
+ * every tautomer; the bonds with their atoms, whether they are aromatic, and their patterns in four pieces from the
+ * lowest one; the groups with their mobile hydrogens, charges and written hydrogens; the parts with the numbers of
+ * their patterns and the patterns that the query was given with; every number in two bytes) and marks the bonds of the
+ * query in which its tautomers differ.
  */
 static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restrict data, Molecule *restrict query)
 {
@@ -969,27 +980,34 @@ static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restr
     tautomerism->bonds = (AtomIdx (*)[2]) alloc_memory(&memory, bondCount * sizeof(AtomIdx[2]));
     tautomerism->groupMobiles = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
     tautomerism->groupCharges = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
+    tautomerism->groupWritten = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
     tautomerism->sums = (int16_t *) alloc_memory(&memory, groupCount * sizeof(int16_t));
     tautomerism->needs = (int16_t *) alloc_memory_one(&memory, size * sizeof(int16_t));
     tautomerism->groups = (int16_t *) alloc_memory_one(&memory, size * sizeof(int16_t));
     tautomerism->parts = (int16_t *) alloc_memory_one(&memory, size * sizeof(int16_t));
     tautomerism->mobiles = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
+    tautomerism->fixed = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
     tautomerism->aromatics = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
     tautomerism->rests = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
     tautomerism->opens = (int16_t *) alloc_memory_zero(&memory, size * sizeof(int16_t));
 
     const uint8_t *restrict atomData = data + 10;
-    const uint8_t *restrict bondData = atomData + 8 * atomCount;
+    const uint8_t *restrict bondData = atomData + 10 * atomCount;
     const uint8_t *restrict groupData = bondData + 14 * bondCount;
-    const uint8_t *restrict partData = groupData + 4 * groupCount;
+    const uint8_t *restrict partData = groupData + 6 * groupCount;
 
     tautomerism->hydrogens = 0;
+    tautomerism->written = false;
 
     for(int i = 0; i < groupCount; i++)
     {
-        tautomerism->groupMobiles[i] = tautomerism_read(groupData, 2 * i);
-        tautomerism->groupCharges[i] = tautomerism_read(groupData, 2 * i + 1);
+        tautomerism->groupMobiles[i] = tautomerism_read(groupData, 3 * i);
+        tautomerism->groupCharges[i] = tautomerism_read(groupData, 3 * i + 1);
+        tautomerism->groupWritten[i] = tautomerism_read(groupData, 3 * i + 2);
         tautomerism->hydrogens += tautomerism->groupMobiles[i] - tautomerism->groupCharges[i];
+
+        if(tautomerism->groupWritten[i] > 0)
+            tautomerism->written = true;
     }
 
     for(int i = 0; i < partCount; i++)
@@ -1006,14 +1024,15 @@ static inline Tautomerism *tautomerism_create(void *memory, const uint8_t *restr
 
     for(int i = 0; i < atomCount; i++)
     {
-        AtomIdx atom = tautomerism_read(atomData, 4 * i);
-        int need = tautomerism_read(atomData, 4 * i + 1);
-        int group = tautomerism_read(atomData, 4 * i + 2) - 1;
+        AtomIdx atom = tautomerism_read(atomData, 5 * i);
+        int need = tautomerism_read(atomData, 5 * i + 1);
+        int group = tautomerism_read(atomData, 5 * i + 2) - 1;
 
         tautomerism->atoms[i] = atom;
         tautomerism->needs[atom] = need;
         tautomerism->groups[atom] = group;
-        tautomerism->parts[atom] = tautomerism_read(atomData, 4 * i + 3);
+        tautomerism->parts[atom] = tautomerism_read(atomData, 5 * i + 3);
+        tautomerism->fixed[atom] = tautomerism_read(atomData, 5 * i + 4);
 
         if(group >= 0)
             tautomerism->mobiles[atom] = need < tautomerism->groupMobiles[group] ? need : tautomerism->groupMobiles[group];
@@ -1741,11 +1760,45 @@ static inline bool vf2state_are_sgroups_valid(VF2State *restrict vf2state)
 
 
 /*
+ * The hydrogens of the atom of the molecule that an atom of the query is mapped to which a whole mapping takes for
+ * other atoms of the query: those that the hydrogens of the atom of the query are matched with, and, in a search of
+ * the hydrogens as atoms, every hydrogen that a neighbour of the atom is mapped to (a neighbour that matches any atom
+ * may be mapped to a hydrogen), of which the hydrogens of the atom are a part.
+ */
+static inline int vf2state_get_taken_hydrogens(const VF2State *restrict vf2state, AtomIdx queryAtom)
+{
+    const Molecule *restrict query = vf2state->query;
+    const Molecule *restrict target = vf2state->target;
+
+    int taken = molecule_get_hydrogen_count(query, queryAtom);
+
+    if(!target->extended)
+        return taken;
+
+    AtomIdx *restrict list = molecule_get_bonded_atom_list(query, queryAtom);
+    MolSize size = molecule_get_bonded_atom_list_size(query, queryAtom);
+    int mapped = 0;
+
+    for(int i = 0; i < size; i++)
+        if(molecule_get_atom_number(target, vf2state->queryCore[list[i]]) == H_ATOM_NUMBER)
+            mapped++;
+
+    return mapped > taken ? mapped : taken;
+}
+
+
+/*
  * Tells whether the atoms of the groups of the tautomerism can share the charges of their groups so that every atom
  * has the charge of the atom that it is mapped to (or the charge that matches any) and takes no more charges than it
  * has mobile hydrogens, which the rests of the atoms are then. In an exact search, an atom has to be left with the
  * mobile hydrogens that the atom that it is mapped to has besides the hydrogens of the atom itself; when the charges
- * are not looked at, an atom takes the charges that leave it with them.
+ * are not looked at, an atom takes the charges that leave it with them, and any that it can in another search.
+ *
+ * The atoms of a group that has written hydrogens have to be left, together, with so many hydrogens that the atoms
+ * that they are mapped to have too: an atom has the hydrogens that it has in every tautomer and the mobile ones that
+ * its charges leave it, of which no more count than the atom that it is mapped to has besides those that the mapping
+ * takes for other atoms of the query, so that a hydrogen of the molecule is counted once. An exact search, which
+ * counts the hydrogens of every atom, has none written.
  */
 static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict vf2state)
 {
@@ -1755,13 +1808,14 @@ static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict 
     for(int group = 0; group < tautomerism->groupCount; group++)
     {
         int charges = tautomerism->groupCharges[group];
+        int written = exact ? 0 : tautomerism->groupWritten[group];
 
-        /* which numbers of charges the atoms taken so far can have together */
-        bool sums[charges + 1];
-        bool next[charges + 1];
+        /* which numbers of charges the atoms taken so far can have together, by the written hydrogens that they have */
+        bool sums[written + 1][charges + 1];
+        bool next[written + 1][charges + 1];
 
         memset(sums, 0, sizeof(sums));
-        sums[0] = true;
+        sums[0][0] = true;
 
         for(int i = 0; i < tautomerism->atomCount; i++)
         {
@@ -1771,15 +1825,24 @@ static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict 
                 continue;
 
             int limit = tautomerism->rests[atom];
-            int taken[2] = { -1, -1 };
+            int targetHydrogens = molecule_get_hydrogen_count(vf2state->target, vf2state->queryCore[atom]);
 
             /* the mobile hydrogens that the atom has to be left with in an exact search */
-            int hydrogens = !exact ? 0 : molecule_get_hydrogen_count(vf2state->target, vf2state->queryCore[atom]) -
-                    molecule_get_hydrogen_count(vf2state->query, atom);
+            int hydrogens = !exact ? 0 : targetHydrogens - molecule_get_hydrogen_count(vf2state->query, atom);
+
+            /* the hydrogens of the target atom that the written hydrogens of the atom may be matched with */
+            int free = written == 0 ? 0 : targetHydrogens - vf2state_get_taken_hydrogens(vf2state, atom);
+
+            /* the charges that the atom may take: any of a range, or one of two numbers */
+            int taken[2] = { -1, -1 };
+            int most = -1;
 
             if(vf2state->chargeMode == CHARGE_IGNORE)
             {
-                taken[0] = limit - hydrogens;
+                if(exact)
+                    taken[0] = limit - hydrogens;
+                else
+                    most = limit;
             }
             else
             {
@@ -1793,16 +1856,31 @@ static inline bool vf2state_are_tautomer_charges_valid(const VF2State *restrict 
 
             memset(next, 0, sizeof(next));
 
-            for(int j = 0; j < 2; j++)
-                if(taken[j] >= 0 && taken[j] <= limit && (!exact || limit - taken[j] == hydrogens))
-                    for(int sum = 0; sum + taken[j] <= charges; sum++)
-                        if(sums[sum])
-                            next[sum + taken[j]] = true;
+            for(int j = 0; j < (most >= 0 ? most + 1 : 2); j++)
+            {
+                int take = most >= 0 ? j : taken[j];
+
+                if(take < 0 || take > limit || (exact && limit - take != hydrogens))
+                    continue;
+
+                /* the hydrogens that the atom is left with and the atom that it is mapped to has free as well */
+                int left = tautomerism->fixed[atom] + limit - take;
+                int found = free <= 0 ? 0 : left < free ? left : free;
+
+                for(int have = 0; have <= written; have++)
+                {
+                    int reached = have + found < written ? have + found : written;
+
+                    for(int sum = 0; sum + take <= charges; sum++)
+                        if(sums[have][sum])
+                            next[reached][sum + take] = true;
+                }
+            }
 
             memcpy(sums, next, sizeof(sums));
         }
 
-        if(!sums[charges])
+        if(!sums[written][charges])
             return false;
     }
 
@@ -1840,8 +1918,8 @@ static inline bool vf2state_choose_tautomer_bonds(VF2State *restrict vf2state, i
             if(tautomerism->sums[group] != tautomerism->groupMobiles[group])
                 return false;
 
-        /* the charges, and in an exact search the mobile hydrogens of every atom as well */
-        return (vf2state->chargeMode == CHARGE_IGNORE && vf2state->searchMode != SEARCH_EXACT) ||
+        /* the charges, the written hydrogens, and in an exact search the mobile hydrogens of every atom as well */
+        return (vf2state->chargeMode == CHARGE_IGNORE && vf2state->searchMode != SEARCH_EXACT && !tautomerism->written) ||
                 vf2state_are_tautomer_charges_valid(vf2state);
     }
 
@@ -2275,9 +2353,9 @@ static inline bool vf2state_is_match_valid(VF2State *restrict vf2state, const bo
      * A mapping that has left a pattern of the orders of the bonds maps a tautomer, unless its charges, which move with
      * the mobile hydrogens then, do not fit; whether they do, and whether a mapping without patterns maps a tautomer,
      * is found by choosing what the mapping does not give. An exact search asks for the mobile hydrogens of every
-     * atom too, so it always chooses.
+     * atom too, and a query with written hydrogens for those of its groups, so they always choose.
      */
-    if(tautomers && (!vf2state->tautomerism->known || vf2state->searchMode == SEARCH_EXACT ||
+    if(tautomers && (!vf2state->tautomerism->known || vf2state->searchMode == SEARCH_EXACT || vf2state->tautomerism->written ||
             (vf2state->chargeMode != CHARGE_IGNORE && !vf2state->tautomerism->fixedCharges)) && !vf2state_is_tautomer_valid(vf2state))
         return false;
 

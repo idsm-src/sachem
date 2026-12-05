@@ -149,6 +149,25 @@ select query, found(query, tautomer => 'INCHI') as inchi, found(query, tautomer 
  [H]C([H])([H])C(N)=O | 10 11 12    | 10 11 12    | 10 11
 (10 rows)
 
+-- where the hydrogens are matched as atoms, as for a query with an atom that matches any atom, a hydrogen of the
+-- molecule that an atom of the query is mapped to is none that a written hydrogen is matched with too
+select molecule, query, has_substructure(molecule, query, tautomer_mode => 'INCHI') as inchi,
+        has_substructure(molecule, query, tautomer_mode => 'INCHI_ALL_HYDROGENS') as all
+    from (values ('CC(N)=O', '[H]N(*)C(C)=O'), ('CC(=O)NC', '[H]N(*)C(C)=O'), ('CC(=O)N(C)C', '[H]N(*)C(C)=O'),
+            ('CC(=O)[NH-]', '[H]N(*)C(C)=O'), ('CC(O)=N', '[H]N(*)C(C)=O'), ('NC(=O)S', '*C(=O)N([H])*'),
+            ('[NH-]C(=O)S', '*C(=O)N([H])*'), ('CNC(=O)S', '*C(=O)N([H])*')) as pairs (molecule, query);
+  molecule   |     query     | inchi | all 
+-------------+---------------+-------+-----
+ CC(N)=O     | [H]N(*)C(C)=O | t     | t
+ CC(=O)NC    | [H]N(*)C(C)=O | t     | t
+ CC(=O)N(C)C | [H]N(*)C(C)=O | f     | f
+ CC(=O)[NH-] | [H]N(*)C(C)=O | f     | f
+ CC(O)=N     | [H]N(*)C(C)=O | f     | t
+ NC(=O)S     | *C(=O)N([H])* | t     | t
+ [NH-]C(=O)S | *C(=O)N([H])* | f     | f
+ CNC(=O)S    | *C(=O)N([H])* | t     | t
+(8 rows)
+
 -- the charges, of which some move with the mobile hydrogens
 select query, found(query, charge => 'IGNORE', tautomer => 'INCHI') as ignore,
         found(query, charge => 'DEFAULT_AS_UNCHARGED', tautomer => 'INCHI') as uncharged,
@@ -301,6 +320,20 @@ select query, found(query, 'IGNORE') as ignore, found(query) as inchi
  CC(=O)NCC(=O)NCC(=O)NCC(N)=O                                               | 1 2 4 6 8 9 10 11 | 1 2 3 4 5 6 7 8 9 10 11 12
  NC(=O)CC(NC(=O)C(CC(C)C)NC(=O)C(C)NC(=O)C(CO)NC(=O)CNC(=O)CN)C(=O)NCC(O)=O | 11                | 11 12
 (6 rows)
+
+-- hydrogens written as atoms that move with the others: the atoms of the group of every amide have to have its
+-- hydrogen, which the tautomers would have in too many places to be searched one by one
+select query, found(query) as inchi, found(query, 'INCHI_ALL_HYDROGENS') as all
+    from (values ('CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(O)=O'),
+            ('[H]N([H])CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O'),
+            ('NC(=O)CC(N([H])C(=O)C(CC(C)C)N([H])C(=O)C(C)N([H])C(=O)C(CO)N([H])C(=O)CN)C(=O)N([H])CC(O)=O'))
+        as queries (query);
+                                            query                                             |        inchi        |         all         
+----------------------------------------------------------------------------------------------+---------------------+---------------------
+ CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(O)=O              | 1 11                | 1 2 3 4 6 7 11 12
+ [H]N([H])CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O                                   | 1 2 3 4 5 6 7 11 12 | 1 2 3 4 5 6 7 11 12
+ NC(=O)CC(N([H])C(=O)C(CC(C)C)N([H])C(=O)C(C)N([H])C(=O)C(CO)N([H])C(=O)CN)C(=O)N([H])CC(O)=O | 11                  | 11 12
+(3 rows)
 
 -- whole molecules: the tautomers of a peptide are far too many to be searched one by one, so a whole peptide is searched
 -- as one molecule too, which has to have the hydrogens where a tautomer has them

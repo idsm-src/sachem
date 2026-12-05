@@ -196,7 +196,9 @@ public class MoleculeCreator
 
                     /*
                      * The hydrogens of the atoms of the tautomeric groups that the query has written as atoms move
-                     * with the others, when the mode says so: they are taken from their atoms, and the tautomers
+                     * with the others, when the mode says so: they are taken from their atoms, and a molecule that
+                     * stands for the tautomers has their numbers by the groups, as a matcher of it tells whether
+                     * the atoms of a group have so many hydrogens in a tautomer; tautomers that are made one by one
                      * get them back where their atoms have hydrogens. A search of whole molecules counts the
                      * hydrogens of an atom however they are written, so it needs none of them back.
                      */
@@ -222,7 +224,7 @@ public class MoleculeCreator
                     InChITautomerGenerator generator = new InChITautomerGenerator(molecule, inchi.getTautomericBonds(),
                             inchi.getTautomericGroups());
 
-                    if(unified && !resetStereo && !placed && !(exact && hasUncountedHydrogen(molecule))
+                    if(unified && !resetStereo && !(exact && hasUncountedHydrogen(molecule))
                             && (stereoMode != StereoMode.STRICT
                                     || hasTautomerIndependentStereo(molecule, inchi.getTautomericBonds())))
                     {
@@ -230,6 +232,21 @@ public class MoleculeCreator
 
                         if(tautomerism != null)
                         {
+                            if(placed)
+                            {
+                                List<InChITools.TautomericGroup> groups = inchi.getTautomericGroups();
+
+                                for(int group = 0; group < groups.size(); group++)
+                                {
+                                    int count = 0;
+
+                                    for(int index : groups.get(group).atoms)
+                                        count += written.getOrDefault(molecule.getAtom(index), 0);
+
+                                    tautomerism.setWrittenHydrogens(group, count);
+                                }
+                            }
+
                             if(chargeMode == ChargeMode.IGNORE)
                                 for(IAtom atom : tautomerism.molecule.atoms())
                                     atom.setFormalCharge(0);

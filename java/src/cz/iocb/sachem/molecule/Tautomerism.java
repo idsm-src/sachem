@@ -60,6 +60,14 @@ public final class Tautomerism
     private final int[] groupMobiles;
     private final int[] groupCharges;
 
+    /*
+     * The numbers of the written hydrogens of the groups: the hydrogens of the atoms of a group that a query has
+     * written as atoms and that move with the others. The molecule is without them, as it is without the mobile
+     * hydrogens; a search for its substructure then asks the atoms of the group to have so many hydrogens in a
+     * tautomer together that the atoms that they are matched with have as well.
+     */
+    private final int[] groupWritten;
+
     /* by the atoms of the molecule */
     private final int[] atomNeeds;
     private final int[] atomMobiles;
@@ -100,6 +108,7 @@ public final class Tautomerism
         this.aromatic = aromatic;
         this.groupMobiles = groupMobiles;
         this.groupCharges = groupCharges;
+        this.groupWritten = new int[groupMobiles.length];
 
         this.atomNeeds = new int[molecule.getAtomCount()];
         this.atomMobiles = new int[molecule.getAtomCount()];
@@ -378,6 +387,13 @@ public final class Tautomerism
     }
 
 
+    /* says how many of the hydrogens of the atoms of a group, by the order of the groups, are written hydrogens */
+    public void setWrittenHydrogens(int group, int count)
+    {
+        groupWritten[group] = count;
+    }
+
+
     /* the number of the parts of the tautomerism that do not depend on each other */
     public int getPartCount()
     {
@@ -481,6 +497,15 @@ public final class Tautomerism
     }
 
 
+    /* the hydrogens that an atom has in every tautomer: those that are not written as atoms and are not mobile */
+    private int getFixedHydrogens(int atom)
+    {
+        Integer hydrogens = molecule.getAtom(atom).getImplicitHydrogenCount();
+
+        return hydrogens != null ? hydrogens : 0;
+    }
+
+
     private static void write(ByteArrayOutputStream stream, int value) throws CDKException
     {
         if(value < 0 || value > 0xFFFF)
@@ -493,11 +518,12 @@ public final class Tautomerism
 
     /*
      * The tautomerism as the native matcher reads it: the numbers of the atoms, the bonds, the groups and the parts,
-     * and whether the charges are fixed; then the atoms (the atom, its need, its group increased by one, its part),
+     * and whether the charges are fixed; then the atoms (the atom, its need, its group increased by one, its part,
+     * and the hydrogens that it has in every tautomer, which are those that the molecule has left it),
      * the bonds (their atoms, whether they are aromatic, and their patterns in four pieces from the lowest one), the
-     * groups (their mobile hydrogens and charges) and the parts (the number of their patterns, zero when they are not
-     * known, and the pattern that the molecule was given with, which the matcher tries first), every number in two
-     * bytes.
+     * groups (their mobile hydrogens, charges and written hydrogens) and the parts (the number of their patterns,
+     * zero when they are not known, and the pattern that the molecule was given with, which the matcher tries
+     * first), every number in two bytes.
      */
     public byte[] asBytes() throws CDKException
     {
@@ -515,6 +541,7 @@ public final class Tautomerism
             write(stream, needs[i]);
             write(stream, groups[i] + 1);
             write(stream, atomParts[atoms[i]]);
+            write(stream, getFixedHydrogens(atoms[i]));
         }
 
         for(int i = 0; i < aromatic.length; i++)
@@ -531,6 +558,7 @@ public final class Tautomerism
         {
             write(stream, groupMobiles[i]);
             write(stream, groupCharges[i]);
+            write(stream, groupWritten[i]);
         }
 
         for(int part = 0; part < partCount; part++)
