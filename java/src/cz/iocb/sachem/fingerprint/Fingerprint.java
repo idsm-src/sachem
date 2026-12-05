@@ -107,12 +107,14 @@ public abstract class Fingerprint
     }
 
 
+    /*
+     * Combines a number with a seed. The combination was written over the unsigned numbers widened to longs, of which
+     * only the low bits make the result, and those of a sum and of a product depend on the low bits of the operands
+     * alone: so it is computed with integers that wrap, which gives the same.
+     */
     protected static final int updateSeed(int x, int seed)
     {
-        long xl = Integer.toUnsignedLong(x);
-        long seedl = Integer.toUnsignedLong(seed);
-
-        seed ^= (int) (xl * 2654435761l + 2654435769l + (seedl << 6) + (seedl >> 2));
+        seed ^= x * 0x9E3779B1 + 0x9E3779B9 + (seed << 6) + (seed >>> 2);
         return seed;
     }
 }
