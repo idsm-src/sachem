@@ -1,0 +1,40 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_insert s2_build s3_insert s1_commit s3_commit s2_search
+step s1_insert: BEGIN; INSERT INTO concurrent VALUES (2, 'c1ccccc1O');
+step s2_build: CREATE INDEX CONCURRENTLY concurrent_index ON concurrent USING sachem (molfile) INCLUDE (id); <waiting ...>
+step s3_insert: BEGIN; INSERT INTO concurrent VALUES (3, 'c1ccccc1N');
+step s1_commit: COMMIT;
+step s3_commit: COMMIT;
+step s2_build: <... completed>
+step s2_search: 
+    SET enable_seqscan = off;
+    SELECT id FROM concurrent WHERE molfile OPERATOR(sachem.@>) sachem.substructure_query('c1ccccc1') ORDER BY id;
+
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+
+starting permutation: s2_build s1_insert s2_reindex s3_insert2 s1_commit s3_commit s2_search
+step s2_build: CREATE INDEX CONCURRENTLY concurrent_index ON concurrent USING sachem (molfile) INCLUDE (id);
+step s1_insert: BEGIN; INSERT INTO concurrent VALUES (2, 'c1ccccc1O');
+step s2_reindex: REINDEX INDEX CONCURRENTLY concurrent_index; <waiting ...>
+step s3_insert2: BEGIN; INSERT INTO concurrent VALUES (4, 'c1ccccc1Cl');
+step s1_commit: COMMIT;
+step s3_commit: COMMIT;
+step s2_reindex: <... completed>
+step s2_search: 
+    SET enable_seqscan = off;
+    SELECT id FROM concurrent WHERE molfile OPERATOR(sachem.@>) sachem.substructure_query('c1ccccc1') ORDER BY id;
+
+id
+--
+ 1
+ 2
+ 4
+(3 rows)
+
