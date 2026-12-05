@@ -1,6 +1,6 @@
 # sachem extension
 comment = 'Sachem chemical cartridge'
-default_version = '3.3'
+default_version = '3.4'
 module_pathname = '$libdir/libsachem'
 schema = sachem
 trusted = true
