@@ -1,7 +1,7 @@
 --
 -- Searches for SMARTS patterns: what the conditions of the atoms and the bonds of a pattern mean, on a few molecules
--- made for it, the stereo included, and that the search functions over both kinds of indexes and the operator find the
--- same compounds.
+-- made for it, the stereo included, and that the search functions and the operator of the access method find the same
+-- compounds.
 --
 set search_path = public, sachem;
 
@@ -115,8 +115,8 @@ select pattern, found(pattern) = (select coalesce(string_agg(compound::text, ' '
         from substructure_search('shapes_index', pattern, 'SMARTS')) as same
     from (values ('[OH]'), ('c1ccccc1'), ('[NX3;H2,H1;!$(NC=O)]'), ('([Na+]).([O-])')) as patterns (pattern);
 
--- the compounds of the sample that match the patterns, by the functions over both kinds of indexes and by the operator
-select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+-- the compounds of the sample that match the patterns, by the function and by the operator
+select p.pattern, f.count, left(f.compounds, 8) as compounds, f = o as operator
     from (values (1, '[CX3](=O)[OX2H1]'), (2, '[NX3;H2,H1;!$(NC=O)]'), (3, '[#6][CX3](=O)[#6]'), (4, 'c1ccccc1'),
                 (5, '[$([NX3](=O)=O),$([NX3+](=O)[O-])][!#8]'), (6, '[F,Cl,Br,I]'), (7, 'c[F,Cl,Br,I]'), (8, '[nH]'),
                 (9, '[NX4+]'), (10, '[OX2H][CX4]'), (11, 'c1ccc2[nH]ccc2c1'), (12, '[R2]'), (13, '[r5;!c]'),
@@ -125,26 +125,21 @@ select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f 
                 (22, '(Cl).(Cl)'), (23, '[v5,v6;!#6]'), (24, '[D4;!C]'), (25, '[#6][H]'), (26, '*'))
             as p (id, pattern),
         lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_config', p.pattern, 'SMARTS')) f,
-        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_index', p.pattern, 'SMARTS')) i,
+            from substructure_search('molecules_index', p.pattern, 'SMARTS')) f,
         lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
             from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS')) o
     order by p.id;
 
 -- and likewise with the stereo of the patterns looked at
-select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+select p.pattern, f.count, left(f.compounds, 8) as compounds, f = o as operator
     from (values (1, 'N[C@@H](C)C(=O)O'), (2, 'N[C@H](C)C(=O)O'), (3, 'N[C@@?H](C)C(=O)O'), (4, 'NC(C)C(=O)O'),
                 (5, 'C[C@H](O)C'), (6, 'c[C@H](C)N'), (7, 'C/C=C/C'), (8, 'C/C=C\C'), (9, 'C/C=C/?C'), (10, 'CC=CC'),
                 (11, '[#6]/[#6]=[#6]/[#6]=O'), (12, 'C[S@](=O)C'), (13, '[C@@]1(C)(O)CCCC1'),
                 (14, '[$([C@@H](O)(C)C)]'))
             as p (id, pattern),
         lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_config', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
-                'STRICT')) f,
-        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
             from substructure_search('molecules_index', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
-                'STRICT')) i,
+                'STRICT')) f,
         lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
             from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS', stereo_mode => 'STRICT')) o
     order by p.id;

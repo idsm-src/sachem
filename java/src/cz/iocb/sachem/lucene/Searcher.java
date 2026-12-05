@@ -1,15 +1,6 @@
 package cz.iocb.sachem.lucene;
 
-import static java.nio.file.StandardWatchEventKinds.ENTRY_DELETE;
-import static java.nio.file.StandardWatchEventKinds.OVERFLOW;
 import java.io.IOException;
-import java.nio.file.ClosedWatchServiceException;
-import java.nio.file.FileSystems;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.WatchEvent;
-import java.nio.file.WatchKey;
-import java.nio.file.WatchService;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -42,7 +33,6 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.Bits;
 import org.openscience.cdk.exception.CDKException;
 import org.openscience.cdk.interfaces.IAtomContainer;
@@ -96,54 +86,23 @@ public class Searcher
     private static String lastSimilarityKey = null;
     private static SimilarStructureQuery lastSimilarityQuery = null;
 
-    /*
-     * The searches hold the read lock, whereas opening another version and closing the reader of a version whose
-     * directory was deleted (by the watcher thread) hold the write lock, so that no reader is closed under a search.
-     */
     /* the least number of the molecules of a part of a segment that is searched by a task of its own */
     private static final int partSize = 25000;
 
+    /*
+     * The searches hold the read lock, whereas opening the files of another relation, taking the changes of the files
+     * over and closing the searcher hold the write lock, so that no reader is closed under a search.
+     */
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
-    /*
-     * The files of an index of an access method are in the pages of its relation, which the handle that the backend
-     * gives for the relation tells; those of the other indexes are in a directory of the path.
-     */
-    private Path path;
+    /* the files of the index are in the pages of its relation, which the handle that the backend gives tells */
     private long relation;
     private String keyField;
     private long generation;
-    private Directory folder;
+    private PageDirectory folder;
     private IndexSearcher searcher;
     private ExecutorService executor;
-    private Thread watcher;
     private int threadCount;
-
-
-    /*
-     * The searcher of an index whose files are in the directory of the path, an index of the configuration. The
-     * documents of an index of an access method are keyed by the addresses of the rows of its table (tids), those of
-     * the other indexes by the identifiers of the compounds; the searches return the keys of the found documents.
-     *
-     * The files of an index that change in place are told to have changed by the generation: a searcher asked for
-     * another generation than the one it has takes the changes over. The indexes of the configuration get a new
-     * directory with every change, so their generation stays the same.
-     */
-    public static Searcher get(String name, String path, int threads, boolean tids, long generation)
-            throws IOException
-    {
-        Searcher searcher = instances.get(name);
-
-        if(searcher == null)
-        {
-            searcher = new Searcher();
-            instances.put(name, searcher);
-        }
-
-        searcher.configure(path, threads, tids ? Settings.tidFieldName : Settings.idFieldName, generation);
-
-        return searcher;
-    }
 
 
     /*
@@ -215,10 +174,10 @@ public class Searcher
         {
             keyField = Settings.tidFieldName;
 
-            if(searcher != null && path == null && relation == newRelation && threadCount == newThreadCount)
+            if(searcher != null && relation == newRelation && threadCount == newThreadCount)
             {
                 if(generation != newGeneration)
-                    refresh(newGeneration);
+                    refresh();
 
                 return;
             }
@@ -252,68 +211,6 @@ public class Searcher
                 newFolder.close();
                 throw e;
             }
-        }
-        finally
-        {
-            lock.writeLock().unlock();
-        }
-    }
-
-
-    private void configure(String newPathName, int newThreadCount, String newKeyField, long newGeneration)
-            throws IOException
-    {
-        Path newPath = Paths.get(newPathName);
-
-        if(newThreadCount <= 1)
-            newThreadCount = 0;
-
-        lock.writeLock().lock();
-
-        try
-        {
-            keyField = newKeyField;
-
-            if(searcher != null && newPath.equals(path) && threadCount == newThreadCount)
-            {
-                if(generation != newGeneration)
-                    refresh(newGeneration);
-
-                return;
-            }
-
-            close();
-
-            /* the state is set only once everything is open, so that the next search tries a failed open again */
-            Directory newFolder = FSDirectory.open(newPath);
-            ExecutorService newExecutor = null;
-
-            try
-            {
-                if(newThreadCount > 1)
-                    newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
-
-                IndexSearcher newSearcher = createSearcher(DirectoryReader.open(newFolder), newExecutor,
-                        newThreadCount);
-
-                folder = newFolder;
-                executor = newExecutor;
-                searcher = newSearcher;
-                path = newPath;
-                threadCount = newThreadCount;
-                generation = newGeneration;
-            }
-            catch(Throwable e)
-            {
-                if(newExecutor != null)
-                    newExecutor.shutdown();
-
-                newFolder.close();
-                throw e;
-            }
-
-            watcher = createWatcher(newPath);
-            watcher.start();
         }
         finally
         {
@@ -362,10 +259,9 @@ public class Searcher
      * Takes over the changes that the files of the index have got since they were opened; the segments that have not
      * changed stay open. Called with the write lock held.
      */
-    private void refresh(long newGeneration) throws IOException
+    private void refresh() throws IOException
     {
-        if(folder instanceof PageDirectory)
-            ((PageDirectory) folder).refresh();
+        folder.refresh();
 
         DirectoryReader reader = (DirectoryReader) searcher.getIndexReader();
         DirectoryReader changed = DirectoryReader.openIfChanged(reader);
@@ -376,79 +272,14 @@ public class Searcher
             reader.close();
         }
 
-        generation = folder instanceof PageDirectory ? ((PageDirectory) folder).getGeneration() : newGeneration;
-    }
-
-
-    private Thread createWatcher(Path watchedPath)
-    {
-        Thread thread = new Thread()
-        {
-            @Override
-            public void run()
-            {
-                try(WatchService service = FileSystems.getDefault().newWatchService())
-                {
-                    watchedPath.getParent().register(service, ENTRY_DELETE);
-
-                    while(true)
-                    {
-                        WatchKey key = service.take();
-
-                        for(WatchEvent<?> event : key.pollEvents())
-                        {
-                            if(event.kind() != OVERFLOW && event.context().equals(watchedPath.getFileName()))
-                            {
-                                closeDeleted(this);
-                                return;
-                            }
-                        }
-
-                        if(!key.reset())
-                            return;
-                    }
-                }
-                catch(IOException e)
-                {
-                    e.printStackTrace();
-                }
-                catch(InterruptedException | ClosedWatchServiceException e)
-                {
-                }
-            }
-        };
-
-        thread.setDaemon(true);
-
-        return thread;
-    }
-
-
-    /* closes the index whose directory the calling watcher has seen deleted, unless another one was opened since */
-    private void closeDeleted(Thread caller)
-    {
-        lock.writeLock().lock();
-
-        try
-        {
-            if(watcher == caller)
-                close();
-        }
-        catch(IOException e)
-        {
-            e.printStackTrace();
-        }
-        finally
-        {
-            lock.writeLock().unlock();
-        }
+        generation = folder.getGeneration();
     }
 
 
     private IndexSearcher getSearcher() throws IOException
     {
         if(searcher == null)
-            throw new IOException("the files of the index were deleted");
+            throw new IOException("the index is not open");
 
         return searcher;
     }
@@ -840,7 +671,6 @@ public class Searcher
     /* called with the write lock held */
     private void close() throws IOException
     {
-        path = null;
         relation = 0;
         threadCount = 0;
 
@@ -857,11 +687,6 @@ public class Searcher
                 executor.shutdown();
 
             executor = null;
-
-            if(watcher != null)
-                watcher.interrupt();
-
-            watcher = null;
 
             try
             {

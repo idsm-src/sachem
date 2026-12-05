@@ -14,7 +14,6 @@
 
 
 static bool initialized = false;
-static SPIPlanPtr configQueryPlan = NULL;
 
 /* each table ends by an entry of InvalidOid, at which the conversion of a value stops */
 static EnumValue searchModeTable[3 + 1];
@@ -58,7 +57,6 @@ static jclass cdkExceptionClass;
 static jclass inchiExceptionClass;
 static jclass tautomerExceptionClass;
 static jmethodID getMessageMethod;
-static jmethodID getMethod;
 static jmethodID getPagesMethod;
 static jmethodID indexSizeMethod;
 static jmethodID subsearchMethod;
@@ -164,23 +162,6 @@ void lucene_search_init(void)
     enumType = get_enum_type();
 
 
-    /* prepare snapshot query plan */
-    if(unlikely(configQueryPlan == NULL))
-    {
-        if(unlikely(SPI_connect() != SPI_OK_CONNECT))
-            elog(ERROR, "%s: SPI_connect() failed", __func__);
-
-        SPIPlanPtr plan = SPI_prepare(INDEX_CONFIG_QUERY, 1, (Oid[]) { VARCHAROID });
-
-        if(unlikely(SPI_keepplan(plan) == SPI_ERROR_ARGUMENT))
-            elog(ERROR, "%s: SPI_keepplan() failed", __func__);
-
-        configQueryPlan = plan;
-
-        SPI_finish();
-    }
-
-
     /* java init */
     searcherClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "cz/iocb/sachem/lucene/Searcher"));
     java_check_exception(__func__);
@@ -195,9 +176,6 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     getMessageMethod = (*env)->GetMethodID(env, cdkExceptionClass, "getMessage", "()Ljava/lang/String;");
-    java_check_exception(__func__);
-
-    getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;IZJ)Lcz/iocb/sachem/lucene/Searcher;");
     java_check_exception(__func__);
 
     getPagesMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;JIJ)Lcz/iocb/sachem/lucene/Searcher;");
@@ -277,48 +255,6 @@ void lucene_search_init(void)
 
 
 /*
- * Gives the searcher of the index in the directory of the path, which the Java side keeps under the name. The searches
- * of an index of the access method return the addresses of rows (tids), the others the identifiers of compounds. The
- * files of an index of the access method change in place: a searcher that was opened for another generation of them
- * takes the changes over.
- */
-jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids, int64 generation)
-{
-    lucene_search_init();
-
-    jstring volatile name = NULL;
-    jstring volatile folder = NULL;
-    jobject volatile instance = NULL;
-
-    PG_TRY();
-    {
-        name = (*env)->NewStringUTF(env, indexName);
-        java_check_exception(__func__);
-
-        folder = (*env)->NewStringUTF(env, path);
-        java_check_exception(__func__);
-
-        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getMethod, name, folder, threads, (jboolean) tids,
-                (jlong) generation);
-        java_check_exception(__func__);
-
-        JavaDeleteRef(name);
-        JavaDeleteRef(folder);
-    }
-    PG_CATCH();
-    {
-        JavaDeleteRef(name);
-        JavaDeleteRef(folder);
-
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-
-    return instance;
-}
-
-
-/*
  * Gives the searcher of an index of the access method, whose files are in the pages of the relation of the handle,
  * which the Java side keeps under the name. A searcher that was opened for another generation of the files takes the
  * changes over.
@@ -350,25 +286,6 @@ jobject lucene_open_pages(const char *indexName, jlong relation, int32 threads, 
     PG_END_TRY();
 
     return instance;
-}
-
-
-/*
- * The searcher of the index of the configuration that has the given name; NULL when there is none, as the name may be
- * that of an index of the access method.
- */
-static jobject lucene_get(VarChar *index)
-{
-    lucene_search_init();
-
-    IndexConfig config;
-
-    if(!find_index_config(configQueryPlan, index, &config))
-        return NULL;
-
-    char *indexName = text_to_cstring(index);
-
-    return lucene_open(indexName, get_index_path(indexName, config.version), config.threads, false, 0);
 }
 
 
@@ -482,76 +399,6 @@ static char *get_query_name(jstring name)
     (*env)->ReleaseStringUTFChars(env, name, mstr);
 
     return queryName;
-}
-
-
-static void store_search_result(Tuplestorestate *store, TupleDesc desc, VarChar *index, jobject handler)
-{
-    jstring volatile name = NULL;
-    jlongArray volatile idsArray = NULL;
-    jfloatArray volatile scoresArray = NULL;
-    jlong *volatile ids = NULL;
-    jfloat *volatile scores = NULL;
-
-    PG_TRY();
-    {
-        name = (jstring) (*env)->GetObjectField(env, handler, nameField);
-        idsArray = (jlongArray) (*env)->GetObjectField(env, handler, idsField);
-        scoresArray = (jfloatArray) (*env)->GetObjectField(env, handler, scoresField);
-        jint length = (*env)->GetIntField(env, handler, lengthField);
-        java_check_exception(__func__);
-
-        if(unlikely(length > (*env)->GetArrayLength(env, idsArray) || length > (*env)->GetArrayLength(env, scoresArray)))
-            elog(ERROR, "%s: inconsistent search result", __func__);
-
-        ids = (*env)->GetLongArrayElements(env, idsArray, NULL);
-        scores = (*env)->GetFloatArrayElements(env, scoresArray, NULL);
-
-        if(unlikely(ids == NULL || scores == NULL))
-        {
-            java_check_exception(__func__);
-            elog(ERROR, "out of memory");
-        }
-
-        char *indexName = NULL;
-        char *queryName = NULL;
-
-        for(int i = 0; i < length; i++)
-        {
-            CHECK_FOR_INTERRUPTS();
-
-            /* a zero score marks a target whose matching exceeded the iteration limit */
-            if(scores[i] == 0)
-            {
-                if(queryName == NULL)
-                {
-                    indexName = text_to_cstring(index);
-                    queryName = get_query_name(name);
-                }
-
-                elog(NOTICE, "%s: isomorphism: iteration limit exceeded for target %i in index '%s'", queryName, (int32) ids[i], indexName);
-                continue;
-            }
-
-            Datum values[2] = { Int32GetDatum((int32) ids[i]), Float4GetDatum(scores[i]) };
-            bool nulls[2] = { false, false };
-
-            tuplestore_putvalues(store, desc, values, nulls);
-        }
-
-        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
-        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
-        JavaDeleteRef(name);
-    }
-    PG_CATCH();
-    {
-        JavaDeleteLongArray(idsArray, ids, JNI_ABORT);
-        JavaDeleteFloatArray(scoresArray, scores, JNI_ABORT);
-        JavaDeleteRef(name);
-
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
 }
 
 
@@ -1129,10 +976,10 @@ Datum index_size(PG_FUNCTION_ARGS)
 {
     VarChar *index = PG_GETARG_VARCHAR_P(0);
 
-    jobject lucene = lucene_get(index);
+    jobject lucene = sachem_index_searcher(index);
     int32 size;
 
-    if(lucene == NULL && (lucene = sachem_index_searcher(index)) == NULL)
+    if(lucene == NULL)
         raise_missing_index(index);
 
     PG_TRY();
@@ -1171,37 +1018,9 @@ Datum substructure_search(PG_FUNCTION_ARGS)
     TupleDesc desc;
     Tuplestorestate *store = init_result_store(fcinfo, &desc);
 
-    jobject lucene = lucene_get(index);
-    jobject volatile handler = NULL;
-
-    /* a name that the configuration does not have is taken for the name of an index of the access method */
-    if(lucene == NULL)
-    {
-        if(!sachem_index_subsearch(index, store, desc, query, topn, sort, search, charge, isotope, radical, stereo,
-                aromaticity, tautomers, matchingLimit))
-            raise_missing_index(index);
-
-        return (Datum) 0;
-    }
-
-    PG_TRY();
-    {
-        handler = lucene_subsearch(lucene, query, topn, sort, search, charge, isotope, radical, stereo, aromaticity,
-                tautomers, matchingLimit, SEARCH_KEYS, 0, 0);
-
-        store_search_result(store, desc, index, handler);
-
-        JavaDeleteRef(handler);
-        lucene_free(lucene);
-    }
-    PG_CATCH();
-    {
-        JavaDeleteRef(handler);
-        lucene_free(lucene);
-
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
+    if(!sachem_index_subsearch(index, store, desc, query, topn, sort, search, charge, isotope, radical, stereo,
+            aromaticity, tautomers, matchingLimit))
+        raise_missing_index(index);
 
     return (Datum) 0;
 }
@@ -1225,34 +1044,8 @@ Datum similarity_search(PG_FUNCTION_ARGS)
     TupleDesc desc;
     Tuplestorestate *store = init_result_store(fcinfo, &desc);
 
-    jobject lucene = lucene_get(index);
-    jobject volatile handler = NULL;
-
-    if(lucene == NULL)
-    {
-        if(!sachem_index_simsearch(index, store, desc, query, topn, sort, threshold, radius, aromaticity, tautomers))
-            raise_missing_index(index);
-
-        return (Datum) 0;
-    }
-
-    PG_TRY();
-    {
-        handler = lucene_simsearch(lucene, query, topn, sort, threshold, radius, aromaticity, tautomers, SEARCH_KEYS);
-
-        store_search_result(store, desc, index, handler);
-
-        JavaDeleteRef(handler);
-        lucene_free(lucene);
-    }
-    PG_CATCH();
-    {
-        JavaDeleteRef(handler);
-        lucene_free(lucene);
-
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
+    if(!sachem_index_simsearch(index, store, desc, query, topn, sort, threshold, radius, aromaticity, tautomers))
+        raise_missing_index(index);
 
     return (Datum) 0;
 }

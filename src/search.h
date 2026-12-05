@@ -49,7 +49,6 @@ IndexMessage;
  * the access method for its indexes.
  */
 void lucene_search_init(void);
-jobject lucene_open(const char *indexName, const char *path, int32 threads, bool tids, int64 generation);
 jobject lucene_open_pages(const char *indexName, jlong relation, int32 threads, int64 generation);
 void lucene_free(jobject lucene);
 

@@ -3,8 +3,8 @@ Regression tests of the extension
 
 The tests are SQL scripts (sql/) run by pg_regress of PostgreSQL, whose output is compared with the expected one
 (expected/). They search a sample of two thousand PubChem compounds (data/molecules.tsv.gz: identifier and molfile)
-with a set of SMILES queries (data/queries.tsv) and with SMARTS patterns, through the search functions over both kinds
-of indexes and through the operators of the access method, and follow an index through changes of its table. The tests
+with a set of SMILES queries (data/queries.tsv) and with SMARTS patterns, through the search functions and through the
+operators of the access method, and follow an index through changes of its table. The tests
 of concurrent sessions (specs/) are run by the isolation tester of PostgreSQL (pg_isolation_regress) afterwards: they
 build an index concurrently while other transactions add rows.
 

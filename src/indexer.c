@@ -17,9 +17,7 @@ static jmethodID beginChangesMethod;
 static jmethodID commitIntoMethod;
 static jmethodID maintainMethod;
 static jmethodID addMethod;
-static jmethodID deleteMethod;
 static jmethodID deleteAllMethod;
-static jmethodID commitMethod;
 static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
 static jmethodID getMessagesMethod;
@@ -46,7 +44,7 @@ static void indexer_java_init()
     constructor = (*env)->GetMethodID(env, indexerClass, "<init>", "()V");
     java_check_exception(__func__);
 
-    beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IIDZ)V");
+    beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IID)V");
     java_check_exception(__func__);
 
     beginChangesMethod = (*env)->GetMethodID(env, indexerClass, "beginChanges", "(JZIID)V");
@@ -64,13 +62,7 @@ static void indexer_java_init()
     addMethod = (*env)->GetMethodID(env, indexerClass, "add", "(JJ[B)Z");
     java_check_exception(__func__);
 
-    deleteMethod = (*env)->GetMethodID(env, indexerClass, "delete", "(J)V");
-    java_check_exception(__func__);
-
     deleteAllMethod = (*env)->GetMethodID(env, indexerClass, "deleteAll", "([J)V");
-    java_check_exception(__func__);
-
-    commitMethod = (*env)->GetMethodID(env, indexerClass, "commit", "(Z)V");
     java_check_exception(__func__);
 
     rollbackMethod = (*env)->GetMethodID(env, indexerClass, "rollback", "()V");
@@ -124,10 +116,10 @@ void indexer_terminate(jobject indexer)
 
 
 /*
- * Opens the index in the directory of the path for changes. Its documents are keyed by the addresses of rows (tids)
- * in an index of the access method, and by the identifiers of compounds otherwise.
+ * Begins the build of a new index of the access method in the directory of the path, which indexer_commit_into ends.
+ * Its documents are keyed by the addresses of rows (tids).
  */
-static void indexer_open(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
+void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize)
 {
     jstring volatile folder = NULL;
 
@@ -136,7 +128,7 @@ static void indexer_open(jobject indexer, const char *path, int segments, int bu
         folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
+        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize);
         java_check_exception(__func__);
 
         JavaDeleteRef(folder);
@@ -151,16 +143,10 @@ static void indexer_open(jobject indexer, const char *path, int segments, int bu
 }
 
 
-void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
-{
-    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, tids);
-}
-
-
 /*
  * Opens an index of the access method, whose files are in the pages of the relation of the handle, for a batch of
  * changes of its rows, which indexer_commit_changes ends: the index is not merged into its segments at the end of a
- * batch, as indexer_commit merges it. The change may use again the pages that earlier changes have given back only
+ * batch, as a build is. The change may use again the pages that earlier changes have given back only
  * when it is told so (see PageDirectory of the Java side).
  */
 void indexer_begin_changes(jobject indexer, jlong relation, bool reuse, int segments, int bufferedDocs, double bufferSize)
@@ -208,13 +194,6 @@ bool indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size
 }
 
 
-void indexer_delete(jobject indexer, int64 key)
-{
-    (*env)->CallVoidMethod(env, indexer, deleteMethod, (jlong) key);
-    java_check_exception(__func__);
-}
-
-
 /*
  * Removes the documents of the given keys from an index of the access method.
  */
@@ -242,13 +221,6 @@ void indexer_delete_keys(jobject indexer, const int64 *keys, int count)
         PG_RE_THROW();
     }
     PG_END_TRY();
-}
-
-
-void indexer_commit(jobject indexer, bool optimize)
-{
-    (*env)->CallVoidMethod(env, indexer, commitMethod, (jboolean) optimize);
-    java_check_exception(__func__);
 }
 
 

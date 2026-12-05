@@ -11,10 +11,8 @@
 
 static bool initialized = false;
 static TupleDesc tupdesc = NULL;
-static SPIPlanPtr configQueryPlan = NULL;
 
 static jclass indexInfoClass;
-static jmethodID getSegmentInfosMethod;
 static jmethodID getPageSegmentInfosMethod;
 static jfieldID nameField;
 static jfieldID moleculesField;
@@ -71,28 +69,8 @@ static void lucene_info_init(void)
     }
 
 
-    /* prepare snapshot query plan */
-    if(unlikely(configQueryPlan == NULL))
-    {
-        if(unlikely(SPI_connect() != SPI_OK_CONNECT))
-            elog(ERROR, "%s: SPI_connect() failed", __func__);
-
-        SPIPlanPtr plan = SPI_prepare(INDEX_CONFIG_QUERY, 1, (Oid[]) { VARCHAROID });
-
-        if(unlikely(SPI_keepplan(plan) == SPI_ERROR_ARGUMENT))
-            elog(ERROR, "%s: SPI_keepplan() failed", __func__);
-
-        configQueryPlan = plan;
-
-        SPI_finish();
-    }
-
-
     /* java init */
     indexInfoClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "cz/iocb/sachem/lucene/IndexInfo"));
-    java_check_exception(__func__);
-
-    getSegmentInfosMethod = (*env)->GetStaticMethodID(env, indexInfoClass, "getSegmentInfos", "(Ljava/lang/String;)[Lcz/iocb/sachem/lucene/IndexInfo$SegmentInfo;");
     java_check_exception(__func__);
 
     getPageSegmentInfosMethod = (*env)->GetStaticMethodID(env, indexInfoClass, "getSegmentInfos", "(J)[Lcz/iocb/sachem/lucene/IndexInfo$SegmentInfo;");
@@ -123,21 +101,13 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
     lucene_info_init();
 
 
-    /*
-     * A name that the configuration does not have is taken for the name of an index of the access method, whose files
-     * are in the pages of its relation.
-     */
-    IndexConfig config;
-    char *path = NULL;
+    /* the files of an index of the access method are in the pages of its relation */
     jlong relation = 0;
 
-    if(find_index_config(configQueryPlan, index, &config))
-        path = get_index_path(text_to_cstring(index), config.version);
-    else if(!sachem_index_handle(index, &relation))
+    if(!sachem_index_handle(index, &relation))
         raise_missing_index(index);
 
 
-    jstring volatile folder = NULL;
     jarray volatile infos = NULL;
     jobject volatile item = NULL;
     jobject volatile name = NULL;
@@ -146,18 +116,7 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
 
     PG_TRY();
     {
-        if(path != NULL)
-        {
-            folder = (*env)->NewStringUTF(env, path);
-            java_check_exception(__func__);
-
-            infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getSegmentInfosMethod, folder);
-        }
-        else
-        {
-            infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getPageSegmentInfosMethod, relation);
-        }
-
+        infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getPageSegmentInfosMethod, relation);
         java_check_exception(__func__);
 
         jsize count = (*env)->GetArrayLength(env, infos);
@@ -194,12 +153,10 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
             result[i] = heap_form_tuple(tupdesc, values, isnull);
         }
 
-        JavaDeleteRef(folder);
         JavaDeleteRef(infos);
     }
     PG_CATCH();
     {
-        JavaDeleteRef(folder);
         JavaDeleteRef(infos);
         JavaDeleteRef(item);
         JavaDeleteRef(name);

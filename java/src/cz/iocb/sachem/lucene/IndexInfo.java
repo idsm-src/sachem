@@ -1,11 +1,9 @@
 package cz.iocb.sachem.lucene;
 
 import java.io.IOException;
-import java.nio.file.Paths;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.FSDirectory;
 
 
 
@@ -24,15 +22,6 @@ public class IndexInfo
             this.molecules = segment.info.maxDoc() - segment.getDelCount();
             this.deletes = segment.getDelCount();
             this.size = segment.sizeInBytes();
-        }
-    }
-
-
-    public static SegmentInfo[] getSegmentInfos(String path) throws IOException
-    {
-        try(Directory folder = FSDirectory.open(Paths.get(path)))
-        {
-            return getSegmentInfos(folder);
         }
     }
 

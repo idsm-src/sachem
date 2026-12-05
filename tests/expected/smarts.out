@@ -1,7 +1,7 @@
 --
 -- Searches for SMARTS patterns: what the conditions of the atoms and the bonds of a pattern mean, on a few molecules
--- made for it, the stereo included, and that the search functions over both kinds of indexes and the operator find the
--- same compounds.
+-- made for it, the stereo included, and that the search functions and the operator of the access method find the same
+-- compounds.
 --
 set search_path = public, sachem;
 create table shapes (id int primary key, name varchar not null, molecule text not null);
@@ -257,8 +257,8 @@ select pattern, found(pattern) = (select coalesce(string_agg(compound::text, ' '
  ([Na+]).([O-])       | t
 (4 rows)
 
--- the compounds of the sample that match the patterns, by the functions over both kinds of indexes and by the operator
-select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+-- the compounds of the sample that match the patterns, by the function and by the operator
+select p.pattern, f.count, left(f.compounds, 8) as compounds, f = o as operator
     from (values (1, '[CX3](=O)[OX2H1]'), (2, '[NX3;H2,H1;!$(NC=O)]'), (3, '[#6][CX3](=O)[#6]'), (4, 'c1ccccc1'),
                 (5, '[$([NX3](=O)=O),$([NX3+](=O)[O-])][!#8]'), (6, '[F,Cl,Br,I]'), (7, 'c[F,Cl,Br,I]'), (8, '[nH]'),
                 (9, '[NX4+]'), (10, '[OX2H][CX4]'), (11, 'c1ccc2[nH]ccc2c1'), (12, '[R2]'), (13, '[r5;!c]'),
@@ -267,74 +267,69 @@ select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f 
                 (22, '(Cl).(Cl)'), (23, '[v5,v6;!#6]'), (24, '[D4;!C]'), (25, '[#6][H]'), (26, '*'))
             as p (id, pattern),
         lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_config', p.pattern, 'SMARTS')) f,
-        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_index', p.pattern, 'SMARTS')) i,
+            from substructure_search('molecules_index', p.pattern, 'SMARTS')) f,
         lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
             from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS')) o
     order by p.id;
-                 pattern                 | count | compounds | index | operator 
------------------------------------------+-------+-----------+-------+----------
- [CX3](=O)[OX2H1]                        |   181 | 8dd616ef  | t     | t
- [NX3;H2,H1;!$(NC=O)]                    |   750 | 3adde271  | t     | t
- [#6][CX3](=O)[#6]                       |   152 | e3fe1e2f  | t     | t
- c1ccccc1                                |  1487 | 7ce15404  | t     | t
- [$([NX3](=O)=O),$([NX3+](=O)[O-])][!#8] |    59 | 0f8132e6  | t     | t
- [F,Cl,Br,I]                             |   789 | 6782e7b7  | t     | t
- c[F,Cl,Br,I]                            |   612 | 003bc62e  | t     | t
- [nH]                                    |   144 | 8dba70c4  | t     | t
- [NX4+]                                  |    26 | 30503452  | t     | t
- [OX2H][CX4]                             |   241 | 4cfd2c42  | t     | t
- c1ccc2[nH]ccc2c1                        |    24 | a57a1fd1  | t     | t
- [R2]                                    |   712 | 20710a99  | t     | t
- [r5;!c]                                 |  1115 | 10355b80  | t     | t
- *@;!:*                                  |  1186 | a15a24d2  | t     | t
- [#7,#8;!H0]                             |  1573 | 5356c13b  | t     | t
- [CX3]=[CX3][CX3]=[OX1]                  |   167 | 9b441b81  | t     | t
- [#16X4](=[OX1])(=[OX1])                 |   224 | 5d7445ec  | t     | t
- [C;$(C[OH]);!$(C=O)]                    |   264 | a926fef7  | t     | t
- [!#6;!#7;!#8;!#1]                       |  1219 | cbd399a0  | t     | t
- C1CCC2CCCCC2C1                          |     6 | 69c6ccac  | t     | t
- [#6]~[#7]~[#8]                          |   160 | 699d9f2e  | t     | t
- (Cl).(Cl)                               |    13 | 0da57f8a  | t     | t
- [v5,v6;!#6]                             |   247 | b1f62d2c  | t     | t
- [D4;!C]                                 |   276 | 8d907b5f  | t     | t
- [#6][H]                                 |  1996 | 79e10208  | t     | t
- *                                       |  2000 | a2d30cc0  | t     | t
+                 pattern                 | count | compounds | operator 
+-----------------------------------------+-------+-----------+----------
+ [CX3](=O)[OX2H1]                        |   181 | 8dd616ef  | t
+ [NX3;H2,H1;!$(NC=O)]                    |   750 | 3adde271  | t
+ [#6][CX3](=O)[#6]                       |   152 | e3fe1e2f  | t
+ c1ccccc1                                |  1487 | 7ce15404  | t
+ [$([NX3](=O)=O),$([NX3+](=O)[O-])][!#8] |    59 | 0f8132e6  | t
+ [F,Cl,Br,I]                             |   789 | 6782e7b7  | t
+ c[F,Cl,Br,I]                            |   612 | 003bc62e  | t
+ [nH]                                    |   144 | 8dba70c4  | t
+ [NX4+]                                  |    26 | 30503452  | t
+ [OX2H][CX4]                             |   241 | 4cfd2c42  | t
+ c1ccc2[nH]ccc2c1                        |    24 | a57a1fd1  | t
+ [R2]                                    |   712 | 20710a99  | t
+ [r5;!c]                                 |  1115 | 10355b80  | t
+ *@;!:*                                  |  1186 | a15a24d2  | t
+ [#7,#8;!H0]                             |  1573 | 5356c13b  | t
+ [CX3]=[CX3][CX3]=[OX1]                  |   167 | 9b441b81  | t
+ [#16X4](=[OX1])(=[OX1])                 |   224 | 5d7445ec  | t
+ [C;$(C[OH]);!$(C=O)]                    |   264 | a926fef7  | t
+ [!#6;!#7;!#8;!#1]                       |  1219 | cbd399a0  | t
+ C1CCC2CCCCC2C1                          |     6 | 69c6ccac  | t
+ [#6]~[#7]~[#8]                          |   160 | 699d9f2e  | t
+ (Cl).(Cl)                               |    13 | 0da57f8a  | t
+ [v5,v6;!#6]                             |   247 | b1f62d2c  | t
+ [D4;!C]                                 |   276 | 8d907b5f  | t
+ [#6][H]                                 |  1996 | 79e10208  | t
+ *                                       |  2000 | a2d30cc0  | t
 (26 rows)
 
 -- and likewise with the stereo of the patterns looked at
-select p.pattern, f.count, left(f.compounds, 8) as compounds, f = i as index, f = o as operator
+select p.pattern, f.count, left(f.compounds, 8) as compounds, f = o as operator
     from (values (1, 'N[C@@H](C)C(=O)O'), (2, 'N[C@H](C)C(=O)O'), (3, 'N[C@@?H](C)C(=O)O'), (4, 'NC(C)C(=O)O'),
                 (5, 'C[C@H](O)C'), (6, 'c[C@H](C)N'), (7, 'C/C=C/C'), (8, 'C/C=C\C'), (9, 'C/C=C/?C'), (10, 'CC=CC'),
                 (11, '[#6]/[#6]=[#6]/[#6]=O'), (12, 'C[S@](=O)C'), (13, '[C@@]1(C)(O)CCCC1'),
                 (14, '[$([C@@H](O)(C)C)]'))
             as p (id, pattern),
         lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
-            from substructure_search('molecules_config', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
-                'STRICT')) f,
-        lateral (select count(*), md5(coalesce(string_agg(compound::text, ',' order by compound), '')) as compounds
             from substructure_search('molecules_index', p.pattern, 'SMARTS', 'DEFAULT_AS_ANY', 'IGNORE', 'IGNORE',
-                'STRICT')) i,
+                'STRICT')) f,
         lateral (select count(*), md5(coalesce(string_agg(m.id::text, ',' order by m.id), '')) as compounds
             from molecules m where m.molfile @> substructure_query(p.pattern, 'SMARTS', stereo_mode => 'STRICT')) o
     order by p.id;
-        pattern        | count | compounds | index | operator 
------------------------+-------+-----------+-------+----------
- N[C@@H](C)C(=O)O      |    24 | c0beab62  | t     | t
- N[C@H](C)C(=O)O       |     8 | e2050f05  | t     | t
- N[C@@?H](C)C(=O)O     |    52 | 5d9dee08  | t     | t
- NC(C)C(=O)O           |    66 | 19874ec1  | t     | t
- C[C@H](O)C            |   128 | fdb9e33b  | t     | t
- c[C@H](C)N            |    37 | a3f8f895  | t     | t
- C/C=C/C               |    90 | d9d49f60  | t     | t
- C/C=C\C               |   117 | 74facfb4  | t     | t
- C/C=C/?C              |   101 | 0f6cbf81  | t     | t
- CC=CC                 |   153 | 14aa73fc  | t     | t
- [#6]/[#6]=[#6]/[#6]=O |    85 | b87b3a21  | t     | t
- C[S@](=O)C            |     0 | d41d8cd9  | t     | t
- [C@@]1(C)(O)CCCC1     |     2 | 86948095  | t     | t
- [$([C@@H](O)(C)C)]    |   128 | fdb9e33b  | t     | t
+        pattern        | count | compounds | operator 
+-----------------------+-------+-----------+----------
+ N[C@@H](C)C(=O)O      |    24 | c0beab62  | t
+ N[C@H](C)C(=O)O       |     8 | e2050f05  | t
+ N[C@@?H](C)C(=O)O     |    52 | 5d9dee08  | t
+ NC(C)C(=O)O           |    66 | 19874ec1  | t
+ C[C@H](O)C            |   128 | fdb9e33b  | t
+ c[C@H](C)N            |    37 | a3f8f895  | t
+ C/C=C/C               |    90 | d9d49f60  | t
+ C/C=C\C               |   117 | 74facfb4  | t
+ C/C=C/?C              |   101 | 0f6cbf81  | t
+ CC=CC                 |   153 | 14aa73fc  | t
+ [#6]/[#6]=[#6]/[#6]=O |    85 | b87b3a21  | t
+ C[S@](=O)C            |     0 | d41d8cd9  | t
+ [C@@]1(C)(O)CCCC1     |     2 | 86948095  | t
+ [$([C@@H](O)(C)C)]    |   128 | fdb9e33b  | t
 (14 rows)
 
 drop function found;

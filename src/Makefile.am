@@ -15,8 +15,7 @@ libsachem_la_SOURCES = \
         java.c \
         sachem.c \
         search.c \
-        storage.c \
-        sync.c
+        storage.c
 
 EXTRA_DIST = \
         enum.h \

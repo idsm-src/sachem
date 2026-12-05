@@ -19,17 +19,15 @@ IndexerMessage;
 
 
 /*
- * The indexer of the Java side, which writes the documents of the molecules into the files of an index: of an index of
- * the configuration for sync_data, and of an index of the access method.
+ * The indexer of the Java side, which writes the documents of the molecules into the files of an index of the access
+ * method.
  */
 jobject indexer_init(void);
 void indexer_terminate(jobject indexer);
-void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
+void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
 void indexer_begin_changes(jobject indexer, jlong relation, bool reuse, int segments, int bufferedDocs, double bufferSize);
 bool indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
-void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
-void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_into(jobject indexer, jlong relation);
 bool indexer_maintain(jobject indexer);
 void indexer_commit_changes(jobject indexer);

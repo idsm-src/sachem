@@ -179,14 +179,6 @@ public class Indexer
     /* the merge policy of the changes of an index whose files are in the pages of its relation */
     private RelocatingPolicy relocation;
 
-    /*
-     * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids). Such
-     * an index keeps as well what is to be said about the molecule of a row: with the document of a molecule that is
-     * indexed with a warning, and in a document of its own for a molecule that cannot be indexed, which no search
-     * finds. The documents of the other indexes are keyed by the identifiers of the compounds.
-     */
-    private boolean tids;
-
     /* the types of the fields of the fingerprints, which are those of the index when it has the fields already */
     private FieldType substructureType;
     private FieldType similarityType;
@@ -241,35 +233,31 @@ public class Indexer
     private final ConcurrentLinkedQueue<Message> messages = new ConcurrentLinkedQueue<Message>();
 
 
-    public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids)
-            throws IOException
-    {
-        this.path = path;
-        open(FSDirectory.open(Paths.get(path)), maxSegments, bufferedDocs, bufferSize, tids, false);
-    }
-
-
     /*
-     * Opens an index of an access method for a batch of changes of its rows, which commitChanges ends. Such batches
-     * come one after another for as long as the index exists, so the index is not merged into its segments at the end
-     * of each, as commit does: the policy below keeps the number of the segments bounded instead.
+     * Begins the build of a new index of an access method in a directory of the file system, from which commitInto
+     * copies it into the pages of its relation. The documents of an index are keyed by the addresses of the rows of its
+     * table (tids), and an index keeps as well what is to be said about the molecule of a row: with the document of a
+     * molecule that is indexed with a warning, and in a document of its own for a molecule that cannot be indexed,
+     * which no search finds.
      */
-    public void beginChanges(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
+    public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
     {
         this.path = path;
-        open(FSDirectory.open(Paths.get(path)), maxSegments, bufferedDocs, bufferSize, true, true);
+        open(FSDirectory.open(Paths.get(path)), maxSegments, bufferedDocs, bufferSize, false);
     }
 
 
     /*
-     * Opens an index of an access method whose files are in the pages of its relation for a batch of changes; the
-     * backend gives the handle of the relation and tells whether the pages that earlier changes have given back may be
-     * used again (see PageDirectory).
+     * Opens an index of an access method whose files are in the pages of its relation for a batch of changes of its
+     * rows, which commitChanges ends; the backend gives the handle of the relation and tells whether the pages that
+     * earlier changes have given back may be used again (see PageDirectory). Such batches come one after another for
+     * as long as the index exists, so the index is not merged into its segments at the end of each, as a build is: the
+     * policy below keeps the number of the segments bounded instead.
      */
     public void beginChanges(long relation, boolean reuse, int maxSegments, int bufferedDocs, double bufferSize)
             throws IOException
     {
-        open(PageDirectory.openForChange(relation, reuse), maxSegments, bufferedDocs, bufferSize, true, true);
+        open(PageDirectory.openForChange(relation, reuse), maxSegments, bufferedDocs, bufferSize, true);
     }
 
 
@@ -280,10 +268,9 @@ public class Indexer
     }
 
 
-    private void open(Directory directory, int maxSegments, int bufferedDocs, double bufferSize, boolean tids,
-            boolean changes) throws IOException
+    private void open(Directory directory, int maxSegments, int bufferedDocs, double bufferSize, boolean changes)
+            throws IOException
     {
-        this.tids = tids;
         folder = directory;
 
         if(bufferSize <= 0)
@@ -297,7 +284,7 @@ public class Indexer
             boolean current = substructureType == fingerprintType && similarityType == fingerprintType &&
                     !substructureSized;
 
-            runs = tids && (changes ? current : !DirectoryReader.indexExists(folder));
+            runs = changes ? current : !DirectoryReader.indexExists(folder);
             combined = runs && changes;
 
             MergePolicy policy = changes ? createChangePolicy(maxSegments) : new BalancedMergePolicy();
@@ -633,17 +620,6 @@ public class Indexer
     }
 
 
-    public void delete(long key) throws IOException
-    {
-        checkNoRuns();
-
-        if(tids)
-            indexer.deleteDocuments(LongPoint.newExactQuery(Settings.tidFieldName, key));
-        else
-            indexer.deleteDocuments(IntPoint.newExactQuery(Settings.idFieldName, (int) key));
-    }
-
-
     /*
      * Maintains the pages of the relation of an index of an access method, as a batch of changes that neither adds nor
      * removes documents: the segments that keep the relation larger than its files need are written anew nearer to
@@ -723,7 +699,8 @@ public class Indexer
     }
 
 
-    public void commit(boolean optimize) throws IOException
+    /* ends the build of a new index: merges it into its segments and commits it */
+    private void commit() throws IOException
     {
         stopThreads();
 
@@ -731,10 +708,6 @@ public class Indexer
             throw new IOException(exception);
 
         indexer.forceMerge(segments);
-
-        if(optimize)
-            indexer.forceMergeDeletes();
-
         indexer.commit();
         indexer.close();
         folder.close();
@@ -748,7 +721,7 @@ public class Indexer
      */
     public void commitInto(long relation) throws IOException
     {
-        commit(false);
+        commit();
 
         PageDirectory pages = PageDirectory.openForChange(relation, false);
 
@@ -878,24 +851,16 @@ public class Indexer
     {
         Document document = new Document();
 
-        if(tids)
-        {
-            document.add(new LongPoint(Settings.tidFieldName, key));
-            document.add(new NumericDocValuesField(Settings.tidFieldName, key));
+        document.add(new LongPoint(Settings.tidFieldName, key));
+        document.add(new NumericDocValuesField(Settings.tidFieldName, key));
 
-            if(id != noId)
-                document.add(new NumericDocValuesField(Settings.idFieldName, id));
+        if(id != noId)
+            document.add(new NumericDocValuesField(Settings.idFieldName, id));
 
-            if(message != null)
-            {
-                document.add(new StoredField(Settings.messageFieldName, message));
-                document.add(new StringField(Settings.messageKindFieldName, messageKind, Field.Store.NO));
-            }
-        }
-        else
+        if(message != null)
         {
-            document.add(new IntPoint(Settings.idFieldName, (int) key));
-            document.add(new NumericDocValuesField(Settings.idFieldName, key));
+            document.add(new StoredField(Settings.messageFieldName, message));
+            document.add(new StringField(Settings.messageKindFieldName, messageKind, Field.Store.NO));
         }
 
         return document;
@@ -957,7 +922,7 @@ public class Indexer
 
         messages.add(new Message(item.key, error));
 
-        return tids ? createErrorDocument(item.key, item.id, error) : null;
+        return createErrorDocument(item.key, item.id, error);
     }
 
 

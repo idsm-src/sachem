@@ -535,7 +535,7 @@ static IndexBuildResult *sachem_build(Relation heap, Relation index, IndexInfo *
         indexer = indexer_init();
         state.indexer = indexer;
 
-        indexer_begin(indexer, path, options.segments, options.bufferedDocs, options.bufferSize, true);
+        indexer_begin(indexer, path, options.segments, options.bufferedDocs, options.bufferSize);
 
         tuples = table_index_build_scan(heap, index, indexInfo, true, true, build_callback, &state, NULL);
 
@@ -1119,124 +1119,11 @@ static IndexBulkDeleteResult *sachem_bulkdelete(IndexVacuumInfo *info, IndexBulk
 }
 
 
-/*
- * Removes the directories of the file system in which the indexes of the access method of the versions before 3.3 kept
- * their files: no index of this version has one, as an index keeps its files in the pages of its relation. Such a
- * directory is named by its number and by the transaction that has made it, and it is in use for as long as that
- * transaction runs (an index being built by an earlier version), for the snapshot of the vacuum also when the
- * transaction had not ended before the snapshot was taken.
- */
-static void remove_unused_directories(void)
-{
-    if(!ActiveSnapshotSet())
-        return;
-
-    char *databasePath = get_database_path();
-
-    if(!directory_exists(databasePath))
-        return;
-
-    DIR *dir = AllocateDir(databasePath);
-
-    if(dir == NULL)
-        return;
-
-    List *names = NIL;
-    struct dirent *entry;
-
-    while((entry = ReadDirExtended(dir, databasePath, LOG)) != NULL)
-    {
-        uint64 directory;
-        uint64 creator;
-        int length = 0;
-
-        if(sscanf(entry->d_name, "index-%16" SCNx64 "-%16" SCNx64 "%n", &directory, &creator, &length) == 2 &&
-                entry->d_name[length] == '\0')
-            names = lappend(names, pstrdup(entry->d_name));
-    }
-
-    FreeDir(dir);
-
-    Snapshot snapshot = GetActiveSnapshot();
-    uint64 next = U64FromFullTransactionId(ReadNextFullTransactionId());
-    ListCell *cell;
-
-    foreach(cell, names)
-    {
-        char *name = (char *) lfirst(cell);
-        uint64 directory;
-        uint64 creator;
-
-        if(sscanf(name, "index-%16" SCNx64 "-%16" SCNx64, &directory, &creator) != 2)
-            continue;
-
-        /* the status of a transaction is known only for those that are not too far in the past */
-        bool running = creator >= next;
-
-        if(!running && next - creator < (UINT64CONST(1) << 31))
-            running = TransactionIdIsCurrentTransactionId((TransactionId) creator) ||
-                    XidInMVCCSnapshot((TransactionId) creator, snapshot);
-
-        if(running)
-            continue;
-
-        if(rmtree(psprintf("%s/%s", databasePath, name), true))
-            ereport(LOG, (errmsg("removed the files \"%s\" of an index of an earlier version", name)));
-    }
-}
-
-
-/*
- * Removes the directories of the indexes of the configuration of the databases that exist no more.
- */
-static void remove_directories_of_dropped_databases(void)
-{
-    char *root = psprintf("%s/sachem_indexes", DataDir);
-    DIR *dir = AllocateDir(root);
-
-    if(dir == NULL)
-        return;
-
-    List *names = NIL;
-    struct dirent *entry;
-
-    while((entry = ReadDirExtended(dir, root, LOG)) != NULL)
-    {
-        size_t length = strspn(entry->d_name, "0123456789");
-
-        if(length == 0 || length > 10 || entry->d_name[length] != '\0')
-            continue;
-
-        Oid database = (Oid) strtoul(entry->d_name, NULL, 10);
-
-        if(database != MyDatabaseId && !SearchSysCacheExists1(DATABASEOID, ObjectIdGetDatum(database)))
-            names = lappend(names, pstrdup(entry->d_name));
-    }
-
-    FreeDir(dir);
-
-    ListCell *cell;
-
-    foreach(cell, names)
-        if(rmtree(psprintf("%s/%s", root, (char *) lfirst(cell)), true))
-            ereport(LOG, (errmsg("removed the files of the indexes of the dropped database %s", (char *) lfirst(cell))));
-}
-
-
-/*
- * After a vacuum, the relation of the index is maintained (maintain_index). It is also the occasion to remove the files
- * that no index has any more, which the log of the server tells about: the indexes of the configuration of a database
- * have no other.
- */
+/* after a vacuum, the relation of the index is maintained (maintain_index) */
 static IndexBulkDeleteResult *sachem_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 {
     if(!info->analyze_only)
-    {
         maintain_index(info->index);
-
-        remove_unused_directories();
-        remove_directories_of_dropped_databases();
-    }
 
     return stats;
 }
