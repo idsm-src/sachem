@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.BaseTermsEnum;
+import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.ImpactsEnum;
@@ -59,6 +60,7 @@ final class FingerprintRun
 
     private ByteBuffersDirectory directory;
     private IndexWriter writer;
+    private DirectoryReader reader;
     private final long[][] postings = new long[fields.length][];
     private final int[] counts = new int[fields.length];
     private int documents;
@@ -135,6 +137,13 @@ final class FingerprintRun
     }
 
 
+    /* whether the run has no document */
+    boolean isEmpty()
+    {
+        return writer == null;
+    }
+
+
     /* writes the documents of the run into the index as a segment of it, after which the run is empty */
     void flush() throws IOException
     {
@@ -143,26 +152,7 @@ final class FingerprintRun
 
         try
         {
-            writer.close();
-
-            try(DirectoryReader reader = DirectoryReader.open(directory))
-            {
-                if(reader.leaves().size() != 1 || reader.maxDoc() != documents || reader.numDocs() != documents)
-                    throw new IOException("the documents of a run are not one segment");
-
-                Terms[] terms = new Terms[fields.length];
-
-                for(int field = 0; field < fields.length; field++)
-                {
-                    if(counts[field] == 0)
-                        continue;
-
-                    Arrays.sort(postings[field], 0, counts[field]);
-                    terms[field] = new RunTerms(postings[field], counts[field], documents);
-                }
-
-                index.addIndexes(SlowCodecReaderWrapper.wrap(new RunReader(reader.leaves().get(0).reader(), terms)));
-            }
+            index.addIndexes(read());
         }
         finally
         {
@@ -171,11 +161,41 @@ final class FingerprintRun
     }
 
 
+    /*
+     * Ends the run: gives its documents as a segment, with the sorted bits as the terms of the fingerprint fields,
+     * which the index can add, alone or together with other runs. The segment is read until the run is discarded.
+     */
+    CodecReader read() throws IOException
+    {
+        writer.close();
+        reader = DirectoryReader.open(directory);
+
+        if(reader.leaves().size() != 1 || reader.maxDoc() != documents || reader.numDocs() != documents)
+            throw new IOException("the documents of a run are not one segment");
+
+        Terms[] terms = new Terms[fields.length];
+
+        for(int field = 0; field < fields.length; field++)
+        {
+            if(counts[field] == 0)
+                continue;
+
+            Arrays.sort(postings[field], 0, counts[field]);
+            terms[field] = new RunTerms(postings[field], counts[field], documents);
+        }
+
+        return SlowCodecReaderWrapper.wrap(new RunReader(reader.leaves().get(0).reader(), terms));
+    }
+
+
     /* gives the run up with what it has */
     void discard() throws IOException
     {
         try
         {
+            if(reader != null)
+                reader.close();
+
             if(writer != null && writer.isOpen())
                 writer.rollback();
 
@@ -184,6 +204,7 @@ final class FingerprintRun
         }
         finally
         {
+            reader = null;
             writer = null;
             directory = null;
             documents = 0;

@@ -19,6 +19,7 @@ import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.ConcurrentMergeScheduler;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
@@ -166,10 +167,22 @@ public class Indexer
      * threads do not hand their documents to the writer one by one: each collects them into runs, which keep the
      * bits of the fingerprints out of the writer and become segments of the index as wholes (see FingerprintRun).
      * A thread may take so much memory, and so many documents, for a run.
+     *
+     * A batch of changes that adds documents collects them into runs as well, which end together with the batch and
+     * become a single segment of the index together (combined): a batch so adds one segment, which the policy merges
+     * with the others, instead of a segment for every thread that the writer has flushed, which were merged with each
+     * other and again with the segments of the next batches, writing every document several times.
      */
     private boolean runs;
+    private boolean combined;
     private long runBytes;
     private int runDocuments;
+
+    /* the runs that the threads have ended, which become a segment of the index together */
+    private final ConcurrentLinkedQueue<FingerprintRun> endedRuns = new ConcurrentLinkedQueue<FingerprintRun>();
+
+    /* the number of the molecules given to the indexer, which a batch of changes that removes documents has none of */
+    private long added = 0;
 
     /* the failure that ends the indexing, and whether the molecules that still wait are to be given up */
     private volatile Throwable exception;
@@ -229,9 +242,14 @@ public class Indexer
 
         try
         {
-            runs = tids && !changes && !DirectoryReader.indexExists(folder);
-
             selectFingerprintTypes();
+
+            /* the documents of runs index the fingerprints as an index of the current version does */
+            boolean current = substructureType == fingerprintType && similarityType == fingerprintType &&
+                    !substructureSized;
+
+            runs = tids && (changes ? current : !DirectoryReader.indexExists(folder));
+            combined = runs && changes;
 
             MergePolicy policy = changes ? createChangePolicy(maxSegments) : new BalancedMergePolicy();
 
@@ -279,6 +297,13 @@ public class Indexer
             /* the threads share what the index may keep in the memory */
             runBytes = bufferSize > 0 ? (long) (bufferSize * 1024 * 1024 / cores) : Long.MAX_VALUE;
             runDocuments = bufferedDocs > 0 ? Math.max(bufferedDocs / cores, 1) : 0;
+
+            /* a batch of changes, which the backend limits, is kept by the runs whole, up to the limit of a run */
+            if(combined)
+            {
+                runBytes = Long.MAX_VALUE;
+                runDocuments = 0;
+            }
 
             queue = new ArrayBlockingQueue<IndexItem>(waitingMolecules * cores);
             writers = new Semaphore(writing);
@@ -364,7 +389,10 @@ public class Indexer
     }
 
 
-    /* writes the last run of a thread into the index, or gives it up when the indexing has failed or is given up */
+    /*
+     * Writes the last run of a thread into the index, or keeps it for the segment of the runs of a batch of changes,
+     * or gives it up when the indexing has failed or is given up.
+     */
     private void endRun(FingerprintRun run)
     {
         if(run == null)
@@ -372,15 +400,62 @@ public class Indexer
 
         try
         {
-            if(exception == null && !abandoned)
-                run.flush();
-            else
+            if(exception != null || abandoned)
                 run.discard();
+            else if(!combined)
+                run.flush();
+            else if(run.isEmpty())
+                run.discard();
+            else
+                endedRuns.add(run);
         }
         catch(Throwable e)
         {
             recordException(e);
         }
+    }
+
+
+    /* writes the runs that the threads have ended into the index as one segment */
+    private void addEndedRuns() throws IOException
+    {
+        try
+        {
+            ArrayList<CodecReader> readers = new ArrayList<CodecReader>();
+
+            for(FingerprintRun run : endedRuns)
+                readers.add(run.read());
+
+            if(!readers.isEmpty())
+                indexer.addIndexes(readers.toArray(new CodecReader[0]));
+        }
+        finally
+        {
+            discardEndedRuns();
+        }
+    }
+
+
+    /* gives up the runs that the threads have ended */
+    private void discardEndedRuns() throws IOException
+    {
+        IOException failure = null;
+
+        for(FingerprintRun run = endedRuns.poll(); run != null; run = endedRuns.poll())
+        {
+            try
+            {
+                run.discard();
+            }
+            catch(IOException e)
+            {
+                if(failure == null)
+                    failure = e;
+            }
+        }
+
+        if(failure != null)
+            throw failure;
     }
 
 
@@ -469,6 +544,7 @@ public class Indexer
             throw new IOException(exception);
 
         IndexItem item = new IndexItem(key, id, molfile);
+        added++;
 
         if(inPages())
         {
@@ -538,11 +614,17 @@ public class Indexer
     }
 
 
-    /* the documents of the runs of the threads are not in the index yet, so a removal would miss them */
+    /*
+     * The documents of the runs of the threads are not in the index yet, so a removal would miss them: a batch of
+     * changes either adds documents or removes them.
+     */
     private void checkNoRuns() throws IOException
     {
-        if(runs)
+        if(runs && !combined)
             throw new IOException("documents cannot be removed from an index that is being built");
+
+        if(combined && added > 0)
+            throw new IOException("documents cannot be removed by a batch of changes that adds documents");
     }
 
 
@@ -614,6 +696,7 @@ public class Indexer
         if(exception != null)
             throw new IOException(exception);
 
+        addEndedRuns();
         indexer.close();
     }
 
@@ -642,6 +725,7 @@ public class Indexer
         /* the index may be rolled back after a failed begin, which leaves it unopened */
         abandoned = true;
         stopThreads();
+        discardEndedRuns();
 
         if(indexer != null)
         {
