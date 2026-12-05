@@ -65,6 +65,13 @@ final class RelationPages
     static native long nextTransaction() throws IOException;
 
 
+    /*
+     * Gives the current transaction an identifier unless it has one, so that its end lets the pages marked by the
+     * identifiers up to its own be used again.
+     */
+    static native void assignTransaction() throws IOException;
+
+
     /* tells whether no transaction can read the pages marked by the given transaction identifier any more */
     static native boolean isRemovable(long transaction) throws IOException;
 

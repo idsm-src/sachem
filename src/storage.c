@@ -104,6 +104,9 @@ static ErrorData *failure = NULL;
 /* set while the backend handles an error: the methods read and write nothing then */
 static bool refused = false;
 
+/* the current transaction is to take a transaction identifier before it commits (assign_transaction) */
+static bool assignBeforeCommit = false;
+
 
 static inline jlong get_handle(RelFileLocator locator)
 {
@@ -111,14 +114,39 @@ static inline jlong get_handle(RelFileLocator locator)
 }
 
 
+/*
+ * Gives the current transaction an identifier, unless it has one: once it ends, the pages marked by the identifiers
+ * up to its own may be used again, as soon as no older transaction runs.
+ *
+ * A transaction cannot take one in a parallel operation, like a vacuum whose other indexes are vacuumed by parallel
+ * workers: it takes one before it commits, once the operation has ended. Near the wraparound of the identifiers it
+ * takes none, as it might be refused one, which would make fail a vacuum that is to prevent the wraparound: the pages
+ * then wait for a transaction that takes an identifier itself.
+ */
+static void assign_transaction(void)
+{
+    if(IsInParallelMode())
+        assignBeforeCommit = true;
+    else if(TransactionIdPrecedes(ReadNextTransactionId(), TransamVariables->xidWarnLimit))
+        (void) GetTopFullTransactionId();
+}
+
+
 static void forget_relations(XactEvent event, void *arg)
 {
+    if(event == XACT_EVENT_PRE_COMMIT && assignBeforeCommit)
+    {
+        assignBeforeCommit = false;
+        assign_transaction();
+    }
+
     if(event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE ||
             event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PARALLEL_ABORT)
     {
         relationCount = 0;
         refused = false;
         failure = NULL;
+        assignBeforeCommit = false;
 
         if(failureContext != NULL)
             MemoryContextReset(failureContext);
@@ -561,6 +589,11 @@ static jlongArray JNICALL storage_read_meta(JNIEnv *env, jclass clazz, jlong han
 /*
  * Commits the files: the pages written by the change are made durable, and the meta page is written, logged by its
  * full image, which is small, as its unused part is left out.
+ *
+ * The pages that the commit gives back are marked by the next transaction identifier, which no transaction older than
+ * the commit has, and are used again once a transaction holding that identifier or a later one has ended and no older
+ * one runs. A change that has no transaction identifier, like that of a vacuum, takes one, so that its end lets the
+ * pages be used again even when nothing else takes an identifier meanwhile (see assign_transaction).
  */
 static void JNICALL storage_write_meta(JNIEnv *env, jclass clazz, jlong handle, jlong generation, jint list,
         jlong length, jint end)
@@ -602,6 +635,21 @@ static void JNICALL storage_write_meta(JNIEnv *env, jclass clazz, jlong handle, 
         END_CRIT_SECTION();
 
         UnlockReleaseBuffer(buffer);
+
+        assign_transaction();
+    }
+    STORAGE_END_TRY();
+}
+
+
+static void JNICALL storage_assign_transaction(JNIEnv *env, jclass clazz)
+{
+    if(!storage_enter(env))
+        return;
+
+    STORAGE_TRY();
+    {
+        assign_transaction();
     }
     STORAGE_END_TRY();
 }
@@ -752,6 +800,7 @@ void storage_init(JNIEnv *env)
         { "readMeta", "(J)[J", storage_read_meta },
         { "writeMeta", "(JJIJI)V", storage_write_meta },
         { "nextTransaction", "()J", storage_next_transaction },
+        { "assignTransaction", "()V", storage_assign_transaction },
         { "isRemovable", "(J)Z", storage_is_removable },
         { "logReuse", "(JJ)V", storage_log_reuse },
         { "isQueryCancelled", "()Z", storage_is_query_cancelled },

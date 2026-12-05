@@ -741,6 +741,64 @@ static void commit_change(SachemChange *change, uint64 *warnings, uint64 *errors
 
 
 /*
+ * Ends a change that has changed nothing: the files are left as the last commit has them.
+ */
+static void end_change(SachemChange *change)
+{
+    jobject indexer = change->indexer;
+    change->indexer = NULL;
+
+    indexer_rollback(indexer);
+    indexer_terminate(indexer);
+    storage_end_change(change->index);
+
+    truncate_free_end(change->index);
+
+    if(change->reuse)
+        UnlockPage(change->index, REUSE_LOCK_BLOCK, ExclusiveLock);
+
+    UnlockPage(change->index, META_BLOCK, ExclusiveLock);
+}
+
+
+/*
+ * Maintains the pages of the relation of an index, by a change that writes the segments that keep the relation larger
+ * than its files need anew nearer to its start, and commits the files when it has done so or when the end of the
+ * relation can be cut off after the commit (see PageDirectory.selectRelocated of the Java side). A vacuum does it, as
+ * it removes the documents of the dead rows and so lets the files shrink; the pages of the segments written anew are
+ * cut off by the next vacuum or change, once no transaction can read them.
+ */
+static void maintain_index(Relation index)
+{
+    SachemChange change;
+    begin_change(&change, index);
+
+    PG_TRY();
+    {
+        if(indexer_maintain(change.indexer))
+        {
+            /* a change that only moves documents has nothing said about it */
+            uint64 warnings = 0;
+            uint64 errors = 0;
+
+            commit_change(&change, &warnings, &errors);
+        }
+        else
+        {
+            end_change(&change);
+        }
+    }
+    PG_CATCH();
+    {
+        abort_change(&change);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+
+/*
  * Tells whether the row of an address is one that the current transaction has added, whatever became of it later.
  */
 static bool is_own_row(Relation table, TupleTableSlot *slot, int64 key)
@@ -1166,13 +1224,16 @@ static void remove_directories_of_dropped_databases(void)
 
 
 /*
- * Nothing is left to do for the index itself after a vacuum. It is the occasion to remove the files that no index has
- * any more, which the log of the server tells about: the indexes of the configuration of a database have no other.
+ * After a vacuum, the relation of the index is maintained (maintain_index). It is also the occasion to remove the files
+ * that no index has any more, which the log of the server tells about: the indexes of the configuration of a database
+ * have no other.
  */
 static IndexBulkDeleteResult *sachem_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 {
     if(!info->analyze_only)
     {
+        maintain_index(info->index);
+
         remove_unused_directories();
         remove_directories_of_dropped_databases();
     }

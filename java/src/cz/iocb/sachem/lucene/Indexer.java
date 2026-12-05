@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -24,10 +26,14 @@ import org.apache.lucene.index.ConcurrentMergeScheduler;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.FilterMergePolicy;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.MergePolicy.MergeContext;
+import org.apache.lucene.index.MergePolicy.MergeSpecification;
+import org.apache.lucene.index.MergePolicy.OneMerge;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.TieredMergePolicy;
@@ -59,6 +65,46 @@ public class Indexer
             this.key = key;
             this.id = id;
             this.molfile = molfile;
+        }
+    }
+
+
+    /*
+     * The merge policy of the changes of an index whose files are in the pages of its relation, which writes the
+     * segments that a maintenance has selected anew, each by itself, when the writer is told to merge them (forced);
+     * the merges as the changes need them are those of the policy it wraps.
+     */
+    private static final class RelocatingPolicy extends FilterMergePolicy
+    {
+        private Set<String> selected = Collections.emptySet();
+
+
+        private RelocatingPolicy(MergePolicy policy)
+        {
+            super(policy);
+        }
+
+
+        private synchronized void select(Set<String> segments)
+        {
+            selected = segments;
+        }
+
+
+        @Override
+        public synchronized MergeSpecification findForcedMerges(SegmentInfos infos, int maxSegmentCount,
+                Map<SegmentCommitInfo, Boolean> segmentsToMerge, MergeContext context) throws IOException
+        {
+            MergeSpecification merges = new MergeSpecification();
+
+            for(SegmentCommitInfo info : infos)
+                if(selected.contains(info.info.name) && segmentsToMerge.containsKey(info) &&
+                        !context.getMergingSegments().contains(info))
+                    merges.add(new OneMerge(List.of(info)));
+
+            selected = Collections.emptySet();
+
+            return merges.merges.isEmpty() ? null : merges;
         }
     }
 
@@ -129,6 +175,9 @@ public class Indexer
     private String path;
     private IndexWriter indexer;
     private int segments;
+
+    /* the merge policy of the changes of an index whose files are in the pages of its relation */
+    private RelocatingPolicy relocation;
 
     /*
      * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids). Such
@@ -252,6 +301,9 @@ public class Indexer
             combined = runs && changes;
 
             MergePolicy policy = changes ? createChangePolicy(maxSegments) : new BalancedMergePolicy();
+
+            if(changes && inPages())
+                policy = relocation = new RelocatingPolicy(policy);
 
             IndexWriterConfig config = new IndexWriterConfig(null);
 
@@ -589,6 +641,49 @@ public class Indexer
             indexer.deleteDocuments(LongPoint.newExactQuery(Settings.tidFieldName, key));
         else
             indexer.deleteDocuments(IntPoint.newExactQuery(Settings.idFieldName, (int) key));
+    }
+
+
+    /*
+     * Maintains the pages of the relation of an index of an access method, as a batch of changes that neither adds nor
+     * removes documents: the segments that keep the relation larger than its files need are written anew nearer to
+     * its start (see PageDirectory.selectRelocated). Returns whether the batch is to be committed: when it has written
+     * segments, or when a commit would let the end of the relation be cut off.
+     */
+    public boolean maintain() throws IOException
+    {
+        if(!inPages())
+            return false;
+
+        PageDirectory pages = (PageDirectory) folder;
+        Set<String> relocated = pages.selectRelocated();
+
+        if(relocated.isEmpty())
+        {
+            if(pages.canLowerEnd())
+                return true;
+
+            /*
+             * Pages still marked are used again once a transaction with their mark or a later one ends: the vacuum
+             * takes an identifier, so that the next maintenance can use them even when nothing else takes one.
+             */
+            if(pages.hasMarked())
+                BackendThread.call(() -> {
+                    RelationPages.assignTransaction();
+                    return null;
+                });
+
+            return false;
+        }
+
+        relocation.select(relocated);
+
+        BackendThread.runIO(() -> {
+            indexer.forceMerge(Integer.MAX_VALUE);
+            return null;
+        });
+
+        return true;
     }
 
 

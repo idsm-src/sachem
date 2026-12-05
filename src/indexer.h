@@ -31,6 +31,7 @@ void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
 void indexer_commit(jobject indexer, bool optimize);
 void indexer_commit_into(jobject indexer, jlong relation);
+bool indexer_maintain(jobject indexer);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
 IndexerMessage *indexer_get_messages(jobject indexer, int *count);

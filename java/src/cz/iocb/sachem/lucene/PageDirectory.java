@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -299,6 +300,9 @@ final class PageDirectory extends Directory
 
     private static final int magic = 0x53444952;
     private static final int format = 1;
+
+    /* the pages that the files may take beyond their size before the segments at the end are written anew (8 MB) */
+    private static final long relocationSlack = 1024;
 
     /* the lock that Lucene asks for: the backend takes care that only one writer changes the files at a time */
     private static final Lock noLock = new Lock()
@@ -970,6 +974,108 @@ final class PageDirectory extends Directory
         }
 
         return output.toArrayCopy();
+    }
+
+
+    /*
+     * The segments to write anew so that the relation can shrink: when the end of the files lies more than a quarter
+     * beyond what the files take, the segments that have pages beyond about what they take are written anew into the
+     * free pages nearer to the start of the relation, which a change takes first, as many of them as these pages take
+     * that no transaction can read. Their pages are given back then, and the commit after the next one cuts the end of
+     * the relation off (see PageDirectory.publish and truncate_free_end of index.c). Returns no segment when the
+     * relation is small enough or when the pages to write them into are not free yet.
+     */
+    synchronized Set<String> selectRelocated()
+    {
+        long live = PageFile.pageCount(listLength);
+        Map<String, Long> highest = new HashMap<String, Long>();
+        Map<String, Long> sizes = new HashMap<String, Long>();
+
+        for(Object entry : files.values())
+        {
+            if(!(entry instanceof PageFile))
+                continue;
+
+            PageFile file = (PageFile) entry;
+            live += file.pages();
+
+            if(!file.name.startsWith("_"))
+                continue;
+
+            String segment = IndexFileNames.parseSegmentName(file.name);
+            long high = 0;
+
+            for(int i = 0; i < file.starts.length; i++)
+                high = Math.max(high, file.starts[i] + file.counts[i]);
+
+            highest.merge(segment, high, Math::max);
+            sizes.merge(segment, file.pages(), Long::sum);
+        }
+
+        if(end <= live + live / 4 + relocationSlack)
+            return Collections.emptySet();
+
+        long cutoff = live + live / 10 + relocationSlack;
+        long room = 0;
+
+        for(FreeRun run : free)
+            if(run.transaction == 0 && run.start < cutoff)
+                room += Math.min(run.start + run.count, cutoff) - run.start;
+
+        /*
+         * The segments are taken from the one that reaches the farthest, as long as they fit into the free pages before
+         * the cutoff with some room to spare: moving a segment from below one that stays would not let the end move.
+         */
+        List<Map.Entry<String, Long>> segments = new ArrayList<Map.Entry<String, Long>>(highest.entrySet());
+        segments.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+
+        Set<String> result = new HashSet<String>();
+        long moved = 0;
+
+        for(Map.Entry<String, Long> segment : segments)
+        {
+            long size = sizes.get(segment.getKey());
+
+            if(segment.getValue() <= cutoff || moved + size + (moved + size) / 10 > room)
+                break;
+
+            result.add(segment.getKey());
+            moved += size;
+        }
+
+        return result;
+    }
+
+
+    /* tells whether some pages that earlier commits have given back are still marked, as a transaction may read them */
+    synchronized boolean hasMarked()
+    {
+        for(FreeRun run : free)
+            if(run.transaction != 0)
+                return true;
+
+        return false;
+    }
+
+
+    /*
+     * Tells whether a commit of the files as they are would move their end nearer to the start of the relation: when
+     * the pages that the change has found no transaction to read any more lie at the end.
+     */
+    synchronized boolean canLowerEnd()
+    {
+        long used = listBlock == RelationPages.noBlock ? 1 : listBlock + PageFile.pageCount(listLength);
+
+        for(Object entry : files.values())
+            if(entry instanceof PageFile)
+                for(int i = 0; i < ((PageFile) entry).starts.length; i++)
+                    used = Math.max(used, ((PageFile) entry).starts[i] + ((PageFile) entry).counts[i]);
+
+        for(FreeRun run : free)
+            if(run.transaction != 0)
+                used = Math.max(used, run.start + run.count);
+
+        return used < end;
     }
 
 

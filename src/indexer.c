@@ -15,6 +15,7 @@ static jmethodID constructor;
 static jmethodID beginMethod;
 static jmethodID beginChangesMethod;
 static jmethodID commitIntoMethod;
+static jmethodID maintainMethod;
 static jmethodID addMethod;
 static jmethodID deleteMethod;
 static jmethodID deleteAllMethod;
@@ -52,6 +53,9 @@ static void indexer_java_init()
     java_check_exception(__func__);
 
     commitIntoMethod = (*env)->GetMethodID(env, indexerClass, "commitInto", "(J)V");
+    java_check_exception(__func__);
+
+    maintainMethod = (*env)->GetMethodID(env, indexerClass, "maintain", "()Z");
     java_check_exception(__func__);
 
     commitChangesMethod = (*env)->GetMethodID(env, indexerClass, "commitChanges", "()V");
@@ -256,6 +260,20 @@ void indexer_commit_into(jobject indexer, jlong relation)
 {
     (*env)->CallVoidMethod(env, indexer, commitIntoMethod, relation);
     java_check_exception(__func__);
+}
+
+
+/*
+ * Maintains the pages of the relation of an index of the access method opened for changes: writes the segments that
+ * keep the relation larger than its files need anew nearer to its start. Returns whether the changes are to be
+ * committed.
+ */
+bool indexer_maintain(jobject indexer)
+{
+    bool maintained = (*env)->CallBooleanMethod(env, indexer, maintainMethod);
+    java_check_exception(__func__);
+
+    return maintained;
 }
 
 

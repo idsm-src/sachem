@@ -100,6 +100,20 @@ select index_size('changed_index') > (select count(*) from changed where molfile
 vacuum (index_cleanup on) changed;
 select index_size('changed_index') = (select count(*) from changed where molfile is not null) as same;
 
+-- a vacuum whose other indexes are vacuumed by parallel workers vacuums the index in a parallel operation, where
+-- it cannot take the transaction identifier by which the pages it gives back are used again: it takes one as it commits
+create index changed_successor on changed ((id + 1));
+delete from changed where molfile = 'CCO';
+set min_parallel_index_scan_size = 0;
+set max_parallel_maintenance_workers = 2;
+select pg_snapshot_xmax(pg_current_snapshot())::text::bigint as xmax \gset
+vacuum (parallel 2, index_cleanup on) changed;
+select pg_snapshot_xmax(pg_current_snapshot())::text::bigint > :xmax as identifier;
+reset max_parallel_maintenance_workers;
+reset min_parallel_index_scan_size;
+drop index changed_successor;
+select index_size('changed_index') = (select count(*) from changed where molfile is not null) as same;
+
 -- an index built anew finds what it has found before
 create temporary table before as select * from benzenes();
 reindex index changed_index;
