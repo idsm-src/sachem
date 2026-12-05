@@ -16,9 +16,10 @@ ALTER TYPE search_mode ADD VALUE 'SMARTS';
 
 
 -- A search with tautomers takes a hydrogen that the query has written as an atom for one that stays on its atom. The
--- tautomer mode INCHI_ALL_HYDROGENS lets such hydrogens of the atoms of the tautomeric groups move as the others do:
--- the atoms of a group then have to have, in the tautomer that is found, as many hydrogens as the query has written
--- for the atoms of the group.
+-- tautomer mode INCHI_ALL_HYDROGENS lets such hydrogens of the heteroatoms of the tautomeric groups move as the others
+-- do, between the heteroatoms of their group: the heteroatoms of a group then have to have, in the tautomer that is
+-- found, as many hydrogens as the query has written for them. A hydrogen written on a carbon atom stays on its atom,
+-- as the carbon atoms of the groups (of the keto-enol tautomerism) have hydrogens of their own in every tautomer.
 ALTER TYPE tautomer_mode ADD VALUE 'INCHI_ALL_HYDROGENS';
 
 

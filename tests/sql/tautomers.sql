@@ -84,6 +84,15 @@ select molecule, query, has_substructure(molecule, query, tautomer_mode => 'INCH
             ('CC(=O)[NH-]', '[H]N(*)C(C)=O'), ('CC(O)=N', '[H]N(*)C(C)=O'), ('NC(=O)S', '*C(=O)N([H])*'),
             ('[NH-]C(=O)S', '*C(=O)N([H])*'), ('CNC(=O)S', '*C(=O)N([H])*')) as pairs (molecule, query);
 
+-- written hydrogens move between the heteroatoms of their group only: a carbon atom of a group (of the keto-enol
+-- tautomerism) has hydrogens of its own in every tautomer, which satisfy no hydrogen written on a heteroatom
+select molecule, query, has_substructure(molecule, query, tautomer_mode => 'INCHI') as inchi,
+        has_substructure(molecule, query, tautomer_mode => 'INCHI_ALL_HYDROGENS') as all
+    from (values ('CCC(=O)NC', 'CCC(=O)N([H])C'), ('CCC(O)=NC', 'CCC(=O)N([H])C'), ('CCC(=O)N(C)C', 'CCC(=O)N([H])C'),
+            ('CCC(OC)=NC', 'CCC(=O)N([H])C'), ('CC=C(O)N(C)C', 'CCC(=O)N([H])C'), ('OC1=NCCCC1', 'O=C1CCCCN1[H]'),
+            ('O=C1CCCCN1C', 'O=C1CCCCN1[H]'), ('COC1=NCCCC1', 'O=C1CCCCN1[H]'), ('CC(O)=CC(C)=O', '[H]OC(C)=CC(C)=O'),
+            ('CC(=O)CC(C)=O', '[H]OC(C)=CC(C)=O'), ('COC(C)=CC(C)=O', '[H]OC(C)=CC(C)=O')) as pairs (molecule, query);
+
 -- the charges, of which some move with the mobile hydrogens
 select query, found(query, charge => 'IGNORE', tautomer => 'INCHI') as ignore,
         found(query, charge => 'DEFAULT_AS_UNCHARGED', tautomer => 'INCHI') as uncharged,

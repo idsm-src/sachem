@@ -168,6 +168,29 @@ select molecule, query, has_substructure(molecule, query, tautomer_mode => 'INCH
  CNC(=O)S    | *C(=O)N([H])* | t     | t
 (8 rows)
 
+-- written hydrogens move between the heteroatoms of their group only: a carbon atom of a group (of the keto-enol
+-- tautomerism) has hydrogens of its own in every tautomer, which satisfy no hydrogen written on a heteroatom
+select molecule, query, has_substructure(molecule, query, tautomer_mode => 'INCHI') as inchi,
+        has_substructure(molecule, query, tautomer_mode => 'INCHI_ALL_HYDROGENS') as all
+    from (values ('CCC(=O)NC', 'CCC(=O)N([H])C'), ('CCC(O)=NC', 'CCC(=O)N([H])C'), ('CCC(=O)N(C)C', 'CCC(=O)N([H])C'),
+            ('CCC(OC)=NC', 'CCC(=O)N([H])C'), ('CC=C(O)N(C)C', 'CCC(=O)N([H])C'), ('OC1=NCCCC1', 'O=C1CCCCN1[H]'),
+            ('O=C1CCCCN1C', 'O=C1CCCCN1[H]'), ('COC1=NCCCC1', 'O=C1CCCCN1[H]'), ('CC(O)=CC(C)=O', '[H]OC(C)=CC(C)=O'),
+            ('CC(=O)CC(C)=O', '[H]OC(C)=CC(C)=O'), ('COC(C)=CC(C)=O', '[H]OC(C)=CC(C)=O')) as pairs (molecule, query);
+    molecule    |      query       | inchi | all 
+----------------+------------------+-------+-----
+ CCC(=O)NC      | CCC(=O)N([H])C   | t     | t
+ CCC(O)=NC      | CCC(=O)N([H])C   | f     | t
+ CCC(=O)N(C)C   | CCC(=O)N([H])C   | f     | f
+ CCC(OC)=NC     | CCC(=O)N([H])C   | f     | f
+ CC=C(O)N(C)C   | CCC(=O)N([H])C   | f     | t
+ OC1=NCCCC1     | O=C1CCCCN1[H]    | f     | t
+ O=C1CCCCN1C    | O=C1CCCCN1[H]    | f     | f
+ COC1=NCCCC1    | O=C1CCCCN1[H]    | f     | f
+ CC(O)=CC(C)=O  | [H]OC(C)=CC(C)=O | t     | t
+ CC(=O)CC(C)=O  | [H]OC(C)=CC(C)=O | f     | f
+ COC(C)=CC(C)=O | [H]OC(C)=CC(C)=O | f     | f
+(11 rows)
+
 -- the charges, of which some move with the mobile hydrogens
 select query, found(query, charge => 'IGNORE', tautomer => 'INCHI') as ignore,
         found(query, charge => 'DEFAULT_AS_UNCHARGED', tautomer => 'INCHI') as uncharged,
@@ -330,7 +353,7 @@ select query, found(query) as inchi, found(query, 'INCHI_ALL_HYDROGENS') as all
         as queries (query);
                                             query                                             |        inchi        |         all         
 ----------------------------------------------------------------------------------------------+---------------------+---------------------
- CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(O)=O              | 1 11                | 1 2 3 4 6 7 11 12
+ CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(=O)N([H])CC(O)=O              | 1 11                | 1 2 3 11 12
  [H]N([H])CC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(=O)NCC(O)=O                                   | 1 2 3 4 5 6 7 11 12 | 1 2 3 4 5 6 7 11 12
  NC(=O)CC(N([H])C(=O)C(CC(C)C)N([H])C(=O)C(C)N([H])C(=O)C(CO)N([H])C(=O)CN)C(=O)N([H])CC(O)=O | 11                  | 11 12
 (3 rows)

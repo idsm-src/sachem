@@ -195,12 +195,13 @@ public class MoleculeCreator
                     InChITools inchi = new InChITools(molecule, INCHI_QUERY_MODE, true);
 
                     /*
-                     * The hydrogens of the atoms of the tautomeric groups that the query has written as atoms move
-                     * with the others, when the mode says so: they are taken from their atoms, and a molecule that
-                     * stands for the tautomers has their numbers by the groups, as a matcher of it tells whether
-                     * the atoms of a group have so many hydrogens in a tautomer; tautomers that are made one by one
-                     * get them back where their atoms have hydrogens. A search of whole molecules counts the
-                     * hydrogens of an atom however they are written, so it needs none of them back.
+                     * The hydrogens of the heteroatoms of the tautomeric groups that the query has written as atoms
+                     * move with the others, between the heteroatoms of their group, when the mode says so: they are
+                     * taken from their atoms, and a molecule that stands for the tautomers has their numbers by the
+                     * groups, as a matcher of it tells whether the heteroatoms of a group have so many hydrogens in a
+                     * tautomer; tautomers that are made one by one get them back where their heteroatoms have
+                     * hydrogens. A search of whole molecules counts the hydrogens of an atom however they are
+                     * written, so it needs none of them back.
                      */
                     Map<IAtom, Integer> written = null;
 
@@ -319,9 +320,10 @@ public class MoleculeCreator
 
 
     /*
-     * Takes the hydrogens that are written as atoms from the atoms of the tautomeric groups of a molecule, which have
-     * them as hydrogens that are not written then. Only the plain hydrogens are taken, and none that the stereo of
-     * the molecule is told by. Returns the numbers of the hydrogens taken, by their atoms.
+     * Takes the hydrogens that are written as atoms from the heteroatoms of the tautomeric groups of a molecule (see
+     * Tautomerism.holdsWrittenHydrogens), which have them as hydrogens that are not written then. Only the plain
+     * hydrogens are taken, and none that the stereo of the molecule is told by. Returns the numbers of the hydrogens
+     * taken, by their atoms.
      */
     private static Map<IAtom, Integer> takeWrittenHydrogens(IAtomContainer molecule,
             List<InChITools.TautomericGroup> groups)
@@ -349,7 +351,7 @@ public class MoleculeCreator
                 IAtom atom = molecule.getAtom(index);
                 List<IAtom> taken = new ArrayList<IAtom>();
 
-                if(atom.getImplicitHydrogenCount() == null)
+                if(atom.getImplicitHydrogenCount() == null || !Tautomerism.holdsWrittenHydrogens(atom))
                     continue;
 
                 for(IAtom neighbour : molecule.getConnectedAtomsList(atom))
@@ -379,10 +381,10 @@ public class MoleculeCreator
 
 
     /*
-     * Gives a tautomer of a molecule back the hydrogens that were written as atoms and taken from the atoms of its
-     * tautomeric groups: the atoms of a group get as many of their hydrogens written as atoms as the atoms of the
-     * group had in the molecule together, in every way in which the hydrogens that the atoms have in the tautomer
-     * allow it. The tautomer has the atoms of the molecule, in their order.
+     * Gives a tautomer of a molecule back the hydrogens that were written as atoms and taken from the heteroatoms of
+     * its tautomeric groups: the heteroatoms of a group get as many of their hydrogens written as atoms as the
+     * heteroatoms of the group had in the molecule together, in every way in which the hydrogens that they have in
+     * the tautomer allow it. The tautomer has the atoms of the molecule, in their order.
      */
     private static List<IAtomContainer> placeWrittenHydrogens(IAtomContainer tautomer, IAtomContainer molecule,
             List<InChITools.TautomericGroup> groups, Map<IAtom, Integer> written) throws CDKException
@@ -415,7 +417,7 @@ public class MoleculeCreator
 
     /*
      * Adds the copies of a molecule in which the atoms from the given one on have the given number of their
-     * hydrogens written as atoms together.
+     * hydrogens written as atoms together; an atom that may not have the written hydrogens of its group has none.
      */
     private static void placeWrittenHydrogens(IAtomContainer molecule, List<Integer> atoms, int position, int count,
             List<IAtomContainer> result) throws CDKException
@@ -428,7 +430,8 @@ public class MoleculeCreator
             return;
         }
 
-        int hydrogens = molecule.getAtom(atoms.get(position)).getImplicitHydrogenCount();
+        IAtom candidate = molecule.getAtom(atoms.get(position));
+        int hydrogens = Tautomerism.holdsWrittenHydrogens(candidate) ? candidate.getImplicitHydrogenCount() : 0;
 
         for(int placed = 0; placed <= Math.min(count, hydrogens); placed++)
         {

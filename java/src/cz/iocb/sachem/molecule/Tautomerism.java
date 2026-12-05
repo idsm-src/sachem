@@ -2,6 +2,7 @@ package cz.iocb.sachem.molecule;
 
 import java.io.ByteArrayOutputStream;
 import org.openscience.cdk.exception.CDKException;
+import org.openscience.cdk.interfaces.IAtom;
 import org.openscience.cdk.interfaces.IAtomContainer;
 import org.openscience.cdk.interfaces.IBond;
 import org.openscience.cdk.interfaces.IBond.Order;
@@ -61,10 +62,11 @@ public final class Tautomerism
     private final int[] groupCharges;
 
     /*
-     * The numbers of the written hydrogens of the groups: the hydrogens of the atoms of a group that a query has
-     * written as atoms and that move with the others. The molecule is without them, as it is without the mobile
-     * hydrogens; a search for its substructure then asks the atoms of the group to have so many hydrogens in a
-     * tautomer together that the atoms that they are matched with have as well.
+     * The numbers of the written hydrogens of the groups: the hydrogens of the heteroatoms of a group that a query has
+     * written as atoms and that move with the others, between the heteroatoms of the group (see
+     * holdsWrittenHydrogens). The molecule is without them, as it is without the mobile hydrogens; a search for its
+     * substructure then asks the heteroatoms of the group to have so many hydrogens in a tautomer together that the
+     * atoms that they are matched with have as well.
      */
     private final int[] groupWritten;
 
@@ -394,6 +396,22 @@ public final class Tautomerism
     }
 
 
+    /*
+     * Tells whether an atom of a tautomeric group may have the written hydrogens of its group: whether it is a
+     * heteroatom. A carbon atom comes into a group by a proton shift to a carbon (the keto-enol tautomerism) and has
+     * hydrogens of its own in every tautomer, so a written hydrogen let move onto it would ask nothing of a molecule:
+     * a hydrogen written on a nitrogen of an amide would be satisfied by the hydrogens of the carbon next to the
+     * carbonyl. So the written hydrogens move between the heteroatoms of their group, and one written on a carbon
+     * atom stays where it is written.
+     */
+    public static boolean holdsWrittenHydrogens(IAtom atom)
+    {
+        Integer number = atom.getAtomicNumber();
+
+        return number != null && number != 6;
+    }
+
+
     /* the number of the parts of the tautomerism that do not depend on each other */
     public int getPartCount()
     {
@@ -519,7 +537,8 @@ public final class Tautomerism
     /*
      * The tautomerism as the native matcher reads it: the numbers of the atoms, the bonds, the groups and the parts,
      * and whether the charges are fixed; then the atoms (the atom, its need, its group increased by one, its part,
-     * and the hydrogens that it has in every tautomer, which are those that the molecule has left it),
+     * the hydrogens that it has in every tautomer, which are those that the molecule has left it, and whether it may
+     * have the written hydrogens of its group),
      * the bonds (their atoms, whether they are aromatic, and their patterns in four pieces from the lowest one), the
      * groups (their mobile hydrogens, charges and written hydrogens) and the parts (the number of their patterns,
      * zero when they are not known, and the pattern that the molecule was given with, which the matcher tries
@@ -542,6 +561,7 @@ public final class Tautomerism
             write(stream, groups[i] + 1);
             write(stream, atomParts[atoms[i]]);
             write(stream, getFixedHydrogens(atoms[i]));
+            write(stream, holdsWrittenHydrogens(molecule.getAtom(atoms[i])) ? 1 : 0);
         }
 
         for(int i = 0; i < aromatic.length; i++)
