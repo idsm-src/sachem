@@ -25,13 +25,12 @@ IndexerMessage;
 jobject indexer_init(void);
 void indexer_terminate(jobject indexer);
 void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids);
-void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize);
+void indexer_begin_changes(jobject indexer, jlong relation, bool reuse, int segments, int bufferedDocs, double bufferSize);
 bool indexer_add(jobject indexer, int64 key, int64 id, const char *molfile, size_t length);
 void indexer_delete(jobject indexer, int64 key);
 void indexer_delete_keys(jobject indexer, const int64 *keys, int count);
-bool indexer_get_marks(jobject indexer, int64 *generation, int64 *token);
-void indexer_set_marks(jobject indexer, int64 generation, int64 token);
 void indexer_commit(jobject indexer, bool optimize);
+void indexer_commit_into(jobject indexer, jlong relation);
 void indexer_commit_changes(jobject indexer);
 void indexer_rollback(jobject indexer);
 IndexerMessage *indexer_get_messages(jobject indexer, int *count);
@@ -39,7 +38,7 @@ IndexerMessage *indexer_get_messages(jobject indexer, int *count);
 /*
  * The reader of the keys of all documents of an index of the access method.
  */
-jobject key_reader_open(const char *path);
+jobject key_reader_open(jlong relation);
 int key_reader_next(jobject reader, int64 *keys, int limit);
 void key_reader_close(jobject reader, bool failed);
 

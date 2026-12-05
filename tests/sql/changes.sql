@@ -106,6 +106,9 @@ reindex index changed_index;
 select b.rows, b = a as same from before b, benzenes() a;
 select compound, left(split_part(message, E'\n', 1), 44) as message from index_messages('changed_index');
 
+-- the files of an index are in the pages of its relation
+select pg_relation_size('changed_index') > current_setting('block_size')::int as files;
+
 -- a table emptied in a transaction that is rolled back, and for good
 begin;
 truncate changed;

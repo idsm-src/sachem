@@ -14,6 +14,7 @@ static jclass indexerClass;
 static jmethodID constructor;
 static jmethodID beginMethod;
 static jmethodID beginChangesMethod;
+static jmethodID commitIntoMethod;
 static jmethodID addMethod;
 static jmethodID deleteMethod;
 static jmethodID deleteAllMethod;
@@ -21,8 +22,6 @@ static jmethodID commitMethod;
 static jmethodID commitChangesMethod;
 static jmethodID rollbackMethod;
 static jmethodID getMessagesMethod;
-static jmethodID getCommitMarksMethod;
-static jmethodID setCommitMarksMethod;
 static jfieldID messageKeyField;
 static jfieldID messageTextField;
 
@@ -49,7 +48,10 @@ static void indexer_java_init()
     beginMethod = (*env)->GetMethodID(env, indexerClass, "begin", "(Ljava/lang/String;IIDZ)V");
     java_check_exception(__func__);
 
-    beginChangesMethod = (*env)->GetMethodID(env, indexerClass, "beginChanges", "(Ljava/lang/String;IID)V");
+    beginChangesMethod = (*env)->GetMethodID(env, indexerClass, "beginChanges", "(JZIID)V");
+    java_check_exception(__func__);
+
+    commitIntoMethod = (*env)->GetMethodID(env, indexerClass, "commitInto", "(J)V");
     java_check_exception(__func__);
 
     commitChangesMethod = (*env)->GetMethodID(env, indexerClass, "commitChanges", "()V");
@@ -73,12 +75,6 @@ static void indexer_java_init()
     getMessagesMethod = (*env)->GetMethodID(env, indexerClass, "getMessages", "()[Lcz/iocb/sachem/lucene/Indexer$Message;");
     java_check_exception(__func__);
 
-    getCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "getCommitMarks", "()[J");
-    java_check_exception(__func__);
-
-    setCommitMarksMethod = (*env)->GetMethodID(env, indexerClass, "setCommitMarks", "(JJ)V");
-    java_check_exception(__func__);
-
     jclass messageClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Indexer$Message");
     java_check_exception(__func__);
 
@@ -93,7 +89,7 @@ static void indexer_java_init()
     keyReaderClass = (jclass) (*env)->NewGlobalRef(env, (*env)->FindClass(env, "cz/iocb/sachem/lucene/KeyReader"));
     java_check_exception(__func__);
 
-    keyReaderConstructor = (*env)->GetMethodID(env, keyReaderClass, "<init>", "(Ljava/lang/String;)V");
+    keyReaderConstructor = (*env)->GetMethodID(env, keyReaderClass, "<init>", "(J)V");
     java_check_exception(__func__);
 
     keyReaderNextMethod = (*env)->GetMethodID(env, keyReaderClass, "next", "(I)[J");
@@ -127,8 +123,7 @@ void indexer_terminate(jobject indexer)
  * Opens the index in the directory of the path for changes. Its documents are keyed by the addresses of rows (tids)
  * in an index of the access method, and by the identifiers of compounds otherwise.
  */
-static void indexer_open(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids,
-        bool changes)
+static void indexer_open(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
 {
     jstring volatile folder = NULL;
 
@@ -137,11 +132,7 @@ static void indexer_open(jobject indexer, const char *path, int segments, int bu
         folder = (*env)->NewStringUTF(env, path);
         java_check_exception(__func__);
 
-        if(changes)
-            (*env)->CallVoidMethod(env, indexer, beginChangesMethod, folder, segments, bufferedDocs, bufferSize);
-        else
-            (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
-
+        (*env)->CallVoidMethod(env, indexer, beginMethod, folder, segments, bufferedDocs, bufferSize, (jboolean) tids);
         java_check_exception(__func__);
 
         JavaDeleteRef(folder);
@@ -158,17 +149,21 @@ static void indexer_open(jobject indexer, const char *path, int segments, int bu
 
 void indexer_begin(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize, bool tids)
 {
-    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, tids, false);
+    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, tids);
 }
 
 
 /*
- * Opens an index of the access method for a batch of changes of its rows, which indexer_commit_changes ends: the index
- * is not merged into its segments at the end of a batch, as indexer_commit merges it.
+ * Opens an index of the access method, whose files are in the pages of the relation of the handle, for a batch of
+ * changes of its rows, which indexer_commit_changes ends: the index is not merged into its segments at the end of a
+ * batch, as indexer_commit merges it. The change may use again the pages that earlier changes have given back only
+ * when it is told so (see PageDirectory of the Java side).
  */
-void indexer_begin_changes(jobject indexer, const char *path, int segments, int bufferedDocs, double bufferSize)
+void indexer_begin_changes(jobject indexer, jlong relation, bool reuse, int segments, int bufferedDocs, double bufferSize)
 {
-    indexer_open(indexer, path, segments, bufferedDocs, bufferSize, true, true);
+    (*env)->CallVoidMethod(env, indexer, beginChangesMethod, relation, (jboolean) reuse, segments, bufferedDocs,
+            bufferSize);
+    java_check_exception(__func__);
 }
 
 
@@ -246,44 +241,20 @@ void indexer_delete_keys(jobject indexer, const int64 *keys, int count)
 }
 
 
-/*
- * Reads the marks of the commit that an index of the access method was opened with: its generation and its token.
- * Returns false when the commit has no marks.
- */
-bool indexer_get_marks(jobject indexer, int64 *generation, int64 *token)
-{
-    jlongArray marks = (jlongArray) (*env)->CallObjectMethod(env, indexer, getCommitMarksMethod);
-    java_check_exception(__func__);
-
-    if(marks == NULL)
-        return false;
-
-    jlong values[2];
-    (*env)->GetLongArrayRegion(env, marks, 0, 2, values);
-    java_check_exception(__func__);
-
-    JavaDeleteRef(marks);
-
-    *generation = values[0];
-    *token = values[1];
-
-    return true;
-}
-
-
-/*
- * Sets the marks that the next commit of the index gets.
- */
-void indexer_set_marks(jobject indexer, int64 generation, int64 token)
-{
-    (*env)->CallVoidMethod(env, indexer, setCommitMarksMethod, (jlong) generation, (jlong) token);
-    java_check_exception(__func__);
-}
-
-
 void indexer_commit(jobject indexer, bool optimize)
 {
     (*env)->CallVoidMethod(env, indexer, commitMethod, (jboolean) optimize);
+    java_check_exception(__func__);
+}
+
+
+/*
+ * Ends the build of a new index of the access method, which was built in a directory of the file system: its files
+ * are copied into the pages of the relation of the handle and committed there.
+ */
+void indexer_commit_into(jobject indexer, jlong relation)
+{
+    (*env)->CallVoidMethod(env, indexer, commitIntoMethod, relation);
     java_check_exception(__func__);
 }
 
@@ -362,32 +333,15 @@ void indexer_rollback(jobject indexer)
 
 
 /*
- * Opens a reader of the keys of all documents that the index in the directory of the path has now.
+ * Opens a reader of the keys of all documents that the index of the access method in the pages of the relation of the
+ * handle has now.
  */
-jobject key_reader_open(const char *path)
+jobject key_reader_open(jlong relation)
 {
     indexer_java_init();
 
-    jstring volatile folder = NULL;
-    jobject volatile reader = NULL;
-
-    PG_TRY();
-    {
-        folder = (*env)->NewStringUTF(env, path);
-        java_check_exception(__func__);
-
-        reader = (*env)->NewObject(env, keyReaderClass, keyReaderConstructor, folder);
-        java_check_exception(__func__);
-
-        JavaDeleteRef(folder);
-    }
-    PG_CATCH();
-    {
-        JavaDeleteRef(folder);
-
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
+    jobject reader = (*env)->NewObject(env, keyReaderClass, keyReaderConstructor, relation);
+    java_check_exception(__func__);
 
     return reader;
 }

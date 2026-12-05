@@ -12,6 +12,7 @@ import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -104,7 +105,12 @@ public class Searcher
 
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
+    /*
+     * The files of an index of an access method are in the pages of its relation, which the handle that the backend
+     * gives for the relation tells; those of the other indexes are in a directory of the path.
+     */
     private Path path;
+    private long relation;
     private String keyField;
     private long generation;
     private Directory folder;
@@ -115,12 +121,13 @@ public class Searcher
 
 
     /*
-     * The documents of an index of an access method are keyed by the addresses of the rows of its table (tids), those
-     * of the other indexes by the identifiers of the compounds; the searches return the keys of the found documents.
+     * The searcher of an index whose files are in the directory of the path, an index of the configuration. The
+     * documents of an index of an access method are keyed by the addresses of the rows of its table (tids), those of
+     * the other indexes by the identifiers of the compounds; the searches return the keys of the found documents.
      *
-     * The files of an index of an access method change in place, and the generation tells that they have: a searcher
-     * asked for another generation than the one it has takes the changes over. The other indexes get a new directory
-     * with every change, so their generation stays the same.
+     * The files of an index that change in place are told to have changed by the generation: a searcher asked for
+     * another generation than the one it has takes the changes over. The indexes of the configuration get a new
+     * directory with every change, so their generation stays the same.
      */
     public static Searcher get(String name, String path, int threads, boolean tids, long generation)
             throws IOException
@@ -136,6 +143,120 @@ public class Searcher
         searcher.configure(path, threads, tids ? Settings.tidFieldName : Settings.idFieldName, generation);
 
         return searcher;
+    }
+
+
+    /*
+     * The searcher of an index of an access method, whose files are in the pages of its relation: the backend gives the
+     * handle of the relation, which changes when the relation gets other files (REINDEX), and the generation of the
+     * files that the meta page has, of which the searcher takes the changes over when it has an older one. The threads
+     * of the searches read the pages from the files of the relation mapped into memory, by themselves.
+     */
+    public static Searcher get(String name, long relation, int threads, long generation) throws IOException
+    {
+        closeUnused();
+        PageDirectory.releaseDropped();
+
+        Searcher searcher = instances.get(name);
+
+        if(searcher == null)
+        {
+            searcher = new Searcher();
+            instances.put(name, searcher);
+        }
+
+        searcher.configure(relation, threads, generation);
+
+        return searcher;
+    }
+
+
+    /*
+     * Closes the searchers of the indexes of an access method whose relations no longer have the files that they read:
+     * an index built anew by REINDEX CONCURRENTLY, or dropped, leaves its searcher unused, which would keep its threads
+     * and the mappings of the files, and so their space on the disk, as long as the backend runs (see
+     * PageDirectory.releaseDropped).
+     */
+    private static void closeUnused() throws IOException
+    {
+        Iterator<Searcher> iterator = instances.values().iterator();
+
+        while(iterator.hasNext())
+        {
+            Searcher searcher = iterator.next();
+
+            if(searcher.relation == 0 || RelationPages.isLive(searcher.relation))
+                continue;
+
+            searcher.lock.writeLock().lock();
+
+            try
+            {
+                searcher.close();
+            }
+            finally
+            {
+                searcher.lock.writeLock().unlock();
+            }
+
+            iterator.remove();
+        }
+    }
+
+
+    private void configure(long newRelation, int newThreadCount, long newGeneration) throws IOException
+    {
+        if(newThreadCount <= 1)
+            newThreadCount = 0;
+
+        lock.writeLock().lock();
+
+        try
+        {
+            keyField = Settings.tidFieldName;
+
+            if(searcher != null && path == null && relation == newRelation && threadCount == newThreadCount)
+            {
+                if(generation != newGeneration)
+                    refresh(newGeneration);
+
+                return;
+            }
+
+            close();
+
+            /* the state is set only once everything is open, so that the next search tries a failed open again */
+            PageDirectory newFolder = PageDirectory.open(newRelation);
+            ExecutorService newExecutor = null;
+
+            try
+            {
+                if(newThreadCount > 1)
+                    newExecutor = Executors.newFixedThreadPool(newThreadCount, threadFactory);
+
+                IndexSearcher newSearcher = createSearcher(DirectoryReader.open(newFolder), newExecutor,
+                        newThreadCount);
+
+                folder = newFolder;
+                executor = newExecutor;
+                searcher = newSearcher;
+                relation = newRelation;
+                threadCount = newThreadCount;
+                generation = newFolder.getGeneration();
+            }
+            catch(Throwable e)
+            {
+                if(newExecutor != null)
+                    newExecutor.shutdown();
+
+                newFolder.close();
+                throw e;
+            }
+        }
+        finally
+        {
+            lock.writeLock().unlock();
+        }
     }
 
 
@@ -243,6 +364,9 @@ public class Searcher
      */
     private void refresh(long newGeneration) throws IOException
     {
+        if(folder instanceof PageDirectory)
+            ((PageDirectory) folder).refresh();
+
         DirectoryReader reader = (DirectoryReader) searcher.getIndexReader();
         DirectoryReader changed = DirectoryReader.openIfChanged(reader);
 
@@ -252,7 +376,7 @@ public class Searcher
             reader.close();
         }
 
-        generation = newGeneration;
+        generation = folder instanceof PageDirectory ? ((PageDirectory) folder).getGeneration() : newGeneration;
     }
 
 
@@ -327,27 +451,6 @@ public class Searcher
             throw new IOException("the files of the index were deleted");
 
         return searcher;
-    }
-
-
-    /*
-     * The marks of the commit of the files as the searcher has them open: the generation and the token; null when
-     * the commit has none.
-     */
-    public long[] commitMarks() throws IOException
-    {
-        lock.readLock().lock();
-
-        try
-        {
-            DirectoryReader reader = (DirectoryReader) getSearcher().getIndexReader();
-
-            return Indexer.readCommitMarks(reader.getIndexCommit().getUserData());
-        }
-        finally
-        {
-            lock.readLock().unlock();
-        }
     }
 
 
@@ -738,6 +841,7 @@ public class Searcher
     private void close() throws IOException
     {
         path = null;
+        relation = 0;
         threadCount = 0;
 
         try

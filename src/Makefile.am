@@ -15,6 +15,7 @@ libsachem_la_SOURCES = \
         java.c \
         sachem.c \
         search.c \
+        storage.c \
         sync.c
 
 EXTRA_DIST = \
@@ -29,4 +30,5 @@ EXTRA_DIST = \
         molecule.h \
         sachem.h \
         search.h \
-        smarts.h
+        smarts.h \
+        storage.h

@@ -49,6 +49,7 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/fingerprint/IOCBFingerprint.java \
     src/cz/iocb/sachem/fingerprint/RCFingerprint.java \
     src/cz/iocb/sachem/fingerprint/SGFingerprint.java \
+    src/cz/iocb/sachem/lucene/BackendThread.java \
     src/cz/iocb/sachem/lucene/BalancedMergePolicy.java \
     src/cz/iocb/sachem/lucene/FingerprintBitMapping.java \
     src/cz/iocb/sachem/lucene/FingerprintRun.java \
@@ -57,6 +58,11 @@ EXTRA_DIST = \
     src/cz/iocb/sachem/lucene/Indexer.java \
     src/cz/iocb/sachem/lucene/IndexInfo.java \
     src/cz/iocb/sachem/lucene/KeyReader.java \
+    src/cz/iocb/sachem/lucene/PageDirectory.java \
+    src/cz/iocb/sachem/lucene/PageFile.java \
+    src/cz/iocb/sachem/lucene/PageInput.java \
+    src/cz/iocb/sachem/lucene/PageOutput.java \
+    src/cz/iocb/sachem/lucene/RelationPages.java \
     src/cz/iocb/sachem/lucene/ResultCollectorManager.java \
     src/cz/iocb/sachem/lucene/Searcher.java \
     src/cz/iocb/sachem/lucene/SearchResult.java \

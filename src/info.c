@@ -15,6 +15,7 @@ static SPIPlanPtr configQueryPlan = NULL;
 
 static jclass indexInfoClass;
 static jmethodID getSegmentInfosMethod;
+static jmethodID getPageSegmentInfosMethod;
 static jfieldID nameField;
 static jfieldID moleculesField;
 static jfieldID deletesField;
@@ -94,6 +95,9 @@ static void lucene_info_init(void)
     getSegmentInfosMethod = (*env)->GetStaticMethodID(env, indexInfoClass, "getSegmentInfos", "(Ljava/lang/String;)[Lcz/iocb/sachem/lucene/IndexInfo$SegmentInfo;");
     java_check_exception(__func__);
 
+    getPageSegmentInfosMethod = (*env)->GetStaticMethodID(env, indexInfoClass, "getSegmentInfos", "(J)[Lcz/iocb/sachem/lucene/IndexInfo$SegmentInfo;");
+    java_check_exception(__func__);
+
     jclass segmentInfoClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/IndexInfo$SegmentInfo");
     java_check_exception(__func__);
 
@@ -119,13 +123,17 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
     lucene_info_init();
 
 
-    /* a name that the configuration does not have is taken for the name of an index of the access method */
+    /*
+     * A name that the configuration does not have is taken for the name of an index of the access method, whose files
+     * are in the pages of its relation.
+     */
     IndexConfig config;
-    char *path;
+    char *path = NULL;
+    jlong relation = 0;
 
     if(find_index_config(configQueryPlan, index, &config))
         path = get_index_path(text_to_cstring(index), config.version);
-    else if((path = sachem_index_path(index)) == NULL)
+    else if(!sachem_index_handle(index, &relation))
         raise_missing_index(index);
 
 
@@ -138,10 +146,18 @@ static HeapTuple *lucene_get_segment_infos(VarChar *index)
 
     PG_TRY();
     {
-        folder = (*env)->NewStringUTF(env, path);
-        java_check_exception(__func__);
+        if(path != NULL)
+        {
+            folder = (*env)->NewStringUTF(env, path);
+            java_check_exception(__func__);
 
-        infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getSegmentInfosMethod, folder);
+            infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getSegmentInfosMethod, folder);
+        }
+        else
+        {
+            infos = (*env)->CallStaticObjectMethod(env, indexInfoClass, getPageSegmentInfosMethod, relation);
+        }
+
         java_check_exception(__func__);
 
         jsize count = (*env)->GetArrayLength(env, infos);

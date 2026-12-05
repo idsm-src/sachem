@@ -8,6 +8,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.Bits;
 
@@ -20,7 +21,7 @@ import org.apache.lucene.util.Bits;
  */
 public class KeyReader
 {
-    private final FSDirectory folder;
+    private final Directory folder;
     private final DirectoryReader reader;
     private final List<LeafReaderContext> leaves;
 
@@ -32,7 +33,20 @@ public class KeyReader
 
     public KeyReader(String path) throws IOException
     {
-        folder = FSDirectory.open(Paths.get(path));
+        this(FSDirectory.open(Paths.get(path)));
+    }
+
+
+    /* reads the keys of an index of an access method whose files are in the pages of the relation of the handle */
+    public KeyReader(long relation) throws IOException
+    {
+        this(PageDirectory.open(relation));
+    }
+
+
+    private KeyReader(Directory directory) throws IOException
+    {
+        folder = directory;
 
         try
         {

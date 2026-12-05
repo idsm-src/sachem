@@ -233,6 +233,13 @@ select compound, left(split_part(message, E'\n', 1), 44) as message from index_m
        -1 | could not parse 'this is no molecule', unexp
 (1 row)
 
+-- the files of an index are in the pages of its relation
+select pg_relation_size('changed_index') > current_setting('block_size')::int as files;
+ files 
+-------
+ t
+(1 row)
+
 -- a table emptied in a transaction that is rolled back, and for good
 begin;
 truncate changed;

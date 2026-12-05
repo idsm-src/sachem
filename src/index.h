@@ -24,6 +24,6 @@ bool sachem_index_subsearch(VarChar *name, Tuplestorestate *store, TupleDesc des
 bool sachem_index_simsearch(VarChar *name, Tuplestorestate *store, TupleDesc desc, VarChar *query, int32 topn, bool sort,
         float4 threshold, int32 radius, Oid aromaticity, Oid tautomers);
 jobject sachem_index_searcher(VarChar *name);
-char *sachem_index_path(VarChar *name);
+bool sachem_index_handle(VarChar *name, jlong *relation);
 
 #endif /* INDEX_H_ */

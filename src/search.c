@@ -59,6 +59,7 @@ static jclass inchiExceptionClass;
 static jclass tautomerExceptionClass;
 static jmethodID getMessageMethod;
 static jmethodID getMethod;
+static jmethodID getPagesMethod;
 static jmethodID indexSizeMethod;
 static jmethodID subsearchMethod;
 static jmethodID simsearchMethod;
@@ -68,7 +69,6 @@ static jmethodID subestimateMethod;
 static jmethodID simestimateMethod;
 static jmethodID similarityMethod;
 static jmethodID messagesMethod;
-static jmethodID commitMarksMethod;
 static jfieldID messageTidsField;
 static jfieldID messageTextsField;
 static jfieldID nameField;
@@ -200,6 +200,9 @@ void lucene_search_init(void)
     getMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;Ljava/lang/String;IZJ)Lcz/iocb/sachem/lucene/Searcher;");
     java_check_exception(__func__);
 
+    getPagesMethod = (*env)->GetStaticMethodID(env, searcherClass, "get", "(Ljava/lang/String;JIJ)Lcz/iocb/sachem/lucene/Searcher;");
+    java_check_exception(__func__);
+
     indexSizeMethod = (*env)->GetMethodID(env, searcherClass, "indexSize", "()I");
     java_check_exception(__func__);
 
@@ -225,9 +228,6 @@ void lucene_search_init(void)
     java_check_exception(__func__);
 
     messagesMethod = (*env)->GetMethodID(env, searcherClass, "messages", "()Lcz/iocb/sachem/lucene/Searcher$Messages;");
-    java_check_exception(__func__);
-
-    commitMarksMethod = (*env)->GetMethodID(env, searcherClass, "commitMarks", "()[J");
     java_check_exception(__func__);
 
     jclass messagesClass = (*env)->FindClass(env, "cz/iocb/sachem/lucene/Searcher$Messages");
@@ -319,6 +319,41 @@ jobject lucene_open(const char *indexName, const char *path, int32 threads, bool
 
 
 /*
+ * Gives the searcher of an index of the access method, whose files are in the pages of the relation of the handle,
+ * which the Java side keeps under the name. A searcher that was opened for another generation of the files takes the
+ * changes over.
+ */
+jobject lucene_open_pages(const char *indexName, jlong relation, int32 threads, int64 generation)
+{
+    lucene_search_init();
+
+    jstring volatile name = NULL;
+    jobject volatile instance = NULL;
+
+    PG_TRY();
+    {
+        name = (*env)->NewStringUTF(env, indexName);
+        java_check_exception(__func__);
+
+        instance = (*env)->CallStaticObjectMethod(env, searcherClass, getPagesMethod, name, relation, threads,
+                (jlong) generation);
+        java_check_exception(__func__);
+
+        JavaDeleteRef(name);
+    }
+    PG_CATCH();
+    {
+        JavaDeleteRef(name);
+
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    return instance;
+}
+
+
+/*
  * The searcher of the index of the configuration that has the given name; NULL when there is none, as the name may be
  * that of an index of the access method.
  */
@@ -340,31 +375,6 @@ static jobject lucene_get(VarChar *index)
 void lucene_free(jobject lucene)
 {
     JavaDeleteRef(lucene);
-}
-
-
-/*
- * Reads the marks of the commit of the files as a searcher of an index of the access method has them open: the
- * generation and the token. Returns false when the commit has no marks.
- */
-bool lucene_commit_marks(jobject lucene, int64 *generation, int64 *token)
-{
-    jlongArray marks = (jlongArray) (*env)->CallObjectMethod(env, lucene, commitMarksMethod);
-    java_check_exception(__func__);
-
-    if(marks == NULL)
-        return false;
-
-    jlong values[2];
-    (*env)->GetLongArrayRegion(env, marks, 0, 2, values);
-    java_check_exception(__func__);
-
-    JavaDeleteRef(marks);
-
-    *generation = values[0];
-    *token = values[1];
-
-    return true;
 }
 
 

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Paths;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 
 
@@ -29,8 +30,25 @@ public class IndexInfo
 
     public static SegmentInfo[] getSegmentInfos(String path) throws IOException
     {
-        FSDirectory folder = FSDirectory.open(Paths.get(path));
+        try(Directory folder = FSDirectory.open(Paths.get(path)))
+        {
+            return getSegmentInfos(folder);
+        }
+    }
 
+
+    /* the segments of an index of an access method whose files are in the pages of the relation of the handle */
+    public static SegmentInfo[] getSegmentInfos(long relation) throws IOException
+    {
+        try(Directory folder = PageDirectory.open(relation))
+        {
+            return getSegmentInfos(folder);
+        }
+    }
+
+
+    private static SegmentInfo[] getSegmentInfos(Directory folder) throws IOException
+    {
         SegmentInfos infos = SegmentInfos.readLatestCommit(folder);
         SegmentInfo[] result = new SegmentInfo[infos.size()];
 

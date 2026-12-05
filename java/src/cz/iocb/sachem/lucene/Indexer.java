@@ -4,10 +4,8 @@ import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -33,6 +31,7 @@ import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.openscience.cdk.interfaces.IAtomContainer;
@@ -120,7 +119,13 @@ public class Indexer
     /* the bits of a fingerprint field of a document of a run, whose bits the run keeps */
     private static final int[] noBits = new int[0];
 
-    private FSDirectory folder;
+    /*
+     * The files of the index: in a directory of the file system, or in the pages of the relation of an index of an
+     * access method. A new index of an access method is built in a directory of the file system, whose last commit is
+     * copied into the pages of its relation at the end (commitInto).
+     */
+    private Directory folder;
+    private String path;
     private IndexWriter indexer;
     private int segments;
 
@@ -177,7 +182,8 @@ public class Indexer
     public void begin(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids)
             throws IOException
     {
-        open(path, maxSegments, bufferedDocs, bufferSize, tids, false);
+        this.path = path;
+        open(FSDirectory.open(Paths.get(path)), maxSegments, bufferedDocs, bufferSize, tids, false);
     }
 
 
@@ -188,15 +194,35 @@ public class Indexer
      */
     public void beginChanges(String path, int maxSegments, int bufferedDocs, double bufferSize) throws IOException
     {
-        open(path, maxSegments, bufferedDocs, bufferSize, true, true);
+        this.path = path;
+        open(FSDirectory.open(Paths.get(path)), maxSegments, bufferedDocs, bufferSize, true, true);
     }
 
 
-    private void open(String path, int maxSegments, int bufferedDocs, double bufferSize, boolean tids, boolean changes)
+    /*
+     * Opens an index of an access method whose files are in the pages of its relation for a batch of changes; the
+     * backend gives the handle of the relation and tells whether the pages that earlier changes have given back may be
+     * used again (see PageDirectory).
+     */
+    public void beginChanges(long relation, boolean reuse, int maxSegments, int bufferedDocs, double bufferSize)
             throws IOException
     {
+        open(PageDirectory.openForChange(relation, reuse), maxSegments, bufferedDocs, bufferSize, true, true);
+    }
+
+
+    /* whether the files are in the pages of a relation, which the threads write through the thread of the backend */
+    private boolean inPages()
+    {
+        return folder instanceof PageDirectory;
+    }
+
+
+    private void open(Directory directory, int maxSegments, int bufferedDocs, double bufferSize, boolean tids,
+            boolean changes) throws IOException
+    {
         this.tids = tids;
-        folder = FSDirectory.open(Paths.get(path));
+        folder = directory;
 
         if(bufferSize <= 0)
             bufferSize = IndexWriterConfig.DISABLE_AUTO_FLUSH;
@@ -442,7 +468,23 @@ public class Indexer
         if(exception != null)
             throw new IOException(exception);
 
-        queue.put(new IndexItem(key, id, molfile));
+        IndexItem item = new IndexItem(key, id, molfile);
+
+        if(inPages())
+        {
+            /* the threads may wait for the thread of the backend to write their segments */
+            boolean[] queued = new boolean[] { false };
+
+            BackendThread.serve();
+            BackendThread.await(() -> exception != null || (queued[0] = queue.offer(item)));
+
+            if(!queued[0])
+                throw new IOException(exception);
+        }
+        else
+        {
+            queue.put(item);
+        }
 
         return !messages.isEmpty();
     }
@@ -475,47 +517,6 @@ public class Indexer
 
 
     /*
-     * The marks of a commit of an index of an access method: the generation that the index has by the commit, and a
-     * token of the commit. The database keeps the marks of the last commit that it knows of, by which files that do
-     * not belong to its state are told, like files restored from another copy or time. Returns null when the commit
-     * that the index was opened with has no marks.
-     */
-    public long[] getCommitMarks()
-    {
-        HashMap<String, String> data = new HashMap<String, String>();
-        Iterable<Map.Entry<String, String>> entries = indexer.getLiveCommitData();
-
-        if(entries != null)
-            for(Map.Entry<String, String> entry : entries)
-                data.put(entry.getKey(), entry.getValue());
-
-        return readCommitMarks(data);
-    }
-
-
-    public void setCommitMarks(long generation, long token)
-    {
-        HashMap<String, String> data = new HashMap<String, String>();
-        data.put(Settings.generationKey, Long.toString(generation));
-        data.put(Settings.tokenKey, Long.toString(token));
-
-        indexer.setLiveCommitData(data.entrySet());
-    }
-
-
-    static long[] readCommitMarks(Map<String, String> data)
-    {
-        String generation = data.get(Settings.generationKey);
-        String token = data.get(Settings.tokenKey);
-
-        if(generation == null || token == null)
-            return null;
-
-        return new long[] { Long.parseLong(generation), Long.parseLong(token) };
-    }
-
-
-    /*
      * Removes the documents of the given keys from an index of an access method: the documents of the rows that the
      * table has got rid of.
      */
@@ -523,7 +524,17 @@ public class Indexer
     {
         checkNoRuns();
 
-        indexer.deleteDocuments(LongPoint.newSetQuery(Settings.tidFieldName, keys));
+        if(inPages())
+        {
+            BackendThread.runIO(() -> {
+                indexer.deleteDocuments(LongPoint.newSetQuery(Settings.tidFieldName, keys));
+                return null;
+            });
+        }
+        else
+        {
+            indexer.deleteDocuments(LongPoint.newSetQuery(Settings.tidFieldName, keys));
+        }
     }
 
 
@@ -554,9 +565,49 @@ public class Indexer
 
 
     /*
+     * Ends the build of a new index of an access method, which was built in a directory of the file system: the last
+     * commit of the directory is copied into the pages of the relation of the given handle, which have nothing else,
+     * and committed there. The thread of the backend copies the files, as nothing else is done meanwhile.
+     */
+    public void commitInto(long relation) throws IOException
+    {
+        commit(false);
+
+        PageDirectory pages = PageDirectory.openForChange(relation, false);
+
+        try(FSDirectory source = FSDirectory.open(Paths.get(path)))
+        {
+            pages.copyCommit(source);
+        }
+
+        pages.publish();
+        pages.close();
+    }
+
+
+    /*
      * Ends a batch of changes: the changes are committed together with what the policy has merged meanwhile.
      */
     public void commitChanges() throws IOException
+    {
+        if(inPages())
+        {
+            BackendThread.runIO(() -> {
+                closeChanges();
+                return null;
+            });
+
+            ((PageDirectory) folder).publish();
+            folder.close();
+            return;
+        }
+
+        closeChanges();
+        folder.close();
+    }
+
+
+    private void closeChanges() throws IOException
     {
         stopThreads();
 
@@ -564,11 +615,29 @@ public class Indexer
             throw new IOException(exception);
 
         indexer.close();
-        folder.close();
     }
 
 
     public void rollback() throws IOException
+    {
+        if(inPages())
+        {
+            BackendThread.runIO(() -> {
+                rollbackWriter();
+                return null;
+            });
+        }
+        else
+        {
+            rollbackWriter();
+        }
+
+        if(folder != null)
+            folder.close();
+    }
+
+
+    private void rollbackWriter() throws IOException
     {
         /* the index may be rolled back after a failed begin, which leaves it unopened */
         abandoned = true;
@@ -579,9 +648,6 @@ public class Indexer
             indexer.rollback();
             indexer.close();
         }
-
-        if(folder != null)
-            folder.close();
     }
 
 

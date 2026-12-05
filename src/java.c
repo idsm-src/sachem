@@ -6,6 +6,7 @@
 #include "java.h"
 #include "inchi.h"
 #include "isomorphism.h"
+#include "storage.h"
 
 
 JavaVM* jvm = NULL;
@@ -119,6 +120,9 @@ void java_init(void)
     inchi_init(env);
     java_check_exception(__func__);
 
+    storage_init(env);
+    java_check_exception(__func__);
+
     initialised = true;
 }
 
@@ -128,10 +132,17 @@ void java_check_exception(const char *str)
     jthrowable exception = (*env)->ExceptionOccurred(env);
 
     if(exception == NULL)
+    {
+        /* a failure of the database met while the JVM read or wrote the pages of an index is reported as it is */
+        storage_check_failure();
         return;
+    }
 
-    /* the abort of a search by a request to cancel the query or to end the backend is not worth a stack trace */
-    if(!QUERY_CANCEL_PENDING())
+    /*
+     * The abort of a search by a request to cancel the query or to end the backend is not worth a stack trace, and
+     * neither is a failure of the database, which is reported as it is.
+     */
+    if(!QUERY_CANCEL_PENDING() && !storage_failed())
         (*env)->ExceptionDescribe(env);
 
     (*env)->ExceptionClear(env);
@@ -156,6 +167,8 @@ void java_check_exception(const char *str)
     }
 
     JavaDeleteRef(exception);
+
+    storage_check_failure();
 
     /* a request to cancel the query or to end the backend, which aborts a search, is reported by PostgreSQL itself */
     CHECK_FOR_INTERRUPTS();
