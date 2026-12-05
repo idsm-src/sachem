@@ -2,5 +2,5 @@
 comment = 'Sachem chemical cartridge'
 default_version = '3.4'
 module_pathname = '$libdir/libsachem'
-schema = sachem
+relocatable = true
 trusted = true

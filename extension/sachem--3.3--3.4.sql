@@ -29,3 +29,14 @@ DROP TABLE compound_audit;
 ALTER EXTENSION sachem DROP SEQUENCE configuration_id_seq;
 ALTER EXTENSION sachem DROP TABLE configuration;
 DROP TABLE configuration;
+
+
+-- The extension may be created in any schema and moved to another one (relocatable): the constructors of the queries
+-- name their types no more.
+CREATE OR REPLACE FUNCTION "substructure_query"(query varchar, search_mode search_mode = 'SUBSTRUCTURE', charge_mode charge_mode = 'DEFAULT_AS_ANY', isotope_mode isotope_mode = 'IGNORE', radical_mode radical_mode = 'IGNORE', stereo_mode stereo_mode = 'IGNORE', aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE', matching_limit bigint = 0) RETURNS substructure_query AS $$
+    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+$$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OR REPLACE FUNCTION "similarity_query"(query varchar, threshold float4 = 0.85, radius int = 1, aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE') RETURNS similarity_query AS $$
+    SELECT $1, $2, $3, $4, $5
+$$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;

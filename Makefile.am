@@ -6,7 +6,7 @@ ACLOCAL_AMFLAGS=-I m4
 # usual environment of a connection (PGHOST, PGPORT, PGUSER): `make installcheck`. The tests create the database
 # sachem_regression, which takes a superuser; REGRESS_OPTS passes other options to pg_regress, like --use-existing
 # for a database that an ordinary role owns and has created the extension in.
-REGRESS = setup substructure similarity modes tautomers smarts scans joins changes cleanup
+REGRESS = setup substructure similarity modes tautomers smarts scans joins changes relocation cleanup
 REGRESS_OPTS =
 
 # The tests of concurrent sessions run by the isolation tester afterwards, in the database sachem_isolation.
@@ -35,6 +35,7 @@ EXTRA_DIST = \
     tests/sql/scans.sql \
     tests/sql/joins.sql \
     tests/sql/changes.sql \
+    tests/sql/relocation.sql \
     tests/sql/cleanup.sql \
     tests/specs/concurrent.spec \
     tests/expected/setup.out \
@@ -46,5 +47,6 @@ EXTRA_DIST = \
     tests/expected/scans.out \
     tests/expected/joins.out \
     tests/expected/changes.out \
+    tests/expected/relocation.out \
     tests/expected/cleanup.out \
     tests/expected/concurrent.out

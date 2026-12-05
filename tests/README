@@ -12,9 +12,10 @@ build an index concurrently while other transactions add rows.
     make installcheck
 
 runs them against the server that the environment of the connection names (PGHOST, PGPORT, PGUSER); the extension has
-to be installed there. pg_regress creates the database sachem_regression for them, and pg_isolation_regress the
-database sachem_isolation, which takes a superuser. To run them as an ordinary role, create the databases for the role,
-let the role create the extension in them, and use
+to be installed there. The extension may be created in any schema, but the tests find it in the schema sachem: the
+setup moves it there, and the test relocation moves it to another schema and back. pg_regress creates the database
+sachem_regression for them, and pg_isolation_regress the database sachem_isolation, which takes a superuser. To run
+them as an ordinary role, create the databases for the role, let the role create the extension in them, and use
 
     make installcheck REGRESS_OPTS=--use-existing ISOLATION_OPTS=--use-existing PGUSER=role
 

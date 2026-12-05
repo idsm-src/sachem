@@ -32,12 +32,14 @@ CREATE ACCESS METHOD sachem TYPE INDEX HANDLER "index_handler";
 CREATE TYPE substructure_query AS (query varchar, search_mode search_mode, charge_mode charge_mode, isotope_mode isotope_mode, radical_mode radical_mode, stereo_mode stereo_mode, aromaticity_mode aromaticity_mode, tautomer_mode tautomer_mode, matching_limit bigint);
 CREATE TYPE similarity_query AS (query varchar, threshold float4, radius int, aromaticity_mode aromaticity_mode, tautomer_mode tautomer_mode);
 
+-- The constructors of the queries name no type, as the objects of the extension are found in no schema of their own:
+-- the extension may be created in any schema and moved to another one (relocatable).
 CREATE FUNCTION "substructure_query"(query varchar, search_mode search_mode = 'SUBSTRUCTURE', charge_mode charge_mode = 'DEFAULT_AS_ANY', isotope_mode isotope_mode = 'IGNORE', radical_mode radical_mode = 'IGNORE', stereo_mode stereo_mode = 'IGNORE', aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE', matching_limit bigint = 0) RETURNS substructure_query AS $$
-    SELECT ROW($1, $2, $3, $4, $5, $6, $7, $8, $9)::sachem.substructure_query
+    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
 $$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION "similarity_query"(query varchar, threshold float4 = 0.85, radius int = 1, aromaticity_mode aromaticity_mode = 'AUTO', tautomer_mode tautomer_mode = 'IGNORE') RETURNS similarity_query AS $$
-    SELECT ROW($1, $2, $3, $4, $5)::sachem.similarity_query
+    SELECT $1, $2, $3, $4, $5
 $$ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE;
 
 -- The functions of the operators are declared expensive, as they are: a scan of an index does not call them, whereas a

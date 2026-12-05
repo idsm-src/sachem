@@ -5,6 +5,12 @@
 
 setup
 {
+    DO $$ BEGIN
+        IF (SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'sachem') <> 'sachem' THEN
+            CREATE SCHEMA IF NOT EXISTS sachem;
+            ALTER EXTENSION sachem SET SCHEMA sachem;
+        END IF;
+    END $$;
     CREATE TABLE concurrent (id int PRIMARY KEY, molfile text);
     INSERT INTO concurrent VALUES (1, 'c1ccccc1');
 }

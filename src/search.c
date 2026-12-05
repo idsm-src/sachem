@@ -1,8 +1,10 @@
 #include <postgres.h>
 #include <catalog/pg_type.h>
 #include <catalog/namespace.h>
+#include <commands/extension.h>
 #include <executor/spi.h>
 #include <utils/memutils.h>
+#include <utils/syscache.h>
 #include <utils/tuplestore.h>
 #include <funcapi.h>
 #include <math.h>
@@ -96,15 +98,22 @@ static void load_enum_objects(void)
 }
 
 
+/* the schema of the extension, which may have been created in any schema and moved to another one (relocatable) */
+static Oid get_extension_namespace(void)
+{
+    return get_extension_schema(get_extension_oid("sachem", false));
+}
+
+
 static Oid get_enum_type(void)
 {
-    return LookupExplicitEnumType(LookupExplicitNamespace("sachem", false), "search_mode");
+    return LookupExplicitEnumType(get_extension_namespace(), "search_mode");
 }
 
 
 static void load_enum_oids(void)
 {
-    Oid spaceid = LookupExplicitNamespace("sachem", false);
+    Oid spaceid = get_extension_namespace();
 
     for(int e = 0; e < lengthof(enumDefinitions); e++)
     {
@@ -143,13 +152,14 @@ void lucene_search_init(void)
 {
     if(likely(initialized))
     {
-        /* the enum types and their values get new OIDs when the extension is created anew in the session */
-        Oid typoid = get_enum_type();
-
-        if(unlikely(typoid != enumType))
+        /*
+         * The enum types and their values get new OIDs when the extension is created anew in the session, whereas
+         * moving it to another schema keeps them; an unknown value makes them read again as well (convert_enum_value).
+         */
+        if(unlikely(!SearchSysCacheExists1(TYPEOID, ObjectIdGetDatum(enumType))))
         {
             load_enum_oids();
-            enumType = typoid;
+            enumType = get_enum_type();
         }
 
         return;
