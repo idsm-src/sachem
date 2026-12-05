@@ -51,6 +51,7 @@
 #include <catalog/namespace.h>
 #include <catalog/pg_type.h>
 #include <catalog/index.h>
+#include <catalog/storage.h>
 #include <common/file_utils.h>
 #include <commands/vacuum.h>
 #include <executor/executor.h>
@@ -698,6 +699,24 @@ static void begin_change(SachemChange *change, Relation index)
 
 
 /*
+ * Cuts off the free pages at the end of the relation of an index, which the last commit of its files has left there:
+ * the pages from the end of the files of the commit on (SachemMetaPage.end) hold no file of a commit that any
+ * transaction may still read, as the pages that a commit gives back stay inside that end until no transaction older
+ * than the commit runs, and a standby is told before they lose their mark (see PageDirectory). Called by a change,
+ * beside which no other change runs; the readers read only the pages of the files of their commits, so nothing reads
+ * the pages that are cut off. The pages in the middle of the relation that a commit leaves free are used again by the
+ * next changes, which take the free pages nearest to the start of the relation first.
+ */
+static void truncate_free_end(Relation index)
+{
+    SachemMetaPage meta = read_meta_page(index, NULL);
+
+    if(meta.end > META_BLOCK && meta.end < RelationGetNumberOfBlocks(index))
+        RelationTruncate(index, meta.end);
+}
+
+
+/*
  * Commits a change, and counts what the indexer has said about the molecules that the change has added and that were
  * not counted yet.
  */
@@ -711,6 +730,8 @@ static void commit_change(SachemChange *change, uint64 *warnings, uint64 *errors
 
     indexer_terminate(indexer);
     storage_end_change(change->index);
+
+    truncate_free_end(change->index);
 
     if(change->reuse)
         UnlockPage(change->index, REUSE_LOCK_BLOCK, ExclusiveLock);
